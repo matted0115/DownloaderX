@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
@@ -80,6 +81,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.velox.downloader.R
 import dev.velox.downloader.data.model.BrowserBookmark
+import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SniffedResource
 import dev.velox.downloader.data.model.UserAgentPreset
 import dev.velox.downloader.engine.UrlParser
@@ -104,11 +106,15 @@ fun BrowserScreen(
     defaultSegments: Int,
     desktopMode: Boolean,
     adBlockEnabled: Boolean,
+    availableStorageBytes: Long,
     bookmarks: List<BrowserBookmark>,
     onUrlChanged: (String?) -> Unit,
     onToggleDesktopMode: (Boolean) -> Unit,
     onToggleBookmark: (title: String, url: String) -> Unit,
-    onDownloadCaptured: (resource: SniffedResource, fileName: String, segments: Int) -> Unit,
+    onProbeResourceSize: suspend (SniffedResource) -> ProbeResult?,
+    onDownloadCaptured: (resource: SniffedResource, fileName: String, segments: Int, preProbed: ProbeResult?) -> Unit,
+    onBatchDownloadCaptured: (resources: List<SniffedResource>, resolvedProbes: Map<String, ProbeResult>, segments: Int) -> Unit,
+    onCaptureArticleHtml: (html: String, sourceUrl: String) -> Unit,
     onBlobDownloaded: (fileName: String, mimeType: String, sourceUrl: String, bytes: ByteArray) -> Unit,
     onBannerMessage: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -133,7 +139,7 @@ fun BrowserScreen(
 
     val sniffedList = remember { mutableStateListOf<SniffedResource>() }
     var showDetectedSheet by remember { mutableStateOf(false) }
-    var pendingCapture by remember { mutableStateOf<SniffedResource?>(null) }
+    var pendingCapture by remember { mutableStateOf<Pair<SniffedResource, ProbeResult?>?>(null) }
 
     val isBookmarked = currentUrl.isNotBlank() && bookmarks.any { it.url.equals(currentUrl, ignoreCase = true) }
 
@@ -242,7 +248,7 @@ fun BrowserScreen(
             isPopupCapture = isPopup
         )
         addSniffedUnique(captured)
-        pendingCapture = captured
+        pendingCapture = captured to null
         if (isPopup) closeActivePopup()
     }
 
@@ -284,7 +290,29 @@ fun BrowserScreen(
                     addSniffedUnique(res)
                 }
             }
+
+            @JavascriptInterface
+            fun onPageHtmlCaptured(token: String, url: String, html: String) {
+                if (token != bridgeToken) return
+                val boundedHtml = if (html.length > 5_000_000) html.take(5_000_000) else html
+                val candidateUrl = url.ifBlank { currentUrl }
+                val safeUrl = if (candidateUrl.startsWith("http://", true) || candidateUrl.startsWith("https://", true)) {
+                    candidateUrl
+                } else ""
+                hostWebView.post {
+                    onCaptureArticleHtml(boundedHtml, safeUrl)
+                }
+            }
         }
+    }
+
+    fun captureArticleFromActivePage() {
+        val targetView = if (popupVisible && activePopupView != null) activePopupView else webViewRef
+        if (targetView == null || currentUrl.isBlank()) {
+            onBannerMessage("Open an article webpage first")
+            return
+        }
+        targetView.evaluateJavascript(WebDownloadSniffer.buildHtmlDumpScript(bridgeToken), null)
     }
 
     fun scanActivePage() {
@@ -710,7 +738,7 @@ fun BrowserScreen(
                                                     post {
                                                         val flagged = sniffed.copy(isPopupCapture = true)
                                                         addSniffedUnique(flagged)
-                                                        pendingCapture = flagged
+                                                        pendingCapture = flagged to null
                                                         closeActivePopup()
                                                     }
                                                     return true
@@ -830,31 +858,67 @@ fun BrowserScreen(
                 }
             }
 
-            // Floating Thumb-Zone Caught Files Pill
+            // Floating Thumb-Zone Action Dock (Article -> PDF + Caught Files Pill)
             androidx.compose.animation.AnimatedVisibility(
-                visible = sniffedList.isNotEmpty(),
+                visible = currentUrl.isNotBlank() && !isLoading,
                 enter = slideInVertically { it } + fadeIn(),
                 exit = slideOutVertically { it } + fadeOut(),
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp)
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 14.dp, vertical = 14.dp)
             ) {
                 Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(percent = 50))
-                        .background(VeloxColors.CyanPrimary)
-                        .clickable { showDetectedSheet = true }
-                        .testTag("browser_detected_pill")
-                        .padding(horizontal = 18.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Rounded.Download, contentDescription = null, tint = VeloxColors.PitchBlack, modifier = Modifier.size(19.dp))
-                    Text(
-                        text = if (sniffedList.size == 1) stringResource(R.string.browser_detected_single)
-                        else stringResource(R.string.browser_detected_plural, sniffedList.size),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = VeloxColors.PitchBlack,
-                        fontWeight = FontWeight.Bold
-                    )
+                    // Article -> PDF Isolation Pill
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(VeloxColors.ObsidianElevated.copy(alpha = 0.96f))
+                            .border(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.55f), RoundedCornerShape(percent = 50))
+                            .clickable { captureArticleFromActivePage() }
+                            .testTag("browser_article_pdf_pill")
+                            .padding(horizontal = 15.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PictureAsPdf,
+                            contentDescription = stringResource(R.string.browser_article_pdf),
+                            tint = VeloxColors.VioletAccent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Article → PDF",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = VeloxColors.TextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    // Caught Files / Media / Images Pill
+                    if (sniffedList.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(percent = 50))
+                                .background(VeloxColors.CyanPrimary)
+                                .clickable { showDetectedSheet = true }
+                                .testTag("browser_detected_pill")
+                                .padding(horizontal = 16.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, tint = VeloxColors.PitchBlack, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = if (sniffedList.size == 1) stringResource(R.string.browser_detected_single)
+                                else stringResource(R.string.browser_detected_plural, sniffedList.size),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = VeloxColors.PitchBlack,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -864,12 +928,17 @@ fun BrowserScreen(
         DetectedResourcesSheet(
             sniffedList = sniffedList,
             defaultSegments = defaultSegments,
-            onSelectResource = { res ->
+            onProbeResourceSize = onProbeResourceSize,
+            onSelectResource = { res, probed ->
                 showDetectedSheet = false
-                pendingCapture = res
+                pendingCapture = res to probed
             },
-            onQuickDownload = { res, segs ->
-                onDownloadCaptured(res, res.fileName, segs)
+            onQuickDownload = { res, segs, probed ->
+                onDownloadCaptured(res, res.fileName, segs, probed)
+                showDetectedSheet = false
+            },
+            onBatchDownload = { resources, probes, segs ->
+                onBatchDownloadCaptured(resources, probes, segs)
                 showDetectedSheet = false
             },
             onClearAll = {
@@ -880,12 +949,15 @@ fun BrowserScreen(
         )
     }
 
-    pendingCapture?.let { captured ->
+    pendingCapture?.let { (captured, preProbe) ->
         CapturedDownloadSheet(
             captured = captured,
+            initialProbe = preProbe,
+            availableStorageBytes = availableStorageBytes,
             defaultSegments = defaultSegments,
-            onConfirm = { customName, segs ->
-                onDownloadCaptured(captured, customName, segs)
+            onProbeResourceSize = onProbeResourceSize,
+            onConfirm = { customName, segs, resolvedProbe ->
+                onDownloadCaptured(captured, customName, segs, resolvedProbe)
                 pendingCapture = null
             },
             onDismiss = { pendingCapture = null }

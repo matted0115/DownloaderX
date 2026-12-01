@@ -50,6 +50,7 @@ import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -97,6 +98,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.velox.downloader.R
 import dev.velox.downloader.data.model.DownloadStatus
+import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SortMode
 import dev.velox.downloader.data.model.TaskFilter
 import dev.velox.downloader.data.model.TaskWithSegments
@@ -117,7 +119,9 @@ fun DownloadsScreen(
     uiState: VeloxUiState,
     isWideScreen: Boolean,
     clipboardUrl: String?,
+    clipboardProbe: ProbeResult?,
     onDismissClipboard: () -> Unit,
+    onSaveClipboardArticleAsPdf: (String) -> Unit,
     onFilterSelected: (TaskFilter) -> Unit,
     onSortSelected: (SortMode) -> Unit,
     onSearchQueryChanged: (String) -> Unit,
@@ -238,7 +242,7 @@ fun DownloadsScreen(
                 )
             }
 
-            // One-Tap Smart Clipboard Link Banner
+            // One-Tap Smart Clipboard Link Banner (with pre-download file size & Article -> PDF)
             AnimatedVisibility(
                 visible = !clipboardUrl.isNullOrBlank() && !inSelectionMode,
                 enter = expandVertically() + fadeIn(),
@@ -246,9 +250,14 @@ fun DownloadsScreen(
             ) {
                 clipboardUrl?.let { raw ->
                     val displayUrl = UrlParser.extractFirstUrl(raw) ?: raw
+                    val isHtmlArticle = clipboardProbe?.isHtmlPage == true
+                    val probedSize = clipboardProbe?.contentLength?.takeIf { it > 0L && !isHtmlArticle }
+                    val accentColor = if (isHtmlArticle) VeloxColors.VioletAccent else VeloxColors.CyanPrimary
+                    val containerBg = if (isHtmlArticle) Color(0xFF18102A) else VeloxColors.CyanContainer
+
                     OneUiSurfaceCard(
-                        containerColor = VeloxColors.CyanContainer,
-                        borderColor = VeloxColors.CyanPrimary.copy(alpha = 0.42f),
+                        containerColor = containerBg,
+                        borderColor = accentColor.copy(alpha = 0.44f),
                         cornerRadius = 20.dp,
                         onClick = {
                             onDismissClipboard()
@@ -266,18 +275,40 @@ fun DownloadsScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.ContentPaste,
+                                imageVector = if (isHtmlArticle) Icons.Rounded.PictureAsPdf else Icons.Rounded.ContentPaste,
                                 contentDescription = null,
-                                tint = VeloxColors.CyanPrimary,
+                                tint = accentColor,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = stringResource(R.string.downloads_clipboard_prompt),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = VeloxColors.CyanPrimary
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (isHtmlArticle) "Webpage / Article copied" else stringResource(R.string.downloads_clipboard_prompt),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = accentColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (probedSize != null) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(percent = 50))
+                                                .background(VeloxColors.PitchBlack.copy(alpha = 0.45f))
+                                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = FormatUtils.formatBytes(probedSize),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = VeloxColors.CyanPrimary,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
                                     text = displayUrl,
                                     style = MaterialTheme.typography.bodySmall,
@@ -285,6 +316,27 @@ fun DownloadsScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                            }
+                            if (isHtmlArticle) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(VeloxColors.VioletAccent)
+                                        .clickable {
+                                            onDismissClipboard()
+                                            onSaveClipboardArticleAsPdf(displayUrl)
+                                        }
+                                        .testTag("clipboard_article_pdf_button")
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "PDF",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = VeloxColors.PitchBlack,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(4.dp))
                             }
                             IconButton(
                                 onClick = onDismissClipboard,
@@ -1218,21 +1270,21 @@ private fun EmptyTransfersState(
                     ) {
                         Icon(Icons.Rounded.Description, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(17.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Import .txt", color = VeloxColors.TextPrimary)
+                        Text(".txt / .html", color = VeloxColors.TextPrimary, maxLines = 1)
                     }
 
                     OutlinedButton(
                         onClick = onOpenBrowser,
                         shape = RoundedCornerShape(18.dp),
-                        border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                        border = BorderStroke(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.42f)),
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
                             .testTag("empty_open_browser_button")
                     ) {
-                        Icon(Icons.Rounded.Language, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(17.dp))
+                        Icon(Icons.Rounded.Language, contentDescription = null, tint = VeloxColors.VioletAccent, modifier = Modifier.size(17.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Browser", color = VeloxColors.TextPrimary)
+                        Text("Browser / PDF", color = VeloxColors.TextPrimary, maxLines = 1)
                     }
                 }
             }

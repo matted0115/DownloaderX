@@ -8,9 +8,13 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import dev.velox.downloader.data.db.VeloxDao
+import dev.velox.downloader.data.model.ArticleExportFormat
+import dev.velox.downloader.data.model.ArticleExportOptions
 import dev.velox.downloader.data.model.CategoryClassifier
+import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.DownloadTaskEntity
+import dev.velox.downloader.data.model.ExtractedArticle
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SegmentState
 import dev.velox.downloader.data.prefs.VeloxPreferences
@@ -113,6 +117,8 @@ class VeloxDownloadEngine(
         .build()
 
     private val hlsDownloader = HlsDownloader(okHttpClient, limiter)
+    private val articlePdfRenderer = ArticlePdfRenderer(okHttpClient)
+    private val probeCache = ConcurrentHashMap<String, Pair<Long, ProbeResult>>()
     private val segmentDownloader = SegmentDownloader(
         dao = dao,
         turboRangeClient = turboRangeClient,
@@ -324,11 +330,23 @@ class VeloxDownloadEngine(
         url: String,
         userAgent: String = currentSettings.defaultUserAgentPreset.value,
         referer: String = "",
-        cookieHeader: String = ""
+        cookieHeader: String = "",
+        useCache: Boolean = true
     ): Result<ProbeResult> = withContext(Dispatchers.IO) {
+        val cleanUrl = url.trim()
+        val cacheKey = "$cleanUrl|${cookieHeader.hashCode()}"
+        val now = System.currentTimeMillis()
+        if (useCache) {
+            probeCache[cacheKey]?.let { (ts, cached) ->
+                if (now - ts < PROBE_CACHE_TTL_MS) {
+                    return@withContext Result.success(cached)
+                }
+            }
+        }
+
         runCatching {
-            val headRequest = buildRequest(url, userAgent, referer, cookieHeader).head().build()
-            var finalUrl = url
+            val headRequest = buildRequest(cleanUrl, userAgent, referer, cookieHeader).head().build()
+            var finalUrl = cleanUrl
             var contentLength = -1L
             var supportsRanges = false
             var contentDisposition: String? = null
@@ -355,37 +373,64 @@ class VeloxDownloadEngine(
                     .get()
                     .header("Range", "bytes=0-0")
                     .build()
-                okHttpClient.newCall(rangeReq).execute().use { resp ->
-                    if (resp.isSuccessful || resp.code == 206) {
-                        finalUrl = resp.request.url.toString()
-                        if (contentDisposition.isNullOrBlank()) contentDisposition = resp.header("Content-Disposition")
-                        if (contentType.isNullOrBlank()) contentType = resp.header("Content-Type")
-                        if (etag.isBlank()) etag = resp.header("ETag").orEmpty()
+                var rangeSucceeded = false
+                runCatching {
+                    okHttpClient.newCall(rangeReq).execute().use { resp ->
+                        if (resp.isSuccessful || resp.code == 206) {
+                            rangeSucceeded = true
+                            finalUrl = resp.request.url.toString()
+                            if (contentDisposition.isNullOrBlank()) contentDisposition = resp.header("Content-Disposition")
+                            if (contentType.isNullOrBlank()) contentType = resp.header("Content-Type")
+                            if (etag.isBlank()) etag = resp.header("ETag").orEmpty()
 
-                        val contentRange = resp.header("Content-Range")
-                        if (resp.code == 206 && contentRange != null) {
-                            supportsRanges = true
-                            contentRange.substringAfter('/', "").trim().toLongOrNull()?.let { contentLength = it }
-                        } else if (contentLength <= 0L) {
-                            contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                            val contentRange = resp.header("Content-Range")
+                            if (resp.code == 206 && contentRange != null) {
+                                supportsRanges = true
+                                contentRange.substringAfter('/', "").trim().toLongOrNull()?.let { contentLength = it }
+                            } else if (contentLength <= 0L) {
+                                contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                            }
+                        } else if (!headSucceeded && resp.code != 405 && resp.code != 416 && resp.code != 501) {
+                            throw IllegalStateException("HTTP ${resp.code} ${resp.message}")
                         }
-                    } else if (!headSucceeded) {
-                        throw IllegalStateException("HTTP ${resp.code} ${resp.message}")
+                    }
+                }
+
+                // Fallback header-only GET peek for servers that reject both HEAD and Range headers
+                if (!headSucceeded && !rangeSucceeded) {
+                    val peekReq = buildRequest(finalUrl, userAgent, referer, cookieHeader).get().build()
+                    val call = okHttpClient.newCall(peekReq)
+                    call.execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            finalUrl = resp.request.url.toString()
+                            if (contentDisposition.isNullOrBlank()) contentDisposition = resp.header("Content-Disposition")
+                            if (contentType.isNullOrBlank()) contentType = resp.header("Content-Type")
+                            if (etag.isBlank()) etag = resp.header("ETag").orEmpty()
+                            if (contentLength <= 0L) {
+                                contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                            }
+                            supportsRanges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
+                            call.cancel()
+                        } else {
+                            throw IllegalStateException("HTTP ${resp.code} ${resp.message}")
+                        }
                     }
                 }
             }
 
             val cleanMime = contentType?.substringBefore(';')?.trim().orEmpty().ifBlank { "application/octet-stream" }
             val isHls = CategoryClassifier.isHlsUrlOrMime(finalUrl, cleanMime)
-            val isHtml = cleanMime.equals("text/html", ignoreCase = true) && contentDisposition.isNullOrBlank() && !isHls
+            val isHtml = (cleanMime.equals("text/html", ignoreCase = true) ||
+                cleanMime.equals("application/xhtml+xml", ignoreCase = true)) &&
+                contentDisposition.isNullOrBlank() && !isHls
 
             var suggestedName = UrlParser.extractFileName(finalUrl, contentDisposition, cleanMime)
             if (isHls && !suggestedName.endsWith(".mp4", ignoreCase = true) && !suggestedName.endsWith(".ts", ignoreCase = true)) {
                 suggestedName = suggestedName.substringBeforeLast('.') + ".mp4"
             }
 
-            ProbeResult(
-                originalUrl = url,
+            val result = ProbeResult(
+                originalUrl = cleanUrl,
                 finalUrl = finalUrl,
                 suggestedFileName = suggestedName,
                 contentLength = contentLength,
@@ -396,6 +441,138 @@ class VeloxDownloadEngine(
                 isHtmlPage = isHtml,
                 isHlsStream = isHls
             )
+            if (probeCache.size > 120) probeCache.clear()
+            probeCache[cacheKey] = now to result
+            result
+        }
+    }
+
+    /**
+     * Fetches an HTML webpage safely (max 6 MB, HTTP/HTTPS only) and runs the specialized
+     * ArticleExtractor to isolate strictly the main article content.
+     */
+    suspend fun extractArticleFromUrl(
+        url: String,
+        userAgent: String = currentSettings.defaultUserAgentPreset.value,
+        referer: String = "",
+        cookieHeader: String = ""
+    ): Result<ExtractedArticle> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanUrl = url.trim()
+            require(ArticleExtractor.isSafeHttpUrl(cleanUrl)) { "Only HTTP and HTTPS webpage links are supported" }
+            val req = Request.Builder()
+                .url(cleanUrl)
+                .header("User-Agent", userAgent.ifBlank { currentSettings.defaultUserAgentPreset.value })
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .apply {
+                    if (referer.isNotBlank()) header("Referer", referer)
+                    if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
+                }
+                .build()
+
+            val (finalUrl, html) = okHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code} while loading article")
+                val body = resp.body ?: error("Empty response from webpage")
+                val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+                val bytes = body.byteStream().use { it.readNBytes(MAX_HTML_FETCH_BYTES) }
+                resp.request.url.toString() to String(bytes, charset)
+            }
+            val extracted = ArticleExtractor.extract(html, finalUrl)
+            if (extracted.wordCount < 15 && extracted.blocks.isEmpty()) {
+                error("Could not find readable article text on this page — try opening it in Browser")
+            }
+            extracted
+        }
+    }
+
+    /**
+     * Runs the specialized ArticleExtractor on raw HTML already captured from the Browser WebView
+     * or imported from a local .html/.htm file.
+     */
+    suspend fun extractArticleFromHtml(
+        html: String,
+        sourceUrl: String
+    ): Result<ExtractedArticle> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(html.isNotBlank()) { "HTML content is empty" }
+            val extracted = ArticleExtractor.extract(html.take(MAX_HTML_FETCH_BYTES), sourceUrl)
+            if (extracted.wordCount < 10 && extracted.blocks.isEmpty()) {
+                error("No readable article section detected on this page")
+            }
+            extracted
+        }
+    }
+
+    /**
+     * Converts an isolated ExtractedArticle into a clean PDF, Reader HTML, Markdown, or Plain Text file,
+     * exports to Downloads/DownloaderX via MediaStore, and records it in the Downloads library.
+     */
+    suspend fun exportArticle(
+        article: ExtractedArticle,
+        options: ArticleExportOptions
+    ): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val baseStem = options.fileName.trim().ifBlank { article.title }
+                .removeSuffix(".pdf")
+                .removeSuffix(".html")
+                .removeSuffix(".htm")
+                .removeSuffix(".md")
+                .removeSuffix(".txt")
+            val desiredName = UrlParser.sanitizeFileName("${baseStem.take(120)}.${options.format.extension}")
+            val uniqueName = storage.resolveUniqueFileName(desiredName)
+            val targetFile = storage.confinedTargetFile(uniqueName)
+
+            val finalBytes = when (options.format) {
+                ArticleExportFormat.PDF -> {
+                    articlePdfRenderer.renderToPdf(
+                        article = article,
+                        options = options,
+                        outputFile = targetFile,
+                        userAgent = currentSettings.defaultUserAgentPreset.value
+                    )
+                }
+                ArticleExportFormat.READER_HTML -> {
+                    val content = ArticleExtractor.toCleanReaderHtml(article, options.pdfTheme, options.includeImages)
+                    targetFile.writeText(content, Charsets.UTF_8)
+                    targetFile.length()
+                }
+                ArticleExportFormat.MARKDOWN -> {
+                    val content = ArticleExtractor.toMarkdown(article, options.includeImages)
+                    targetFile.writeText(content, Charsets.UTF_8)
+                    targetFile.length()
+                }
+                ArticleExportFormat.PLAIN_TEXT -> {
+                    val content = ArticleExtractor.toPlainText(article)
+                    targetFile.writeText(content, Charsets.UTF_8)
+                    targetFile.length()
+                }
+            }
+
+            val mediaUri = if (currentSettings.exportToPublicDownloads) {
+                storage.exportToMediaStoreDownloads(targetFile, uniqueName, options.format.mimeType).orEmpty()
+            } else ""
+
+            val now = System.currentTimeMillis()
+            val entity = DownloadTaskEntity(
+                url = article.sourceUrl.ifBlank { "article://local" },
+                finalUrl = article.sourceUrl.ifBlank { "article://local" },
+                fileName = uniqueName,
+                category = DownloadCategory.DOCUMENT,
+                status = DownloadStatus.COMPLETED,
+                totalBytes = finalBytes,
+                downloadedBytes = finalBytes,
+                segmentCount = 1,
+                supportsRanges = false,
+                mimeType = options.format.mimeType,
+                savePath = targetFile.absolutePath,
+                mediaStoreUri = mediaUri,
+                createdAt = now,
+                completedAt = now
+            )
+            val id = dao.insertTask(entity)
+            VeloxDownloadService.notifyCompleted(context, id, uniqueName, finalBytes)
+            entity.copy(id = id)
         }
     }
 
@@ -917,5 +1094,7 @@ class VeloxDownloadEngine(
     companion object {
         private const val WIFI_WAIT_REASON = "Waiting for Wi-Fi connection"
         private const val LOW_BATTERY_REASON = "Paused — low battery (<15%)"
+        private const val PROBE_CACHE_TTL_MS = 90_000L
+        private const val MAX_HTML_FETCH_BYTES = 6 * 1024 * 1024
     }
 }

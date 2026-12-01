@@ -202,8 +202,129 @@ object UrlParser {
             "image/png" -> ".png"
             "image/jpeg" -> ".jpg"
             "image/webp" -> ".webp"
+            "text/html" -> ".html"
+            "text/markdown" -> ".md"
             "text/plain" -> ".txt"
             else -> ".bin"
         }
     }
+
+    /**
+     * Parses pasted `curl 'https://...' -H 'Cookie: ...' -H 'Referer: ...' -H 'User-Agent: ...'` commands
+     * from Chrome/Firefox DevTools so users can download authenticated links effortlessly.
+     */
+    fun parseCurlCommand(rawInput: String): dev.velox.downloader.data.model.ParsedCurlCommand? {
+        val trimmed = rawInput.trim()
+        if (!trimmed.startsWith("curl ", ignoreCase = true) && !trimmed.startsWith("curl\t", ignoreCase = true)) {
+            return null
+        }
+
+        // Normalize backslash line continuations
+        val normalized = trimmed.replace(Regex("""\\\r?\n"""), " ")
+        val tokens = tokenizeShellArgs(normalized)
+        if (tokens.size < 2) return null
+
+        var url = ""
+        var userAgent = ""
+        var referer = ""
+        var cookieHeader = ""
+        var explicitName = ""
+
+        var i = 1
+        while (i < tokens.size) {
+            val tok = tokens[i]
+            when (tok) {
+                "-H", "--header" -> {
+                    val header = tokens.getOrNull(i + 1).orEmpty()
+                    val colon = header.indexOf(':')
+                    if (colon > 0) {
+                        val name = header.substring(0, colon).trim().lowercase()
+                        val value = header.substring(colon + 1).trim()
+                        when (name) {
+                            "user-agent" -> userAgent = value
+                            "referer", "referrer" -> referer = value
+                            "cookie" -> cookieHeader = value
+                        }
+                    }
+                    i += 2
+                }
+                "-A", "--user-agent" -> {
+                    userAgent = tokens.getOrNull(i + 1).orEmpty()
+                    i += 2
+                }
+                "-e", "--referer" -> {
+                    referer = tokens.getOrNull(i + 1).orEmpty()
+                    i += 2
+                }
+                "-b", "--cookie" -> {
+                    cookieHeader = tokens.getOrNull(i + 1).orEmpty()
+                    i += 2
+                }
+                "-o", "--output" -> {
+                    val out = tokens.getOrNull(i + 1).orEmpty()
+                    if (out.isNotBlank()) explicitName = sanitizeFileName(out.substringAfterLast('/'))
+                    i += 2
+                }
+                "--url" -> {
+                    val candidate = tokens.getOrNull(i + 1).orEmpty()
+                    if (isSupportedHttpUrl(candidate)) url = candidate
+                    i += 2
+                }
+                else -> {
+                    if (url.isBlank() && isSupportedHttpUrl(tok)) {
+                        url = tok
+                    }
+                    i++
+                }
+            }
+        }
+
+        if (url.isBlank()) return null
+        return dev.velox.downloader.data.model.ParsedCurlCommand(
+            url = url,
+            userAgent = userAgent,
+            referer = referer,
+            cookieHeader = cookieHeader,
+            explicitFileName = explicitName
+        )
+    }
+
+    private fun tokenizeShellArgs(input: String): List<String> {
+        val out = mutableListOf<String>()
+        val cur = StringBuilder()
+        var quoteChar: Char? = null
+        var i = 0
+        while (i < input.length) {
+            val ch = input[i]
+            if (quoteChar != null) {
+                if (ch == quoteChar) {
+                    quoteChar = null
+                } else if (ch == '\\' && quoteChar == '"' && i + 1 < input.length) {
+                    cur.append(input[i + 1])
+                    i++
+                } else {
+                    cur.append(ch)
+                }
+            } else {
+                when {
+                    ch == '\'' || ch == '"' -> quoteChar = ch
+                    ch == '$' && i + 1 < input.length && input[i + 1] == '\'' -> {
+                        quoteChar = '\''
+                        i++
+                    }
+                    ch.isWhitespace() -> {
+                        if (cur.isNotEmpty()) {
+                            out.add(cur.toString())
+                            cur.setLength(0)
+                        }
+                    }
+                    else -> cur.append(ch)
+                }
+            }
+            i++
+        }
+        if (cur.isNotEmpty()) out.add(cur.toString())
+        return out
+    }
 }
+

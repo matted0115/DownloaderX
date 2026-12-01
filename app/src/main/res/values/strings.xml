@@ -13,33 +13,39 @@
     <string name="downloads_add">Add</string>
     <string name="downloads_pause_all">Pause All</string>
     <string name="downloads_resume_all">Resume All</string>
-    <string name="downloads_import_txt">Import Links (.txt)</string>
+    <string name="downloads_import_txt">Import .txt / .html</string>
     <string name="downloads_export_txt">Export Links (.txt)</string>
     <string name="downloads_clear_completed">Clear Completed</string>
     <string name="downloads_empty_title">Ready for full speed</string>
-    <string name="downloads_empty_body">Paste any direct link or text with URLs, import a .txt queue, or open download websites in Browser to capture pop-up, redirect, video, and blob downloads.</string>
-    <string name="downloads_open_browser">Open Browser</string>
-    <string name="downloads_paste_text">Paste Link or Text</string>
+    <string name="downloads_empty_body">Paste any direct URL, article link, cURL command, or batch list. Import .txt/.html files or use Browser to capture pop-ups, videos, images, and clean PDF articles.</string>
+    <string name="downloads_open_browser">Browser</string>
+    <string name="downloads_paste_text">Paste Link, Article or cURL</string>
     <string name="downloads_clipboard_prompt">Link ready from clipboard</string>
 
     <!-- Browser Screen -->
     <string name="browser_url_hint">Search or enter website URL</string>
     <string name="browser_detected_single">1 file caught</string>
     <string name="browser_detected_plural">%1$d files caught</string>
-    <string name="browser_detected_sheet_title">Caught Files &amp; Streams</string>
+    <string name="browser_detected_sheet_title">Caught Files, Media &amp; Images</string>
     <string name="browser_captured_title">Download Caught</string>
     <string name="browser_start_turbo">Max-Speed Download</string>
     <string name="browser_desktop_mode">Desktop site</string>
-    <string name="browser_scan_page">Scan page for media &amp; links</string>
+    <string name="browser_scan_page">Scan page for media, files &amp; images</string>
+    <string name="browser_article_pdf">Save article as clean PDF</string>
     <string name="browser_popup_active">Pop-up Download Window</string>
+
+    <!-- Article Reader Studio -->
+    <string name="article_studio_title">Article → PDF Studio</string>
+    <string name="article_extracting_title">Isolating Article Content</string>
+    <string name="article_save_pdf_action">Save Article as PDF</string>
 
     <!-- Add Download Sheet -->
     <string name="add_sheet_title">New Download</string>
-    <string name="add_url_label">Link, Raw Text, or [01-05] Range</string>
-    <string name="add_url_placeholder">Paste any URL, webpage link, or text list…</string>
+    <string name="add_url_label">URL, Article Link, cURL, or [01-05] Range</string>
+    <string name="add_url_placeholder">Paste any file URL, article link, cURL, or text list…</string>
     <string name="add_paste">Paste</string>
-    <string name="add_inspect">Inspect</string>
-    <string name="add_inspecting">Checking…</string>
+    <string name="add_inspect">Check Size</string>
+    <string name="add_inspecting">Checking size…</string>
     <string name="add_filename_label">File Name (Optional)</string>
     <string name="add_threads_label">Parallel TCP Connections</string>
     <string name="add_advanced_options">Headers, Cookies &amp; Checksum</string>
@@ -49,10 +55,10 @@
     <string name="add_user_agent_label">User-Agent</string>
     <string name="add_start_button">Start Max-Speed Download</string>
     <string name="add_start_batch_button">Download %1$d Links</string>
-    <string name="add_open_in_browser">Open in Browser to Capture</string>
+    <string name="add_open_in_browser">Open in Browser</string>
     <string name="add_range_ready">Multi-TCP acceleration ready</string>
     <string name="add_single_stream">Single stream</string>
-    <string name="add_html_detected">This is a webpage, not a direct file. Open it in DownloaderX Browser to catch pop-up, countdown, redirect, or embedded downloads.</string>
+    <string name="add_html_detected">Webpage / HTML article detected. Isolate the clean article and save it as a PDF, or open the page in Browser to catch embedded files.</string>
 
     <!-- Task Detail Sheet -->
     <string name="detail_segments_title">Live TCP Segments</string>

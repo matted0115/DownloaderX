@@ -43,6 +43,7 @@ import dev.velox.downloader.ui.components.VeloxBottomNavBar
 import dev.velox.downloader.ui.components.VeloxNavigationRail
 import dev.velox.downloader.ui.components.VeloxTab
 import dev.velox.downloader.ui.screens.AddDownloadSheet
+import dev.velox.downloader.ui.screens.ArticleExportSheet
 import dev.velox.downloader.ui.screens.BrowserScreen
 import dev.velox.downloader.ui.screens.DownloadsScreen
 import dev.velox.downloader.ui.screens.SettingsScreen
@@ -68,11 +69,15 @@ fun VeloxApp(
     val navController = rememberNavController()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val probeState by viewModel.probeState.collectAsStateWithLifecycle()
+    val batchProbeResults by viewModel.batchProbeResults.collectAsStateWithLifecycle()
+    val isBatchProbing by viewModel.isBatchProbing.collectAsStateWithLifecycle()
+    val articleState by viewModel.articleState.collectAsStateWithLifecycle()
     val hashingTaskIds by viewModel.hashingTaskIds.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val pendingIncomingUrl by viewModel.pendingIncomingUrl.collectAsStateWithLifecycle()
     val browserLaunchUrl by viewModel.browserLaunchUrl.collectAsStateWithLifecycle()
     val clipboardBannerUrl by viewModel.clipboardBannerUrl.collectAsStateWithLifecycle()
+    val clipboardProbe by viewModel.clipboardProbe.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -97,15 +102,16 @@ fun VeloxApp(
         notificationsGranted = granted
     }
 
-    val importTxtLauncher = rememberLauncherForActivityResult(
+    val importFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             val text = FormatUtils.readTextFromUri(context, uri)
+            val fileName = FormatUtils.resolveFileNameFromUri(context, uri)
             if (!text.isNullOrBlank()) {
-                viewModel.importLinksFromText(text)
+                viewModel.importFileText(text, fileName)
             } else {
-                viewModel.showBanner("Could not read selected text file")
+                viewModel.showBanner("Could not read selected file")
             }
         }
     }
@@ -226,7 +232,9 @@ fun VeloxApp(
                                 uiState = uiState,
                                 isWideScreen = isWideScreen,
                                 clipboardUrl = clipboardBannerUrl,
+                                clipboardProbe = clipboardProbe,
                                 onDismissClipboard = viewModel::dismissClipboardBanner,
+                                onSaveClipboardArticleAsPdf = { url -> viewModel.extractArticleFromUrl(url) },
                                 onFilterSelected = viewModel::setFilter,
                                 onSortSelected = viewModel::setSortMode,
                                 onSearchQueryChanged = viewModel::setSearchQuery,
@@ -236,7 +244,7 @@ fun VeloxApp(
                                 },
                                 onOpenSpeedSheet = { showSpeedSheet = true },
                                 onOpenBrowser = { navigateToTab(VeloxTab.BROWSER) },
-                                onImportTxtFile = { importTxtLauncher.launch(arrayOf("text/plain", "text/*")) },
+                                onImportTxtFile = { importFileLauncher.launch(arrayOf("text/plain", "text/html", "application/xhtml+xml", "text/*")) },
                                 onOpenTaskDetail = { taskId -> selectedTaskId = taskId },
                                 onPauseTask = viewModel::pauseTask,
                                 onResumeTask = viewModel::resumeTask,
@@ -257,12 +265,20 @@ fun VeloxApp(
                                 defaultSegments = uiState.settings.defaultSegments,
                                 desktopMode = uiState.settings.desktopModeBrowser,
                                 adBlockEnabled = uiState.settings.adBlockEnabled,
+                                availableStorageBytes = uiState.availableStorageBytes,
                                 bookmarks = uiState.settings.bookmarks,
                                 onUrlChanged = { activeBrowserUrl = it },
                                 onToggleDesktopMode = viewModel::setDesktopModeBrowser,
                                 onToggleBookmark = viewModel::toggleBookmark,
-                                onDownloadCaptured = { resource, fileName, segments ->
-                                    viewModel.enqueueCapturedResource(resource, fileName, segments)
+                                onProbeResourceSize = viewModel::probeSniffedResourceSize,
+                                onDownloadCaptured = { resource, fileName, segments, preProbed ->
+                                    viewModel.enqueueCapturedResource(resource, fileName, segments, preProbed)
+                                },
+                                onBatchDownloadCaptured = { resources, probes, segments ->
+                                    viewModel.enqueueCapturedResources(resources, probes, segments)
+                                },
+                                onCaptureArticleHtml = { html, url ->
+                                    viewModel.extractArticleFromHtml(html, url)
                                 },
                                 onBlobDownloaded = { fileName, mimeType, sourceUrl, bytes ->
                                     viewModel.importBlobDownload(fileName, mimeType, sourceUrl, bytes)
@@ -293,7 +309,7 @@ fun VeloxApp(
                                 onSetDesktopBrowser = viewModel::setDesktopModeBrowser,
                                 onSetPublicExport = viewModel::setExportToPublicDownloads,
                                 onSetDefaultUserAgent = viewModel::setDefaultUserAgentPreset,
-                                onImportTxtFile = { importTxtLauncher.launch(arrayOf("text/plain", "text/*")) },
+                                onImportTxtFile = { importFileLauncher.launch(arrayOf("text/plain", "text/html", "application/xhtml+xml", "text/*")) },
                                 onClearTempFiles = viewModel::clearTempFiles,
                                 onShowBanner = viewModel::showBanner
                             )
@@ -319,11 +335,20 @@ fun VeloxApp(
             defaultUserAgent = uiState.settings.defaultUserAgentPreset,
             availableStorageBytes = uiState.availableStorageBytes,
             probeState = probeState,
+            batchProbeResults = batchProbeResults,
+            isBatchProbing = isBatchProbing,
             onProbeUrl = viewModel::probeUrl,
+            onProbeBatch = viewModel::probeBatchUrls,
             onResetProbe = viewModel::resetProbe,
-            onImportTxtFile = {
+            onImportFile = {
                 showAddSheet = false
-                importTxtLauncher.launch(arrayOf("text/plain", "text/*"))
+                importFileLauncher.launch(arrayOf("text/plain", "text/html", "application/xhtml+xml", "text/*"))
+            },
+            onSaveArticleAsPdf = { url, ua, referer, cookie ->
+                showAddSheet = false
+                addSheetInitialUrl = null
+                viewModel.resetProbe()
+                viewModel.extractArticleFromUrl(url, ua, referer, cookie)
             },
             onOpenInBrowser = { targetUrl ->
                 showAddSheet = false
@@ -351,6 +376,12 @@ fun VeloxApp(
             }
         )
     }
+
+    ArticleExportSheet(
+        state = articleState,
+        onExport = viewModel::exportArticle,
+        onDismiss = viewModel::clearArticleState
+    )
 
     val detailItem = selectedTaskId?.let { id ->
         uiState.allTasks.firstOrNull { it.task.id == id }

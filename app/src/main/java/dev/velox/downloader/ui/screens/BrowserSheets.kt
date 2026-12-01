@@ -2,16 +2,20 @@ package dev.velox.downloader.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -24,12 +28,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -42,14 +54,18 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -58,13 +74,27 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.velox.downloader.R
 import dev.velox.downloader.data.model.BrowserBookmark
+import dev.velox.downloader.data.model.DownloadCategory
+import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SniffedResource
 import dev.velox.downloader.ui.components.CategoryIconBadge
 import dev.velox.downloader.ui.components.FormatUtils
 import dev.velox.downloader.ui.components.OneUiSurfaceCard
 import dev.velox.downloader.ui.theme.VeloxColors
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlin.math.roundToInt
 
+private enum class DetectedFilter(val label: String) {
+    ALL("All"),
+    FILES_MEDIA("Files & Media"),
+    IMAGES("Images")
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun BrowserStartPage(
     bookmarks: List<BrowserBookmark>,
@@ -84,20 +114,48 @@ internal fun BrowserStartPage(
             modifier = Modifier.widthIn(max = if (isWideScreen) 720.dp else 480.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Downloader",
+                    style = if (isWideScreen) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineLarge,
+                    color = VeloxColors.TextPrimary
+                )
+                Text(
+                    text = "X",
+                    style = if (isWideScreen) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineLarge,
+                    color = VeloxColors.CyanPrimary
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(VeloxColors.ObsidianElevated)
+                        .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(percent = 50))
+                        .padding(horizontal = 9.dp, vertical = 3.dp)
+                ) {
+                    Text("Browser", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextSecondary)
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "DownloaderX Browser",
-                style = if (isWideScreen) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineLarge,
-                color = VeloxColors.TextPrimary
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "Open any download website, file host, or video page. Pop-up windows, countdown redirects, HLS streams, and blob downloads are caught automatically with full session cookies.",
+                text = "Browse any file host, video page, or article website. Pop-up downloads, redirects, HLS streams, images, and isolated PDF articles are captured seamlessly.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = VeloxColors.TextSecondary,
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(if (isWideScreen) 14.dp else 22.dp))
+            Spacer(modifier = Modifier.height(14.dp))
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                BrowserCapabilityChip(Icons.Rounded.PictureAsPdf, "Article → PDF", VeloxColors.VioletAccent)
+                BrowserCapabilityChip(Icons.Rounded.Bolt, "Pop-up & Redirects", VeloxColors.CyanPrimary)
+                BrowserCapabilityChip(Icons.Rounded.PhotoLibrary, "Page Images & Media", VeloxColors.EmeraldSuccess)
+            }
+
+            Spacer(modifier = Modifier.height(if (isWideScreen) 16.dp else 22.dp))
 
             Button(
                 onClick = onPasteAndGo,
@@ -177,16 +235,74 @@ internal fun BrowserStartPage(
     }
 }
 
+@Composable
+private fun BrowserCapabilityChip(icon: ImageVector, label: String, tint: Color) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(percent = 50))
+            .background(VeloxColors.ObsidianCard)
+            .border(1.dp, tint.copy(alpha = 0.28f), RoundedCornerShape(percent = 50))
+            .padding(horizontal = 11.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(14.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextSecondary)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DetectedResourcesSheet(
     sniffedList: List<SniffedResource>,
     defaultSegments: Int,
-    onSelectResource: (SniffedResource) -> Unit,
-    onQuickDownload: (SniffedResource, Int) -> Unit,
+    onProbeResourceSize: suspend (SniffedResource) -> ProbeResult?,
+    onSelectResource: (SniffedResource, ProbeResult?) -> Unit,
+    onQuickDownload: (SniffedResource, Int, ProbeResult?) -> Unit,
+    onBatchDownload: (List<SniffedResource>, Map<String, ProbeResult>, Int) -> Unit,
     onClearAll: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    var activeFilter by remember { mutableStateOf(DetectedFilter.ALL) }
+    val resolvedProbes = remember { mutableStateMapOf<String, ProbeResult>() }
+    var probingUrls by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var selectedUrls by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    // Automatically probe missing file sizes in parallel so users always see exact sizes before downloading
+    LaunchedEffect(sniffedList.size) {
+        val toProbe = sniffedList.filter { !it.isStream && it.contentLength <= 0L && it.url !in resolvedProbes }.take(24)
+        if (toProbe.isEmpty()) return@LaunchedEffect
+        probingUrls = toProbe.map { it.url }.toSet()
+        val gate = Semaphore(4)
+        coroutineScope {
+            toProbe.map { res ->
+                async {
+                    gate.withPermit {
+                        val probed = onProbeResourceSize(res)
+                        if (probed != null) {
+                            resolvedProbes[res.url] = probed
+                        }
+                        probingUrls = probingUrls - res.url
+                    }
+                }
+            }.awaitAll()
+        }
+    }
+
+    val filteredList = remember(sniffedList.toList(), activeFilter) {
+        when (activeFilter) {
+            DetectedFilter.ALL -> sniffedList.toList()
+            DetectedFilter.FILES_MEDIA -> sniffedList.filter { it.category != DownloadCategory.IMAGE }
+            DetectedFilter.IMAGES -> sniffedList.filter { it.category == DownloadCategory.IMAGE }
+        }
+    }
+
+    val selectedResources = filteredList.filter { it.url in selectedUrls }
+    val selectedKnownBytes = selectedResources.mapNotNull { res ->
+        val len = resolvedProbes[res.url]?.contentLength?.takeIf { it > 0L } ?: res.contentLength.takeIf { it > 0L }
+        len
+    }.sum()
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -199,7 +315,7 @@ internal fun DetectedResourcesSheet(
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp)
+                .padding(bottom = 22.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -209,71 +325,207 @@ internal fun DetectedResourcesSheet(
                 Text(
                     text = stringResource(R.string.browser_detected_sheet_title),
                     style = MaterialTheme.typography.headlineMedium,
-                    color = VeloxColors.TextPrimary
+                    color = VeloxColors.TextPrimary,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    text = "Clear",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = VeloxColors.TextSecondary,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(onClick = onClearAll)
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (filteredList.size > 1) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    selectedUrls = if (selectedUrls.size == filteredList.size) {
+                                        emptySet()
+                                    } else {
+                                        filteredList.map { it.url }.toSet()
+                                    }
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Rounded.SelectAll, contentDescription = "Select all", tint = VeloxColors.CyanPrimary, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = if (selectedUrls.size == filteredList.size) "None" else "All",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = VeloxColors.CyanPrimary
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Clear",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = VeloxColors.TextSecondary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onClearAll)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Filter Pills
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                DetectedFilter.entries.forEach { filter ->
+                    val count = when (filter) {
+                        DetectedFilter.ALL -> sniffedList.size
+                        DetectedFilter.FILES_MEDIA -> sniffedList.count { it.category != DownloadCategory.IMAGE }
+                        DetectedFilter.IMAGES -> sniffedList.count { it.category == DownloadCategory.IMAGE }
+                    }
+                    val selected = filter == activeFilter
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(if (selected) VeloxColors.CyanPrimary else VeloxColors.ObsidianCard)
+                            .border(1.dp, if (selected) VeloxColors.CyanPrimary else VeloxColors.HairlineBorder, RoundedCornerShape(percent = 50))
+                            .clickable { activeFilter = filter }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text(
+                            text = "${filter.label} ($count)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (selected) VeloxColors.PitchBlack else VeloxColors.TextSecondary,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
 
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 8.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
             ) {
-                items(sniffedList, key = { it.url }) { resource ->
+                items(filteredList, key = { it.url }) { resource ->
+                    val probed = resolvedProbes[resource.url]
+                    val resolvedLength = probed?.contentLength?.takeIf { it > 0L } ?: resource.contentLength
+                    val isChecking = resource.url in probingUrls
+                    val isChecked = resource.url in selectedUrls
+                    val displayName = probed?.suggestedFileName?.takeIf {
+                        resource.fileName.startsWith("download_") || resource.fileName.endsWith(".bin")
+                    } ?: resource.fileName
+
                     OneUiSurfaceCard(
-                        containerColor = VeloxColors.ObsidianCard,
+                        containerColor = if (isChecked) VeloxColors.CyanContainer else VeloxColors.ObsidianCard,
+                        borderColor = if (isChecked) VeloxColors.CyanPrimary else VeloxColors.HairlineBorder,
                         cornerRadius = 20.dp,
-                        onClick = { onSelectResource(resource) }
+                        onClick = { onSelectResource(resource, probed) }
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Checkbox(
+                                checked = isChecked,
+                                onCheckedChange = { checked ->
+                                    selectedUrls = if (checked) selectedUrls + resource.url else selectedUrls - resource.url
+                                },
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = VeloxColors.CyanPrimary,
+                                    checkmarkColor = VeloxColors.PitchBlack,
+                                    uncheckedColor = VeloxColors.TextTertiary
+                                )
+                            )
                             CategoryIconBadge(category = resource.category)
-                            Spacer(modifier = Modifier.width(12.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = resource.fileName,
+                                    text = displayName,
                                     style = MaterialTheme.typography.titleMedium,
                                     color = VeloxColors.TextPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.MiddleEllipsis
                                 )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                val subtitle = buildString {
-                                    if (resource.isStream) append("HLS Stream • ")
-                                    if (resource.isPopupCapture) append("Pop-up • ")
-                                    if (resource.contentLength > 0L) {
-                                        append(FormatUtils.formatBytes(resource.contentLength))
-                                        append(" • ")
+                                Spacer(modifier = Modifier.height(3.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    // Pre-download File Size Pill
+                                    val sizeTag = when {
+                                        resolvedLength > 0L -> FormatUtils.formatBytes(resolvedLength)
+                                        resource.isStream -> "HLS Stream"
+                                        isChecking -> "Checking…"
+                                        else -> "Unknown size"
                                     }
-                                    append(FormatUtils.hostFromUrl(resource.url))
+                                    val sizeColor = when {
+                                        resolvedLength > 0L -> VeloxColors.CyanPrimary
+                                        resource.isStream -> VeloxColors.EmeraldSuccess
+                                        else -> VeloxColors.TextTertiary
+                                    }
+                                    Text(
+                                        text = sizeTag,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = sizeColor,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text("•", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
+                                    Text(
+                                        text = buildString {
+                                            if (resource.isPopupCapture) append("Pop-up • ")
+                                            append(FormatUtils.hostFromUrl(resource.url))
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = VeloxColors.TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
-                                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = VeloxColors.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             Spacer(modifier = Modifier.width(8.dp))
                             Box(
                                 modifier = Modifier
-                                    .size(48.dp)
+                                    .size(46.dp)
                                     .clip(CircleShape)
                                     .background(VeloxColors.CyanPrimary)
-                                    .clickable { onQuickDownload(resource, defaultSegments) },
+                                    .clickable { onQuickDownload(resource, defaultSegments, probed) },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Rounded.Download, contentDescription = "Download ${resource.fileName}", tint = VeloxColors.PitchBlack, modifier = Modifier.size(20.dp))
+                                Icon(Icons.Rounded.Download, contentDescription = "Download $displayName", tint = VeloxColors.PitchBlack, modifier = Modifier.size(20.dp))
                             }
                         }
                     }
+                }
+            }
+
+            if (selectedResources.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(
+                    onClick = {
+                        onBatchDownload(selectedResources, resolvedProbes.toMap(), defaultSegments)
+                    },
+                    shape = RoundedCornerShape(18.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = VeloxColors.CyanPrimary,
+                        contentColor = VeloxColors.PitchBlack
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("detected_batch_download_button")
+                ) {
+                    Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(19.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    val sizeSuffix = if (selectedKnownBytes > 0L) " • ${FormatUtils.formatBytes(selectedKnownBytes)}" else ""
+                    Text(
+                        text = "Download ${selectedResources.size} Selected$sizeSuffix",
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }
@@ -284,12 +536,42 @@ internal fun DetectedResourcesSheet(
 @Composable
 internal fun CapturedDownloadSheet(
     captured: SniffedResource,
+    initialProbe: ProbeResult?,
+    availableStorageBytes: Long,
     defaultSegments: Int,
-    onConfirm: (fileName: String, segments: Int) -> Unit,
+    onProbeResourceSize: suspend (SniffedResource) -> ProbeResult?,
+    onConfirm: (fileName: String, segments: Int, resolvedProbe: ProbeResult?) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var editableName by remember(captured.url) { mutableStateOf(captured.fileName) }
+    var resolvedProbe by remember(captured.url) { mutableStateOf(initialProbe) }
+    var isProbingSize by remember(captured.url) { mutableStateOf(initialProbe == null && captured.contentLength <= 0L && !captured.isStream) }
+    var editableName by remember(captured.url) {
+        mutableStateOf(
+            initialProbe?.suggestedFileName?.takeIf {
+                captured.fileName.startsWith("download_") || captured.fileName.endsWith(".bin")
+            } ?: captured.fileName
+        )
+    }
     var segments by remember(captured.url) { mutableIntStateOf(defaultSegments.coerceIn(1, 32)) }
+
+    // Automatically resolve file size BEFORE downloading whenever unknown
+    LaunchedEffect(captured.url) {
+        if (resolvedProbe == null && !captured.isStream) {
+            isProbingSize = true
+            val probed = onProbeResourceSize(captured)
+            if (probed != null) {
+                resolvedProbe = probed
+                if (editableName.startsWith("download_") || editableName.endsWith(".bin")) {
+                    editableName = probed.suggestedFileName
+                }
+            }
+            isProbingSize = false
+        }
+    }
+
+    val knownLength = resolvedProbe?.contentLength?.takeIf { it > 0L } ?: captured.contentLength
+    val supportsRanges = resolvedProbe?.supportsRanges ?: false
+    val lowSpace = availableStorageBytes > 0L && knownLength > 0L && knownLength > availableStorageBytes
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -308,7 +590,7 @@ internal fun CapturedDownloadSheet(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                CategoryIconBadge(category = captured.category)
+                CategoryIconBadge(category = resolvedProbe?.category ?: captured.category)
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -317,18 +599,77 @@ internal fun CapturedDownloadSheet(
                         color = VeloxColors.TextPrimary
                     )
                     Text(
-                        text = buildString {
-                            if (captured.contentLength > 0L) {
-                                append(FormatUtils.formatBytes(captured.contentLength))
-                                append(" • ")
-                            }
-                            if (captured.isStream) append("HLS Stream • ")
-                            append(FormatUtils.hostFromUrl(captured.url))
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VeloxColors.CyanPrimary
+                        text = FormatUtils.hostFromUrl(captured.url),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+
+            // Pre-Download File Size & Capabilities Card
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(VeloxColors.ObsidianCard)
+                    .border(
+                        1.dp,
+                        if (lowSpace) VeloxColors.CoralError.copy(alpha = 0.55f) else VeloxColors.CyanPrimary.copy(alpha = 0.32f),
+                        RoundedCornerShape(18.dp)
+                    )
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("File Size", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
+                    Spacer(modifier = Modifier.height(2.dp))
+                    if (isProbingSize) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = VeloxColors.CyanPrimary)
+                            Text("Checking size…", style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextSecondary)
+                        }
+                    } else {
+                        Text(
+                            text = when {
+                                knownLength > 0L -> FormatUtils.formatBytes(knownLength)
+                                captured.isStream -> "HLS Media Stream"
+                                else -> "Size not reported by host"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            color = if (knownLength > 0L) VeloxColors.CyanPrimary else VeloxColors.TextPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                if (supportsRanges || captured.isStream) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(VeloxColors.EmeraldContainer)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.Rounded.Bolt, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(14.dp))
+                        Text(
+                            text = if (captured.isStream) "Parallel HLS" else "Multi-TCP",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = VeloxColors.EmeraldSuccess,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            if (lowSpace) {
+                Text(
+                    text = "Warning: File exceeds free storage (${FormatUtils.formatBytes(availableStorageBytes)} left)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = VeloxColors.CoralError
+                )
             }
 
             OutlinedTextField(
@@ -368,11 +709,14 @@ internal fun CapturedDownloadSheet(
             }
 
             if (captured.cookies.isNotBlank()) {
-                Text(
-                    text = "Session cookies & referer attached automatically.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = VeloxColors.EmeraldSuccess
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(15.dp))
+                    Text(
+                        text = "Session cookies & referer attached automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.EmeraldSuccess
+                    )
+                }
             }
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -380,22 +724,28 @@ internal fun CapturedDownloadSheet(
                     onClick = onDismiss,
                     shape = RoundedCornerShape(18.dp),
                     border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
-                    modifier = Modifier.weight(1f).height(52.dp)
+                    modifier = Modifier.weight(0.9f).height(52.dp)
                 ) {
                     Text("Dismiss", color = VeloxColors.TextSecondary)
                 }
                 Button(
-                    onClick = { onConfirm(editableName.trim().ifBlank { captured.fileName }, segments) },
+                    onClick = { onConfirm(editableName.trim().ifBlank { captured.fileName }, segments, resolvedProbe) },
                     shape = RoundedCornerShape(18.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = VeloxColors.CyanPrimary, contentColor = VeloxColors.PitchBlack),
                     modifier = Modifier
-                        .weight(1.4f)
+                        .weight(1.5f)
                         .height(52.dp)
                         .testTag("browser_confirm_download_button")
                 ) {
                     Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(19.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.browser_start_turbo), fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (knownLength > 0L) "Download • ${FormatUtils.formatBytes(knownLength)}"
+                        else stringResource(R.string.browser_start_turbo),
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }

@@ -260,11 +260,43 @@ object WebDownloadSniffer {
                         var dl = a.getAttribute('download');
                         if (dl !== null) {
                             report(href, dl || a.innerText || '', 'application/octet-stream');
-                        } else if (/\.(mp4|mkv|webm|mp3|flac|zip|rar|7z|apk|pdf|iso|exe|dmg|m3u8)(\?|#|$)/i.test(href)) {
+                        } else if (/\.(mp4|mkv|webm|mp3|flac|zip|rar|7z|apk|pdf|iso|exe|dmg|m3u8|epub|docx|xlsx|pptx)(\?|#|$)/i.test(href)) {
                             report(href, '', '');
                         }
                     });
+                    var imgCount = 0;
+                    document.querySelectorAll('img').forEach(function(img) {
+                        if (imgCount >= 24) return;
+                        var w = img.naturalWidth || img.width || 0;
+                        var h = img.naturalHeight || img.height || 0;
+                        if (w >= 280 && h >= 180) {
+                            var src = img.currentSrc || img.src || img.getAttribute('data-src') || '';
+                            if (src && !/\.svg(\?|#|$)/i.test(src)) {
+                                report(src, '', 'image/jpeg');
+                                imgCount++;
+                            }
+                        }
+                    });
                 }
+            })();
+        """.trimIndent()
+    }
+
+    /**
+     * Captures the live rendered DOM HTML of the active webpage so the specialized
+     * ArticleExtractor can isolate the article body (even on JS-rendered pages) and convert it to PDF.
+     */
+    fun buildHtmlDumpScript(token: String): String {
+        val safeToken = org.json.JSONObject.quote(token)
+        return """
+            (function() {
+                try {
+                    var bridge = window.DownloaderXBridge;
+                    if (!bridge || !bridge.onPageHtmlCaptured) return;
+                    var html = document.documentElement ? document.documentElement.outerHTML : '';
+                    if (html.length > 4500000) { html = html.substring(0, 4500000); }
+                    bridge.onPageHtmlCaptured($safeToken, window.location.href || '', html);
+                } catch (e) {}
             })();
         """.trimIndent()
     }

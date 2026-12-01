@@ -1,6 +1,9 @@
 package dev.velox.downloader.data.repository
 
 import dev.velox.downloader.data.db.VeloxDao
+import dev.velox.downloader.data.model.ArticleExportOptions
+import dev.velox.downloader.data.model.DownloadTaskEntity
+import dev.velox.downloader.data.model.ExtractedArticle
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.TaskWithSegments
 import dev.velox.downloader.data.model.UserAgentPreset
@@ -28,6 +31,23 @@ class DownloadRepository(
         referer: String,
         cookieHeader: String = ""
     ): Result<ProbeResult> = engine.probeUrl(url, userAgent, referer, cookieHeader)
+
+    suspend fun extractArticleFromUrl(
+        url: String,
+        userAgent: String,
+        referer: String = "",
+        cookieHeader: String = ""
+    ): Result<ExtractedArticle> = engine.extractArticleFromUrl(url, userAgent, referer, cookieHeader)
+
+    suspend fun extractArticleFromHtml(
+        html: String,
+        sourceUrl: String
+    ): Result<ExtractedArticle> = engine.extractArticleFromHtml(html, sourceUrl)
+
+    suspend fun exportArticle(
+        article: ExtractedArticle,
+        options: ArticleExportOptions
+    ): Result<DownloadTaskEntity> = engine.exportArticle(article, options)
 
     suspend fun enqueueDownload(
         url: String,

@@ -278,3 +278,82 @@ data class SniffedResource(
     val isPopupCapture: Boolean = false,
     val detectedAt: Long = System.currentTimeMillis()
 )
+
+@Immutable
+data class ParsedCurlCommand(
+    val url: String,
+    val userAgent: String = "",
+    val referer: String = "",
+    val cookieHeader: String = "",
+    val explicitFileName: String = ""
+)
+
+enum class ArticleExportFormat(val label: String, val extension: String, val mimeType: String) {
+    PDF("PDF", "pdf", "application/pdf"),
+    READER_HTML("Clean HTML", "html", "text/html"),
+    MARKDOWN("Markdown", "md", "text/markdown"),
+    PLAIN_TEXT("Plain Text", "txt", "text/plain")
+}
+
+enum class ArticlePdfTheme(val label: String) {
+    CLEAN_LIGHT("Print White"),
+    WARM_SEPIA("Warm Sepia"),
+    AMOLED_DARK("AMOLED Dark")
+}
+
+enum class ArticleFontScale(val label: String, val multiplier: Float) {
+    COMPACT("Compact", 0.90f),
+    STANDARD("Standard", 1.0f),
+    LARGE("Large", 1.18f)
+}
+
+@Immutable
+data class ArticleExportOptions(
+    val fileName: String,
+    val format: ArticleExportFormat = ArticleExportFormat.PDF,
+    val pdfTheme: ArticlePdfTheme = ArticlePdfTheme.CLEAN_LIGHT,
+    val fontScale: ArticleFontScale = ArticleFontScale.STANDARD,
+    val includeImages: Boolean = true,
+    val includeSourceFooter: Boolean = true
+)
+
+sealed interface ArticleBlock {
+    @Immutable
+    data class Heading(val level: Int, val text: String) : ArticleBlock
+
+    @Immutable
+    data class Paragraph(val text: String) : ArticleBlock
+
+    @Immutable
+    data class BlockQuote(val text: String) : ArticleBlock
+
+    @Immutable
+    data class ListItem(val bullet: String, val text: String) : ArticleBlock
+
+    @Immutable
+    data class CodeBlock(val text: String) : ArticleBlock
+
+    @Immutable
+    data class TableBlock(val rows: List<List<String>>) : ArticleBlock
+
+    @Immutable
+    data class ImageBlock(val url: String, val caption: String = "") : ArticleBlock
+
+    data object Divider : ArticleBlock
+}
+
+@Immutable
+data class ExtractedArticle(
+    val title: String,
+    val byline: String = "",
+    val siteName: String = "",
+    val publishedDate: String = "",
+    val sourceUrl: String = "",
+    val leadImageUrl: String = "",
+    val excerpt: String = "",
+    val blocks: List<ArticleBlock> = emptyList(),
+    val wordCount: Int = 0,
+    val estimatedReadMinutes: Int = 1,
+    val imageCount: Int = 0
+)
+

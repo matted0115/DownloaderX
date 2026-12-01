@@ -4,8 +4,10 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import dev.velox.downloader.data.model.ArticleExportOptions
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadStatus
+import dev.velox.downloader.data.model.ExtractedArticle
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SniffedResource
 import dev.velox.downloader.data.model.SortMode
@@ -16,6 +18,10 @@ import dev.velox.downloader.data.prefs.VeloxSettings
 import dev.velox.downloader.data.repository.DownloadRepository
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.UrlParser
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -23,12 +29,22 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 sealed interface ProbeUiState {
     data object Idle : ProbeUiState
     data object Loading : ProbeUiState
     data class Success(val result: ProbeResult) : ProbeUiState
     data class Error(val message: String) : ProbeUiState
+}
+
+sealed interface ArticleUiState {
+    data object Idle : ArticleUiState
+    data class Extracting(val label: String) : ArticleUiState
+    data class Ready(val article: ExtractedArticle) : ArticleUiState
+    data class Exporting(val article: ExtractedArticle, val formatLabel: String) : ArticleUiState
+    data class Error(val message: String) : ArticleUiState
 }
 
 @Immutable
@@ -59,6 +75,15 @@ class VeloxViewModel(
     private val _probeState = MutableStateFlow<ProbeUiState>(ProbeUiState.Idle)
     val probeState: StateFlow<ProbeUiState> = _probeState.asStateFlow()
 
+    private val _batchProbeResults = MutableStateFlow<Map<String, ProbeResult>>(emptyMap())
+    val batchProbeResults: StateFlow<Map<String, ProbeResult>> = _batchProbeResults.asStateFlow()
+
+    private val _isBatchProbing = MutableStateFlow(false)
+    val isBatchProbing: StateFlow<Boolean> = _isBatchProbing.asStateFlow()
+
+    private val _articleState = MutableStateFlow<ArticleUiState>(ArticleUiState.Idle)
+    val articleState: StateFlow<ArticleUiState> = _articleState.asStateFlow()
+
     private val _hashingTaskIds = MutableStateFlow<Set<Long>>(emptySet())
     val hashingTaskIds: StateFlow<Set<Long>> = _hashingTaskIds.asStateFlow()
 
@@ -74,7 +99,13 @@ class VeloxViewModel(
     private val _clipboardBannerUrl = MutableStateFlow<String?>(null)
     val clipboardBannerUrl: StateFlow<String?> = _clipboardBannerUrl.asStateFlow()
 
+    private val _clipboardProbe = MutableStateFlow<ProbeResult?>(null)
+    val clipboardProbe: StateFlow<ProbeResult?> = _clipboardProbe.asStateFlow()
+
     private var lastDismissedClipboardUrl: String? = null
+    private var singleProbeJob: Job? = null
+    private var batchProbeJob: Job? = null
+    private var clipboardProbeJob: Job? = null
 
     private val filterControls = combine(_selectedFilter, _sortMode, _searchQuery, _storageMetrics) { filter, sort, query, storage ->
         FilterControls(filter, sort, query, storage.first, storage.second)
@@ -130,6 +161,7 @@ class VeloxViewModel(
     fun inspectClipboardText(rawClipboard: String?) {
         if (!uiState.value.settings.clipboardAutoDetect) {
             _clipboardBannerUrl.value = null
+            _clipboardProbe.value = null
             return
         }
         val firstUrl = UrlParser.extractFirstUrl(rawClipboard)
@@ -137,7 +169,21 @@ class VeloxViewModel(
             firstUrl != lastDismissedClipboardUrl &&
             uiState.value.allTasks.none { it.task.url == firstUrl }
         ) {
-            _clipboardBannerUrl.value = rawClipboard?.trim() ?: firstUrl
+            val trimmed = rawClipboard?.trim() ?: firstUrl
+            val changed = _clipboardBannerUrl.value != trimmed
+            _clipboardBannerUrl.value = trimmed
+            if (changed) {
+                clipboardProbeJob?.cancel()
+                _clipboardProbe.value = null
+                clipboardProbeJob = viewModelScope.launch {
+                    val ua = uiState.value.settings.defaultUserAgentPreset.value
+                    repository.probeUrl(firstUrl, ua, "", "").onSuccess { res ->
+                        if (_clipboardBannerUrl.value == trimmed) {
+                            _clipboardProbe.value = res
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -146,7 +192,9 @@ class VeloxViewModel(
         if (current != null) {
             lastDismissedClipboardUrl = UrlParser.extractFirstUrl(current) ?: current
         }
+        clipboardProbeJob?.cancel()
         _clipboardBannerUrl.value = null
+        _clipboardProbe.value = null
     }
 
     fun consumeIncomingUrl(): String? {
@@ -176,7 +224,14 @@ class VeloxViewModel(
 
     fun showBanner(message: String) { _statusBanner.value = message }
     fun clearBanner() { _statusBanner.value = null }
-    fun resetProbe() { _probeState.value = ProbeUiState.Idle }
+
+    fun resetProbe() {
+        singleProbeJob?.cancel()
+        batchProbeJob?.cancel()
+        _probeState.value = ProbeUiState.Idle
+        _batchProbeResults.value = emptyMap()
+        _isBatchProbing.value = false
+    }
 
     fun probeUrl(url: String, userAgent: String, referer: String, cookieHeader: String = "") {
         val extracted = UrlParser.extractFirstUrl(url)
@@ -184,12 +239,98 @@ class VeloxViewModel(
             _probeState.value = ProbeUiState.Error("Enter a valid HTTP or HTTPS URL")
             return
         }
-        viewModelScope.launch {
+        singleProbeJob?.cancel()
+        singleProbeJob = viewModelScope.launch {
             _probeState.value = ProbeUiState.Loading
             repository.probeUrl(extracted, userAgent, referer, cookieHeader)
                 .onSuccess { result -> _probeState.value = ProbeUiState.Success(result) }
                 .onFailure { err -> _probeState.value = ProbeUiState.Error(err.message ?: "Unable to reach host") }
         }
+    }
+
+    fun probeBatchUrls(
+        urls: List<String>,
+        userAgent: String,
+        referer: String,
+        cookieHeader: String
+    ) {
+        val targets = urls.distinct().take(25)
+        if (targets.isEmpty()) return
+        batchProbeJob?.cancel()
+        batchProbeJob = viewModelScope.launch {
+            _isBatchProbing.value = true
+            val gate = Semaphore(4)
+            try {
+                coroutineScope {
+                    targets.map { targetUrl ->
+                        async {
+                            gate.withPermit {
+                                repository.probeUrl(targetUrl, userAgent, referer, cookieHeader).onSuccess { res ->
+                                    _batchProbeResults.value = _batchProbeResults.value + (targetUrl to res)
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+            } finally {
+                _isBatchProbing.value = false
+            }
+        }
+    }
+
+    suspend fun probeSniffedResourceSize(resource: SniffedResource): ProbeResult? {
+        val ua = resource.userAgent.ifBlank { uiState.value.settings.defaultUserAgentPreset.value }
+        return repository.probeUrl(resource.url, ua, resource.referer, resource.cookies).getOrNull()
+    }
+
+    // Specialized Article Isolation & PDF Conversion
+    fun extractArticleFromUrl(
+        url: String,
+        userAgent: String = uiState.value.settings.defaultUserAgentPreset.value,
+        referer: String = "",
+        cookieHeader: String = ""
+    ) {
+        val clean = UrlParser.extractFirstUrl(url) ?: url.trim()
+        if (clean.isBlank()) {
+            _statusBanner.value = "Enter a valid article URL"
+            return
+        }
+        viewModelScope.launch {
+            _articleState.value = ArticleUiState.Extracting("Isolating article from ${clean.substringAfter("://").substringBefore('/')}…")
+            repository.extractArticleFromUrl(clean, userAgent, referer, cookieHeader)
+                .onSuccess { article -> _articleState.value = ArticleUiState.Ready(article) }
+                .onFailure { err -> _articleState.value = ArticleUiState.Error(err.message ?: "Could not isolate article") }
+        }
+    }
+
+    fun extractArticleFromHtml(html: String, sourceUrl: String) {
+        viewModelScope.launch {
+            val host = sourceUrl.substringAfter("://", "").substringBefore('/').ifBlank { "HTML page" }
+            _articleState.value = ArticleUiState.Extracting("Isolating article from $host…")
+            repository.extractArticleFromHtml(html, sourceUrl)
+                .onSuccess { article -> _articleState.value = ArticleUiState.Ready(article) }
+                .onFailure { err -> _articleState.value = ArticleUiState.Error(err.message ?: "Could not isolate article") }
+        }
+    }
+
+    fun exportArticle(article: ExtractedArticle, options: ArticleExportOptions) {
+        viewModelScope.launch {
+            _articleState.value = ArticleUiState.Exporting(article, options.format.label)
+            repository.exportArticle(article, options)
+                .onSuccess { savedTask ->
+                    refreshStorageUsage()
+                    _articleState.value = ArticleUiState.Idle
+                    val sizeText = if (savedTask.totalBytes > 0L) " (${dev.velox.downloader.ui.components.FormatUtils.formatBytes(savedTask.totalBytes)})" else ""
+                    _statusBanner.value = "Saved ${savedTask.fileName}$sizeText"
+                }
+                .onFailure { err ->
+                    _articleState.value = ArticleUiState.Error(err.message ?: "Failed to convert article")
+                }
+        }
+    }
+
+    fun clearArticleState() {
+        _articleState.value = ArticleUiState.Idle
     }
 
     fun enqueueFromInput(
@@ -201,10 +342,25 @@ class VeloxViewModel(
         cookieHeader: String,
         expectedChecksum: String
     ): Int {
-        val entries = UrlParser.parseBatchInput(rawUrlInput)
+        val curl = UrlParser.parseCurlCommand(rawUrlInput)
+        val entries = if (curl != null) {
+            listOf(
+                dev.velox.downloader.data.model.ParsedLinkEntry(
+                    url = curl.url,
+                    explicitFileName = curl.explicitFileName
+                )
+            )
+        } else {
+            UrlParser.parseBatchInput(rawUrlInput)
+        }
         if (entries.isEmpty()) return 0
 
+        val effectiveUa = if (curl != null && curl.userAgent.isNotBlank()) curl.userAgent else userAgent
+        val effectiveReferer = if (curl != null && curl.referer.isNotBlank() && referer.isBlank()) curl.referer else referer
+        val effectiveCookie = if (curl != null && curl.cookieHeader.isNotBlank() && cookieHeader.isBlank()) curl.cookieHeader else cookieHeader
+
         val probed = (_probeState.value as? ProbeUiState.Success)?.result
+        val batchProbes = _batchProbeResults.value
         viewModelScope.launch {
             entries.forEachIndexed { idx, entry ->
                 val name = if (entries.size == 1 && explicitFileName.isNotBlank()) {
@@ -217,19 +373,22 @@ class VeloxViewModel(
                 } else {
                     entry.expectedChecksum
                 }
-                val matchProbe = if (idx == 0 && probed != null && probed.originalUrl == entry.url) probed else null
+                val matchProbe = when {
+                    idx == 0 && probed != null && probed.originalUrl == entry.url -> probed
+                    else -> batchProbes[entry.url]
+                }
                 repository.enqueueDownload(
                     url = entry.url,
                     explicitFileName = name,
                     segmentCount = segmentCount,
-                    userAgent = userAgent,
-                    referer = referer,
-                    cookieHeader = cookieHeader,
+                    userAgent = effectiveUa,
+                    referer = effectiveReferer,
+                    cookieHeader = effectiveCookie,
                     expectedChecksum = checksum,
                     preProbed = matchProbe
                 )
             }
-            _probeState.value = ProbeUiState.Idle
+            resetProbe()
             dismissClipboardBanner()
             refreshStorageUsage()
             _statusBanner.value = if (entries.size == 1) {
@@ -241,7 +400,19 @@ class VeloxViewModel(
         return entries.size
     }
 
-    fun importLinksFromText(rawText: String) {
+    fun importFileText(rawText: String, fileNameHint: String = "") {
+        val lowerName = fileNameHint.lowercase()
+        val trimmed = rawText.trimStart()
+        val looksLikeHtml = lowerName.endsWith(".html") || lowerName.endsWith(".htm") ||
+            trimmed.startsWith("<!doctype html", ignoreCase = true) ||
+            trimmed.startsWith("<html", ignoreCase = true) ||
+            (trimmed.contains("<article", ignoreCase = true) && trimmed.contains("</p>", ignoreCase = true))
+
+        if (looksLikeHtml) {
+            extractArticleFromHtml(rawText, fileNameHint.ifBlank { "local.html" })
+            return
+        }
+
         val settings = uiState.value.settings
         val count = enqueueFromInput(
             rawUrlInput = rawText,
@@ -253,14 +424,15 @@ class VeloxViewModel(
             expectedChecksum = ""
         )
         if (count == 0) {
-            _statusBanner.value = "No valid links found in file"
+            _statusBanner.value = "No valid links or HTML article found in file"
         }
     }
 
     fun enqueueCapturedResource(
         resource: SniffedResource,
         overrideFileName: String = "",
-        segmentCount: Int = uiState.value.settings.defaultSegments
+        segmentCount: Int = uiState.value.settings.defaultSegments,
+        preProbed: ProbeResult? = null
     ) {
         viewModelScope.launch {
             val chosenName = overrideFileName.trim().ifBlank { resource.fileName }
@@ -270,10 +442,34 @@ class VeloxViewModel(
                 segmentCount = segmentCount,
                 userAgent = resource.userAgent.ifBlank { uiState.value.settings.defaultUserAgentPreset.value },
                 referer = resource.referer,
-                cookieHeader = resource.cookies
+                cookieHeader = resource.cookies,
+                preProbed = preProbed
             )
             refreshStorageUsage()
             _statusBanner.value = "Downloading $chosenName"
+        }
+    }
+
+    fun enqueueCapturedResources(
+        resources: List<SniffedResource>,
+        resolvedProbes: Map<String, ProbeResult>,
+        segmentCount: Int = uiState.value.settings.defaultSegments
+    ) {
+        if (resources.isEmpty()) return
+        viewModelScope.launch {
+            resources.forEach { resource ->
+                repository.enqueueDownload(
+                    url = resource.url,
+                    explicitFileName = resource.fileName,
+                    segmentCount = segmentCount,
+                    userAgent = resource.userAgent.ifBlank { uiState.value.settings.defaultUserAgentPreset.value },
+                    referer = resource.referer,
+                    cookieHeader = resource.cookies,
+                    preProbed = resolvedProbes[resource.url]
+                )
+            }
+            refreshStorageUsage()
+            _statusBanner.value = "Queued ${resources.size} file${if (resources.size == 1) "" else "s"} from Browser"
         }
     }
 

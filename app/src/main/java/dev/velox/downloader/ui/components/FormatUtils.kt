@@ -80,13 +80,21 @@ object FormatUtils {
         return sb.toString()
     }
 
-    fun readTextFromUri(context: Context, uri: Uri, maxBytes: Int = 2 * 1024 * 1024): String? {
+    fun readTextFromUri(context: Context, uri: Uri, maxBytes: Int = 5 * 1024 * 1024): String? {
         return runCatching {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 val bytes = input.readNBytes(maxBytes)
                 String(bytes, Charsets.UTF_8)
             }
         }.getOrNull()
+    }
+
+    fun resolveFileNameFromUri(context: Context, uri: Uri): String {
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment.orEmpty()
     }
 
     fun copyToClipboard(context: Context, label: String, text: String) {
