@@ -80,7 +80,7 @@ class StorageHelper(private val context: Context) {
         val dir = getDownloadsDirectory()
         var deletedCount = 0
         dir.listFiles()?.forEach { file ->
-            if ((file.name.endsWith(".veloxpart") || file.name.startsWith(".hls_")) &&
+            if ((file.name.endsWith(".veloxpart") || file.name.startsWith(".hls_") || file.name.startsWith(".dash_")) &&
                 file.absolutePath !in activePartPaths
             ) {
                 val deleted = if (file.isDirectory) file.deleteRecursively() else file.delete()

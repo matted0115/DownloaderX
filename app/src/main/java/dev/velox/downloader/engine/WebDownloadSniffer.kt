@@ -15,8 +15,8 @@ import java.net.URI
 object WebDownloadSniffer {
 
     private val downloadableExtensions = setOf(
-        "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "3gp", "m3u8", "mpd", "ts", "m2ts", "ogv",
-        "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "wma", "alac", "aiff",
+        "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "3gp", "m3u8", "mpd", "ts", "m2ts", "ogv", "mpg", "mpeg",
+        "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "wma", "alac", "aiff", "amr",
         "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "iso", "img", "tgz", "tbz2", "cbz", "cbr", "obb",
         "apk", "apks", "apkm", "xapk", "aab", "exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage", "jar", "bin", "ipa",
         "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub", "mobi", "azw3", "djvu", "rtf", "csv", "txt",
@@ -63,7 +63,9 @@ object WebDownloadSniffer {
     fun isPassiveTrackerSubresource(url: String, isMainFrame: Boolean): Boolean {
         if (isMainFrame) return false
         val lower = url.lowercase()
-        if (lower.contains("download") || lower.contains("attachment") || lower.contains(".m3u8") || lower.contains(".mp4")) {
+        if (lower.contains("download") || lower.contains("attachment") || lower.contains(".m3u8") ||
+            lower.contains(".mpd") || lower.contains(".mp4") || lower.contains(".webm")
+        ) {
             return false
         }
         val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
@@ -99,7 +101,8 @@ object WebDownloadSniffer {
 
         val isHls = ext == "m3u8" || lower.contains(".m3u8?") || lower.contains("format=m3u8") ||
             (lower.contains("/hls/") && (lower.contains("playlist") || lower.contains("master") || lower.contains("index")))
-        val isDash = ext == "mpd" || lower.contains(".mpd?")
+        val isDash = ext == "mpd" || lower.contains(".mpd?") || lower.contains("format=mpd") ||
+            (lower.contains("/dash/") && (lower.contains("manifest") || lower.contains("stream")))
         val hasPathDownloadHint = (lower.contains("/download/") || lower.contains("/releases/download/") || lower.contains("/files/")) &&
             ext.isNotEmpty() && ext !in ignoredExtensions
 
@@ -113,7 +116,7 @@ object WebDownloadSniffer {
 
         val mime = guessMimeFromExtension(ext, isHls, isDash)
         val rawName = UrlParser.extractFileName(url, null, mime)
-        val finalName = if (isHls && !rawName.endsWith(".ts", ignoreCase = true) && !rawName.endsWith(".mp4", ignoreCase = true)) {
+        val finalName = if ((isHls || isDash) && !rawName.endsWith(".ts", ignoreCase = true) && !rawName.endsWith(".mp4", ignoreCase = true)) {
             rawName.substringBeforeLast('.') + ".mp4"
         } else {
             rawName
@@ -128,6 +131,7 @@ object WebDownloadSniffer {
             cookies = cookies,
             userAgent = userAgent,
             isStream = isHls || isDash,
+            isDash = isDash,
             isPopupCapture = false
         )
     }
@@ -144,8 +148,9 @@ object WebDownloadSniffer {
     ): SniffedResource {
         val cleanMime = mimeType?.substringBefore(';')?.trim().orEmpty().ifBlank { "application/octet-stream" }
         val isHls = CategoryClassifier.isHlsUrlOrMime(url, cleanMime)
+        val isDash = CategoryClassifier.isDashUrlOrMime(url, cleanMime)
         val extracted = UrlParser.extractFileName(url, contentDisposition, cleanMime)
-        val finalName = if (isHls && !extracted.endsWith(".mp4", ignoreCase = true) && !extracted.endsWith(".ts", ignoreCase = true)) {
+        val finalName = if ((isHls || isDash) && !extracted.endsWith(".mp4", ignoreCase = true) && !extracted.endsWith(".ts", ignoreCase = true)) {
             extracted.substringBeforeLast('.') + ".mp4"
         } else {
             extracted
@@ -159,7 +164,8 @@ object WebDownloadSniffer {
             referer = referer,
             cookies = cookies,
             userAgent = userAgent,
-            isStream = isHls,
+            isStream = isHls || isDash,
+            isDash = isDash,
             isPopupCapture = isPopupCapture
         )
     }
@@ -239,6 +245,38 @@ object WebDownloadSniffer {
                         } catch (e) {}
                         return origClick.apply(this, arguments);
                     };
+
+                    // Catch HLS (.m3u8) and DASH (.mpd) manifests requested by HTML5 players (Shaka, hls.js, dash.js, Video.js)
+                    function reportStreamUrl(raw) {
+                        try {
+                            if (typeof raw !== 'string') return;
+                            var abs = new URL(raw, window.location.href).href;
+                            if (/\.m3u8(\?|#|$)/i.test(abs)) {
+                                bridge.onLinkDetected(tok, abs, '', 'application/vnd.apple.mpegurl');
+                            } else if (/\.mpd(\?|#|$)/i.test(abs)) {
+                                bridge.onLinkDetected(tok, abs, '', 'application/dash+xml');
+                            }
+                        } catch (e) {}
+                    }
+
+                    if (window.fetch) {
+                        var origFetch = window.fetch;
+                        window.fetch = function(input) {
+                            try {
+                                var u = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                                reportStreamUrl(u);
+                            } catch (e) {}
+                            return origFetch.apply(this, arguments);
+                        };
+                    }
+
+                    if (window.XMLHttpRequest && XMLHttpRequest.prototype.open) {
+                        var origXhrOpen = XMLHttpRequest.prototype.open;
+                        XMLHttpRequest.prototype.open = function(method, url) {
+                            try { reportStreamUrl(url); } catch (e) {}
+                            return origXhrOpen.apply(this, arguments);
+                        };
+                    }
                 }
 
                 if (${if (triggerDomScan) "true" else "false"}) {
@@ -260,7 +298,7 @@ object WebDownloadSniffer {
                         var dl = a.getAttribute('download');
                         if (dl !== null) {
                             report(href, dl || a.innerText || '', 'application/octet-stream');
-                        } else if (/\.(mp4|mkv|webm|mp3|flac|zip|rar|7z|apk|pdf|iso|exe|dmg|m3u8|epub|docx|xlsx|pptx)(\?|#|$)/i.test(href)) {
+                        } else if (/\.(mp4|mkv|webm|mp3|flac|zip|rar|7z|apk|pdf|iso|exe|dmg|m3u8|mpd|epub|docx|xlsx|pptx)(\?|#|$)/i.test(href)) {
                             report(href, '', '');
                         }
                     });

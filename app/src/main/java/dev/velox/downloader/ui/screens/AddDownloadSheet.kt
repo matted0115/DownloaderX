@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Radar
@@ -66,6 +67,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.velox.downloader.R
+import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.ParsedLinkEntry
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.UserAgentPreset
@@ -91,6 +93,7 @@ fun AddDownloadSheet(
     onResetProbe: () -> Unit,
     onImportFile: () -> Unit,
     onSaveArticleAsPdf: (url: String, userAgent: String, referer: String, cookieHeader: String) -> Unit,
+    onInspectStream: (url: String, userAgent: String, referer: String, cookieHeader: String) -> Unit,
     onOpenInBrowser: (url: String) -> Unit,
     onSubmit: (
         rawInput: String,
@@ -551,8 +554,9 @@ fun AddDownloadSheet(
                             }
                         }
                     } else {
-                        // Direct File Pre-Download Size & Info Card
+                        // Direct File / HLS / DASH Pre-Download Size & Info Card
                         val lowSpace = availableStorageBytes > 0L && res.contentLength > 0L && res.contentLength > availableStorageBytes
+                        val isStreamOrVideo = res.isAdaptiveStream || res.category == DownloadCategory.VIDEO
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -562,13 +566,13 @@ fun AddDownloadSheet(
                                     1.dp,
                                     when {
                                         lowSpace -> VeloxColors.CoralError.copy(alpha = 0.6f)
-                                        res.supportsRanges || res.isHlsStream -> VeloxColors.EmeraldSuccess.copy(alpha = 0.42f)
+                                        res.supportsRanges || res.isAdaptiveStream -> VeloxColors.EmeraldSuccess.copy(alpha = 0.42f)
                                         else -> VeloxColors.CyanPrimary.copy(alpha = 0.35f)
                                     },
                                     RoundedCornerShape(20.dp)
                                 )
                                 .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -581,19 +585,20 @@ fun AddDownloadSheet(
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Icon(
-                                        imageVector = if (res.supportsRanges || res.isHlsStream) Icons.Rounded.Bolt else Icons.Rounded.CheckCircle,
+                                        imageVector = if (res.supportsRanges || res.isAdaptiveStream) Icons.Rounded.Bolt else Icons.Rounded.CheckCircle,
                                         contentDescription = null,
-                                        tint = if (res.supportsRanges || res.isHlsStream) VeloxColors.EmeraldSuccess else VeloxColors.SkyGlow,
+                                        tint = if (res.supportsRanges || res.isAdaptiveStream) VeloxColors.EmeraldSuccess else VeloxColors.SkyGlow,
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
                                         text = when {
-                                            res.isHlsStream -> "HLS stream ready"
+                                            res.isDashStream -> "DASH stream ready (FFmpeg A+V)"
+                                            res.isHlsStream -> "HLS stream ready (FFmpeg)"
                                             res.supportsRanges -> stringResource(R.string.add_range_ready)
                                             else -> stringResource(R.string.add_single_stream)
                                         },
                                         style = MaterialTheme.typography.titleSmall,
-                                        color = if (res.supportsRanges || res.isHlsStream) VeloxColors.EmeraldSuccess else VeloxColors.SkyGlow,
+                                        color = if (res.supportsRanges || res.isAdaptiveStream) VeloxColors.EmeraldSuccess else VeloxColors.SkyGlow,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -609,9 +614,12 @@ fun AddDownloadSheet(
                                         .testTag("add_probed_file_size_badge")
                                 ) {
                                     Text(
-                                        text = if (res.contentLength > 0L) FormatUtils.formatBytes(res.contentLength)
-                                        else if (res.isHlsStream) "Live / HLS"
-                                        else "Size unknown",
+                                        text = when {
+                                            res.contentLength > 0L -> FormatUtils.formatBytes(res.contentLength)
+                                            res.isDashStream -> "DASH"
+                                            res.isHlsStream -> "HLS"
+                                            else -> "Size unknown"
+                                        },
                                         style = MaterialTheme.typography.labelMedium,
                                         color = VeloxColors.CyanPrimary,
                                         fontWeight = FontWeight.Bold
@@ -625,6 +633,30 @@ fun AddDownloadSheet(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            if (isStreamOrVideo) {
+                                Button(
+                                    onClick = {
+                                        val effUa = parsedCurl?.userAgent?.takeIf { it.isNotBlank() } ?: selectedUa.value
+                                        onInspectStream(res.finalUrl, effUa, refererText, cookieText)
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = VeloxColors.EmeraldSuccess,
+                                        contentColor = VeloxColors.PitchBlack
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(44.dp)
+                                        .testTag("add_choose_quality_button")
+                                ) {
+                                    Icon(Icons.Rounded.HighQuality, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (res.isAdaptiveStream) "Choose Quality, Audio & Format" else "Format & Audio Options",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                             if (lowSpace) {
                                 Text(
                                     text = "Not enough free storage (${FormatUtils.formatBytes(availableStorageBytes)} left)",

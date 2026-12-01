@@ -5,6 +5,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.Dns
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
@@ -13,52 +14,86 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.net.SocketFactory
 
 /**
- * High-speed in-memory DNS cache with multi-IP CDN edge rotation across parallel TCP workers.
+ * High-speed in-memory DNS cache with IPv4-preferred healthy CDN edge rotation across parallel TCP workers.
+ * Deprioritizes failing edge IPs for 30s so stalled sockets automatically reconnect to fast edges.
  */
 class FastDnsCache(
     private val ttlMs: Long = 120_000L
 ) : Dns {
 
     private data class CacheEntry(
-        val addresses: List<InetAddress>,
+        val ipv4: List<InetAddress>,
+        val ipv6: List<InetAddress>,
         val expiresAtMs: Long,
         val cursor: AtomicInteger = AtomicInteger(0)
     )
 
     private val cache = ConcurrentHashMap<String, CacheEntry>()
+    private val failedEdgeCooldowns = ConcurrentHashMap<String, Long>()
 
     @Volatile
     var rotateEdgeIps: Boolean = true
 
+    fun reportFailedAddress(hostname: String, address: InetAddress?) {
+        val ip = address?.hostAddress ?: return
+        failedEdgeCooldowns["$hostname|$ip"] = System.currentTimeMillis() + 30_000L
+    }
+
     override fun lookup(hostname: String): List<InetAddress> {
         val now = System.currentTimeMillis()
         val cached = cache[hostname]
-        val entry = if (cached != null && cached.expiresAtMs > now && cached.addresses.isNotEmpty()) {
+        val entry = if (cached != null && cached.expiresAtMs > now && (cached.ipv4.isNotEmpty() || cached.ipv6.isNotEmpty())) {
             cached
         } else {
             val resolved = Dns.SYSTEM.lookup(hostname)
-            CacheEntry(resolved, now + ttlMs).also { fresh ->
+            val v4 = resolved.filterIsInstance<Inet4Address>()
+            val v6 = resolved.filter { it !is Inet4Address }
+            CacheEntry(v4, v6, now + ttlMs).also { fresh ->
                 if (resolved.isNotEmpty()) cache[hostname] = fresh
             }
         }
 
-        val addrs = entry.addresses
-        if (!rotateEdgeIps || addrs.size <= 1) return addrs
+        // Prefer IPv4 edges first when mixed IPv4/IPv6 exist to prevent carrier IPv6 half-open connect delays
+        val primaryPool = if (entry.ipv4.isNotEmpty()) entry.ipv4 else entry.ipv6
+        val secondaryPool = if (entry.ipv4.isNotEmpty()) entry.ipv6 else emptyList()
 
-        val shift = (entry.cursor.getAndIncrement() and Int.MAX_VALUE) % addrs.size
-        if (shift == 0) return addrs
-        return ArrayList<InetAddress>(addrs.size).apply {
-            for (i in addrs.indices) add(addrs[(i + shift) % addrs.size])
+        val rotatedPrimary = if (rotateEdgeIps && primaryPool.size > 1) {
+            val shift = (entry.cursor.getAndIncrement() and Int.MAX_VALUE) % primaryPool.size
+            if (shift == 0) primaryPool else ArrayList<InetAddress>(primaryPool.size).apply {
+                for (i in primaryPool.indices) add(primaryPool[(i + shift) % primaryPool.size])
+            }
+        } else {
+            primaryPool
         }
+
+        val combined = if (secondaryPool.isEmpty()) rotatedPrimary else rotatedPrimary + secondaryPool
+        if (failedEdgeCooldowns.isEmpty()) return combined
+
+        // Move any recently failed edge IPs to the back without dropping them completely
+        val healthy = ArrayList<InetAddress>(combined.size)
+        val cooledDown = ArrayList<InetAddress>(2)
+        for (addr in combined) {
+            val key = "$hostname|${addr.hostAddress}"
+            val until = failedEdgeCooldowns[key]
+            if (until != null && until > now) {
+                cooledDown.add(addr)
+            } else {
+                if (until != null) failedEdgeCooldowns.remove(key)
+                healthy.add(addr)
+            }
+        }
+        if (cooledDown.isNotEmpty()) healthy.addAll(cooledDown)
+        return healthy
     }
 }
 
 /**
- * Tunes TCP sockets with a 2 MB kernel receive window, TCP_NODELAY, and IPTOS_THROUGHPUT
- * to saturate Wi-Fi 6E/7 and 5G high-BDP pipes at peak velocity.
+ * Tunes TCP sockets with a 4 MB kernel receive window, 256 KB send window, TCP_NODELAY,
+ * and IPTOS_THROUGHPUT to saturate Wi-Fi 6E/7 and 5G high-BDP pipes at peak velocity.
  */
 class HighThroughputSocketFactory(
-    private val receiveBufferBytes: Int = 2 * 1024 * 1024
+    private val receiveBufferBytes: Int = 4 * 1024 * 1024,
+    private val sendBufferBytes: Int = 256 * 1024
 ) : SocketFactory() {
 
     private val delegate = getDefault()
@@ -67,6 +102,7 @@ class HighThroughputSocketFactory(
         runCatching {
             tcpNoDelay = true
             receiveBufferSize = receiveBufferBytes
+            sendBufferSize = sendBufferBytes
             keepAlive = true
             trafficClass = 0x08 // IPTOS_THROUGHPUT
         }

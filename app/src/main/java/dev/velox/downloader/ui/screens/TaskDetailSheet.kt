@@ -25,10 +25,12 @@ import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.VerticalAlignTop
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -61,6 +63,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.velox.downloader.R
+import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.TaskWithSegments
 import dev.velox.downloader.engine.LiveSegmentSnapshot
@@ -79,9 +82,12 @@ fun TaskDetailSheet(
     item: TaskWithSegments,
     liveMetrics: TaskLiveMetrics?,
     isHashing: Boolean,
+    isExtractingAudio: Boolean,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onRetry: () -> Unit,
+    onPrioritize: () -> Unit,
+    onExtractAudio: () -> Unit,
     onUpdateUrl: (String) -> Unit,
     onRename: (String) -> Unit,
     onVerifySha256: () -> Unit,
@@ -147,7 +153,12 @@ fun TaskDetailSheet(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         StatusPill(status = task.status)
                         Text(
-                            text = if (task.isHlsStream) "HLS Stream" else if (task.supportsRanges) "Multi-Segment" else "Single Stream",
+                            text = when {
+                                task.isDashStream -> "DASH A+V (FFmpeg)"
+                                task.isHlsStream -> "HLS Stream (FFmpeg)"
+                                task.supportsRanges -> "Multi-TCP"
+                                else -> "Single Stream"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = VeloxColors.TextSecondary
                         )
@@ -301,7 +312,7 @@ fun TaskDetailSheet(
             // Primary Action Row
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 when (task.status) {
-                    DownloadStatus.DOWNLOADING, DownloadStatus.PROBING, DownloadStatus.QUEUED -> {
+                    DownloadStatus.DOWNLOADING, DownloadStatus.PROBING, DownloadStatus.MUXING -> {
                         Button(
                             onClick = onPause,
                             shape = RoundedCornerShape(18.dp),
@@ -310,7 +321,29 @@ fun TaskDetailSheet(
                         ) {
                             Icon(Icons.Rounded.Pause, contentDescription = null)
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Pause", fontWeight = FontWeight.Bold)
+                            Text(if (task.status == DownloadStatus.MUXING) "Cancel Mux" else "Pause", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    DownloadStatus.QUEUED -> {
+                        Button(
+                            onClick = onPrioritize,
+                            shape = RoundedCornerShape(18.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = VeloxColors.CyanPrimary, contentColor = VeloxColors.PitchBlack),
+                            modifier = Modifier.weight(1.2f).height(52.dp).testTag("detail_prioritize_button")
+                        ) {
+                            Icon(Icons.Rounded.VerticalAlignTop, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Download Next", fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = onPause,
+                            shape = RoundedCornerShape(18.dp),
+                            border = BorderStroke(1.dp, VeloxColors.AmberPaused.copy(alpha = 0.5f)),
+                            modifier = Modifier.weight(0.8f).height(52.dp).testTag("detail_pause_button")
+                        ) {
+                            Icon(Icons.Rounded.Pause, contentDescription = null, tint = VeloxColors.AmberPaused)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Pause", color = VeloxColors.AmberPaused)
                         }
                     }
                     DownloadStatus.PAUSED -> {
@@ -358,6 +391,30 @@ fun TaskDetailSheet(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(stringResource(R.string.detail_share_file), color = VeloxColors.TextPrimary)
                         }
+                    }
+                }
+            }
+
+            // FFmpeg Audio Extraction for Completed Videos
+            if (task.status == DownloadStatus.COMPLETED && task.category == DownloadCategory.VIDEO) {
+                OutlinedButton(
+                    onClick = onExtractAudio,
+                    enabled = !isExtractingAudio,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("detail_extract_audio_button")
+                ) {
+                    if (isExtractingAudio) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.VioletAccent)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Extracting lossless M4A audio…", color = VeloxColors.VioletAccent)
+                    } else {
+                        Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = VeloxColors.VioletAccent, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Extract Audio Track (M4A)", color = VeloxColors.VioletAccent, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }

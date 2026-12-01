@@ -34,7 +34,7 @@ interface VeloxDao {
     @Query("SELECT * FROM download_tasks WHERE status = :status ORDER BY createdAt ASC")
     suspend fun getTasksByStatus(status: DownloadStatus): List<DownloadTaskEntity>
 
-    @Query("SELECT * FROM download_tasks WHERE status IN ('DOWNLOADING', 'PROBING')")
+    @Query("SELECT * FROM download_tasks WHERE status IN ('DOWNLOADING', 'PROBING', 'MUXING')")
     suspend fun getRunningTasks(): List<DownloadTaskEntity>
 
     @Query("SELECT * FROM download_segments WHERE taskId = :taskId ORDER BY segmentIndex ASC")
@@ -104,6 +104,9 @@ interface VeloxDao {
     @Query("DELETE FROM download_tasks WHERE status = 'COMPLETED'")
     suspend fun deleteCompletedTasks()
 
-    @Query("UPDATE download_tasks SET status = 'PAUSED', errorMessage = :reason WHERE status IN ('DOWNLOADING', 'PROBING', 'QUEUED')")
+    @Query("UPDATE download_tasks SET createdAt = :priorityTimestamp, status = 'QUEUED', errorMessage = '' WHERE id = :taskId")
+    suspend fun prioritizeQueuedTask(taskId: Long, priorityTimestamp: Long)
+
+    @Query("UPDATE download_tasks SET status = 'PAUSED', errorMessage = :reason WHERE status IN ('DOWNLOADING', 'PROBING', 'MUXING', 'QUEUED')")
     suspend fun pauseAllActiveTasksInDb(reason: String = "")
 }

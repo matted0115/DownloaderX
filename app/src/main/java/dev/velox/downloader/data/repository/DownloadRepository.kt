@@ -5,6 +5,8 @@ import dev.velox.downloader.data.model.ArticleExportOptions
 import dev.velox.downloader.data.model.DownloadTaskEntity
 import dev.velox.downloader.data.model.ExtractedArticle
 import dev.velox.downloader.data.model.ProbeResult
+import dev.velox.downloader.data.model.StreamManifestInfo
+import dev.velox.downloader.data.model.StreamSelectionSpec
 import dev.velox.downloader.data.model.TaskWithSegments
 import dev.velox.downloader.data.model.UserAgentPreset
 import dev.velox.downloader.data.prefs.VeloxPreferences
@@ -31,6 +33,20 @@ class DownloadRepository(
         referer: String,
         cookieHeader: String = ""
     ): Result<ProbeResult> = engine.probeUrl(url, userAgent, referer, cookieHeader)
+
+    suspend fun inspectStreamManifest(
+        url: String,
+        userAgent: String,
+        referer: String = "",
+        cookieHeader: String = ""
+    ): Result<StreamManifestInfo> = engine.inspectStreamManifest(url, userAgent, referer, cookieHeader)
+
+    suspend fun enqueueStreamDownload(
+        manifest: StreamManifestInfo,
+        selection: StreamSelectionSpec,
+        fileName: String,
+        segmentCount: Int
+    ): Long = engine.enqueueStreamDownload(manifest, selection, fileName, segmentCount)
 
     suspend fun extractArticleFromUrl(
         url: String,
@@ -79,6 +95,9 @@ class DownloadRepository(
     suspend fun pauseTask(taskId: Long) = engine.pauseTask(taskId)
     suspend fun resumeTask(taskId: Long) = engine.resumeTask(taskId)
     suspend fun retryTask(taskId: Long) = engine.retryTask(taskId)
+    suspend fun prioritizeTask(taskId: Long) = engine.prioritizeTask(taskId)
+    suspend fun extractAudioFromTask(taskId: Long, format: String = "m4a"): Result<DownloadTaskEntity> =
+        engine.extractAudioFromTask(taskId, format)
     suspend fun updateTaskUrl(taskId: Long, newUrl: String): Result<Unit> = engine.updateTaskUrl(taskId, newUrl)
     suspend fun renameTask(taskId: Long, newFileName: String): Result<Unit> = engine.renameTask(taskId, newFileName)
     suspend fun deleteTask(taskId: Long, deleteFileFromDisk: Boolean) = engine.deleteTask(taskId, deleteFileFromDisk)

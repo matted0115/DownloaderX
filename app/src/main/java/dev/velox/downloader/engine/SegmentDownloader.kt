@@ -187,17 +187,20 @@ internal class SegmentDownloader(
 
         try {
             coroutineScope {
+                val minRetainedWorkers = minOf(workerCount, 4)
                 val workers = (0 until workerCount).map { workerIdx ->
                     async(Dispatchers.IO) {
+                        var lastWorkerSpeed = 0L
+                        var rateLimitStrikes = 0
                         try {
-                            // Tiny staggered launch (0..60ms) avoids SYN flood drops on strict routers
-                            if (workerIdx > 3) delay((workerIdx - 3) * 12L)
+                            // Open first 8 sockets immediately; tiny 4ms stagger beyond 8 avoids router SYN drops
+                            if (workerIdx >= 8) delay((workerIdx - 7) * 4L)
                             while (isActive) {
                                 val segment = stealMutex.withLock {
                                     if (pendingQueue.isNotEmpty()) {
                                         pendingQueue.removeFirst()
                                     } else if (settingsProvider().workStealingEnabled) {
-                                        tryStealSlowestSegment(task.id, segmentsList, nextSegIdx)
+                                        tryStealSlowestSegment(task.id, segmentsList, nextSegIdx, lastWorkerSpeed)
                                     } else {
                                         null
                                     }
@@ -213,15 +216,19 @@ internal class SegmentDownloader(
                                         registerCall = registerCall,
                                         unregisterCall = unregisterCall
                                     )
+                                    lastWorkerSpeed = segment.recentBytesPerSec.get()
+                                    rateLimitStrikes = 0
                                 } catch (_: RateLimitedWorkerException) {
-                                    // Put unfinished segment back for surviving peers and gracefully retire this extra worker
+                                    // Put unfinished segment back for surviving peers; retry twice with jittered backoff before shedding worker
                                     if (!segment.done.get()) {
                                         stealMutex.withLock { pendingQueue.addLast(segment) }
                                     }
-                                    if (activeWorkersCount.get() > 2) {
+                                    rateLimitStrikes++
+                                    if (rateLimitStrikes >= 3 && activeWorkersCount.get() > minRetainedWorkers) {
                                         break
                                     } else {
-                                        delay(1_500L)
+                                        val jitter = ((workerIdx * 97) % 350).toLong()
+                                        delay((650L * rateLimitStrikes).coerceAtMost(2_200L) + jitter)
                                     }
                                 }
                             }
@@ -251,7 +258,8 @@ internal class SegmentDownloader(
     private suspend fun tryStealSlowestSegment(
         taskId: Long,
         segmentsList: CopyOnWriteArrayList<MutableSegmentRuntime>,
-        nextSegIdx: AtomicInteger
+        nextSegIdx: AtomicInteger,
+        thiefSpeedBps: Long
     ): MutableSegmentRuntime? {
         val candidate = segmentsList
             .filter { it.active.get() && !it.done.get() && it.remainingBytes() >= MIN_STEAL_SPLIT_BYTES }
@@ -263,9 +271,13 @@ internal class SegmentDownloader(
         val remaining = oldEnd - current + 1L
         if (remaining < MIN_STEAL_SPLIT_BYTES) return null
 
-        val mid = current + (remaining / 2L)
+        // Ratio-weighted split: faster finishing workers steal 60% of the slowest straggler's tail
+        val victimSpeed = candidate.recentBytesPerSec.get().coerceAtLeast(1L)
+        val keepFraction = if (thiefSpeedBps > victimSpeed * 2L) 0.40 else 0.50
+        val keepBytes = (remaining * keepFraction).toLong().coerceAtLeast(24L * 1024L)
+        val mid = (current + keepBytes).coerceAtMost(oldEnd)
         val newCandidateEnd = mid - 1L
-        if (!candidate.endByte.compareAndSet(oldEnd, newCandidateEnd)) return null
+        if (newCandidateEnd < current || !candidate.endByte.compareAndSet(oldEnd, newCandidateEnd)) return null
 
         val newIndex = nextSegIdx.getAndIncrement()
         val newId = dao.insertSegment(
@@ -335,14 +347,14 @@ internal class SegmentDownloader(
                         val watchdog = if (settingsProvider().turboModeEnabled) {
                             launch {
                                 while (isActive) {
-                                    delay(2_500L)
+                                    delay(1_500L)
                                     if (segment.done.get()) break
                                     val now = System.currentTimeMillis()
                                     val idleMs = now - segment.lastProgressMs.get()
                                     val elapsedSinceStart = now - segment.startedAtMs.get()
 
-                                    // 1) Recycle stalled socket (0 bytes for >7s)
-                                    if (idleMs > 7_000L) {
+                                    // 1) Recycle stalled socket quickly (0 bytes for >4.5s)
+                                    if (idleMs > 4_500L) {
                                         recycledByWatchdog.set(true)
                                         call.cancel()
                                         break
@@ -350,7 +362,7 @@ internal class SegmentDownloader(
 
                                     // 2) Sustained Peak-Speed Straggler Replacement:
                                     // If this socket is severely throttled compared to sibling workers, recycle onto a fresh TCP socket & edge IP
-                                    if (elapsedSinceStart > 6_000L && segment.remainingBytes() > STRAGGLER_MIN_BYTES) {
+                                    if (elapsedSinceStart > 3_500L && segment.remainingBytes() > STRAGGLER_MIN_BYTES) {
                                         val peerSpeeds = allSegments
                                             .filter { it.active.get() && !it.done.get() && it.id != segment.id }
                                             .map { it.recentBytesPerSec.get() }
@@ -358,7 +370,7 @@ internal class SegmentDownloader(
                                         if (peerSpeeds.size >= 2) {
                                             val peerAvg = peerSpeeds.average().toLong()
                                             val mySpeed = segment.recentBytesPerSec.get()
-                                            if (peerAvg > 512_000L && mySpeed < 200_000L && mySpeed < (peerAvg * 18L / 100L)) {
+                                            if (peerAvg > 320_000L && mySpeed < (peerAvg * 25L / 100L)) {
                                                 recycledByWatchdog.set(true)
                                                 call.cancel()
                                                 break
@@ -565,8 +577,8 @@ internal class SegmentDownloader(
     }
 
     companion object {
-        const val MIN_MULTI_SEGMENT_BYTES = 192L * 1024L
-        private const val MIN_STEAL_SPLIT_BYTES = 64L * 1024L
-        private const val STRAGGLER_MIN_BYTES = 384L * 1024L
+        const val MIN_MULTI_SEGMENT_BYTES = 128L * 1024L
+        private const val MIN_STEAL_SPLIT_BYTES = 48L * 1024L
+        private const val STRAGGLER_MIN_BYTES = 256L * 1024L
     }
 }

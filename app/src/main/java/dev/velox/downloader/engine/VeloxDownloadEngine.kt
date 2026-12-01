@@ -17,8 +17,14 @@ import dev.velox.downloader.data.model.DownloadTaskEntity
 import dev.velox.downloader.data.model.ExtractedArticle
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SegmentState
+import dev.velox.downloader.data.model.StreamManifestInfo
+import dev.velox.downloader.data.model.StreamProtocol
+import dev.velox.downloader.data.model.StreamSelectionSpec
+import dev.velox.downloader.data.model.StreamVideoVariant
 import dev.velox.downloader.data.prefs.VeloxPreferences
 import dev.velox.downloader.data.prefs.VeloxSettings
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -71,7 +77,9 @@ class VeloxDownloadEngine(
     private val limiter = TokenBucketLimiter()
     private val speedTracker = SpeedTracker(historyCapacity = 40)
     private val fastDns = FastDnsCache(ttlMs = 120_000L)
-    private val socketFactory = HighThroughputSocketFactory(receiveBufferBytes = 2 * 1024 * 1024)
+    private val socketFactory = HighThroughputSocketFactory(receiveBufferBytes = 4 * 1024 * 1024)
+    private val muxer = MediaMuxerEngine()
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     /** Standard HTTP/2 + HTTP/1.1 client for probing, redirects, single-stream, and HLS. */
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
@@ -116,7 +124,8 @@ class VeloxDownloadEngine(
         .retryOnConnectionFailure(true)
         .build()
 
-    private val hlsDownloader = HlsDownloader(okHttpClient, limiter)
+    private val hlsDownloader = HlsDownloader(okHttpClient, turboRangeClient, limiter, muxer)
+    private val dashDownloader = DashDownloader(okHttpClient, turboRangeClient, limiter, muxer)
     private val articlePdfRenderer = ArticlePdfRenderer(okHttpClient)
     private val probeCache = ConcurrentHashMap<String, Pair<Long, ProbeResult>>()
     private val segmentDownloader = SegmentDownloader(
@@ -420,12 +429,13 @@ class VeloxDownloadEngine(
 
             val cleanMime = contentType?.substringBefore(';')?.trim().orEmpty().ifBlank { "application/octet-stream" }
             val isHls = CategoryClassifier.isHlsUrlOrMime(finalUrl, cleanMime)
+            val isDash = CategoryClassifier.isDashUrlOrMime(finalUrl, cleanMime)
             val isHtml = (cleanMime.equals("text/html", ignoreCase = true) ||
                 cleanMime.equals("application/xhtml+xml", ignoreCase = true)) &&
-                contentDisposition.isNullOrBlank() && !isHls
+                contentDisposition.isNullOrBlank() && !isHls && !isDash
 
             var suggestedName = UrlParser.extractFileName(finalUrl, contentDisposition, cleanMime)
-            if (isHls && !suggestedName.endsWith(".mp4", ignoreCase = true) && !suggestedName.endsWith(".ts", ignoreCase = true)) {
+            if ((isHls || isDash) && !suggestedName.endsWith(".mp4", ignoreCase = true) && !suggestedName.endsWith(".ts", ignoreCase = true)) {
                 suggestedName = suggestedName.substringBeforeLast('.') + ".mp4"
             }
 
@@ -439,11 +449,194 @@ class VeloxDownloadEngine(
                 etag = etag,
                 category = CategoryClassifier.classify(suggestedName, cleanMime),
                 isHtmlPage = isHtml,
-                isHlsStream = isHls
+                isHlsStream = isHls,
+                isDashStream = isDash
             )
             if (probeCache.size > 120) probeCache.clear()
             probeCache[cacheKey] = now to result
             result
+        }
+    }
+
+    /**
+     * Inspects an HLS (.m3u8), MPEG-DASH (.mpd), or direct media URL and returns all selectable
+     * video resolutions, codecs, audio tracks, duration, and estimated file sizes.
+     */
+    suspend fun inspectStreamManifest(
+        url: String,
+        userAgent: String = currentSettings.defaultUserAgentPreset.value,
+        referer: String = "",
+        cookieHeader: String = ""
+    ): Result<StreamManifestInfo> = withContext(Dispatchers.IO) {
+        val cleanUrl = url.trim()
+        val ua = userAgent.ifBlank { currentSettings.defaultUserAgentPreset.value }
+
+        when {
+            CategoryClassifier.isDashUrlOrMime(cleanUrl) -> {
+                dashDownloader.inspectManifest(cleanUrl, ua, referer, cookieHeader)
+            }
+            CategoryClassifier.isHlsUrlOrMime(cleanUrl) -> {
+                hlsDownloader.inspectPlaylist(cleanUrl, ua, referer, cookieHeader)
+            }
+            else -> {
+                val probeRes = probeUrl(cleanUrl, ua, referer, cookieHeader)
+                probeRes.fold(
+                    onSuccess = { probe ->
+                        when {
+                            probe.isDashStream -> dashDownloader.inspectManifest(probe.finalUrl, ua, referer, cookieHeader)
+                            probe.isHlsStream -> hlsDownloader.inspectPlaylist(probe.finalUrl, ua, referer, cookieHeader)
+                            else -> {
+                                val title = probe.suggestedFileName.substringBeforeLast('.').ifBlank { "media_download" }
+                                val extBadge = probe.suggestedFileName.substringAfterLast('.', "").uppercase().ifBlank { "MEDIA" }
+                                Result.success(
+                                    StreamManifestInfo(
+                                        sourceUrl = probe.finalUrl,
+                                        protocol = StreamProtocol.DIRECT,
+                                        suggestedTitle = title,
+                                        videoVariants = listOf(
+                                            StreamVideoVariant(
+                                                id = "direct_0",
+                                                label = "Original Source Quality",
+                                                codecBadge = extBadge,
+                                                estimatedBytes = probe.contentLength,
+                                                mediaUrl = probe.finalUrl,
+                                                mimeType = probe.mimeType,
+                                                hasEmbeddedAudio = true
+                                            )
+                                        ),
+                                        audioTracks = emptyList(),
+                                        userAgent = ua,
+                                        referer = referer,
+                                        cookieHeader = cookieHeader
+                                    )
+                                )
+                            }
+                        }
+                    },
+                    onFailure = { Result.failure(it) }
+                )
+            }
+        }
+    }
+
+    /**
+     * Enqueues a quality/format-selected HLS, DASH, or direct media download task.
+     */
+    suspend fun enqueueStreamDownload(
+        manifest: StreamManifestInfo,
+        selection: StreamSelectionSpec,
+        fileName: String,
+        segmentCount: Int = currentSettings.defaultSegments
+    ): Long {
+        val ext = selection.outputContainer.lowercase().removePrefix(".").ifBlank {
+            if (selection.audioOnly) "m4a" else "mp4"
+        }
+        val baseStem = fileName.trim().ifBlank { manifest.suggestedTitle }
+            .replace(Regex("""\.(mp4|mkv|webm|ts|m4a|opus|mp3|aac|m3u8|mpd)$""", RegexOption.IGNORE_CASE), "")
+            .ifBlank { "stream_download" }
+        val normalizedName = UrlParser.sanitizeFileName("$baseStem.$ext")
+        val uniqueName = storage.resolveUniqueFileName(normalizedName)
+        val targetFile = storage.confinedTargetFile(uniqueName)
+
+        val mime = when (ext) {
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "m4a", "aac" -> "audio/mp4"
+            "opus" -> "audio/ogg"
+            "mp3" -> "audio/mpeg"
+            else -> if (selection.audioOnly) "audio/mp4" else "video/mp4"
+        }
+
+        val configJson = json.encodeToString(selection)
+        val entity = DownloadTaskEntity(
+            url = manifest.sourceUrl,
+            finalUrl = manifest.sourceUrl,
+            fileName = uniqueName,
+            category = if (selection.audioOnly) DownloadCategory.AUDIO else DownloadCategory.VIDEO,
+            status = DownloadStatus.QUEUED,
+            totalBytes = selection.estimatedTotalBytes,
+            downloadedBytes = 0L,
+            segmentCount = segmentCount.coerceIn(4, 32),
+            supportsRanges = manifest.protocol == StreamProtocol.DIRECT,
+            mimeType = mime,
+            savePath = targetFile.absolutePath,
+            userAgent = manifest.userAgent.ifBlank { currentSettings.defaultUserAgentPreset.value },
+            referer = manifest.referer,
+            cookieHeader = manifest.cookieHeader,
+            isHlsStream = manifest.protocol == StreamProtocol.HLS,
+            isDashStream = manifest.protocol == StreamProtocol.DASH,
+            streamConfigJson = configJson
+        )
+
+        val id = dao.insertTask(entity)
+        scheduleQueuedTasks()
+        return id
+    }
+
+    /**
+     * Moves a queued or paused download to the very front of the queue so it starts immediately on the next slot.
+     */
+    suspend fun prioritizeTask(taskId: Long) {
+        val task = dao.getTaskById(taskId) ?: return
+        if (task.status == DownloadStatus.COMPLETED || task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.MUXING) {
+            return
+        }
+        val priorityTs = (System.currentTimeMillis() - 365L * 86_400_000L).coerceAtLeast(1L)
+        dao.prioritizeQueuedTask(taskId, priorityTs)
+        if (task.status != DownloadStatus.QUEUED) {
+            dao.updateTaskStatus(taskId, DownloadStatus.QUEUED, "")
+        }
+        scheduleQueuedTasks()
+    }
+
+    /**
+     * Losslessly extracts an audio track (M4A / Opus / MP3) from any completed local video via FFmpeg.
+     */
+    suspend fun extractAudioFromTask(
+        taskId: Long,
+        format: String = "m4a"
+    ): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val sourceTask = dao.getTaskById(taskId) ?: error("Download not found")
+            val sourceFile = File(sourceTask.savePath)
+            require(sourceFile.exists() && storage.isInsideDownloadsDir(sourceFile)) {
+                "Local media file is missing"
+            }
+            val cleanExt = format.lowercase().removePrefix(".").takeIf { it in setOf("m4a", "opus", "mp3") } ?: "m4a"
+            val stem = sourceTask.fileName.substringBeforeLast('.').ifBlank { "audio_track" }
+            val uniqueName = storage.resolveUniqueFileName("${stem}_audio.$cleanExt")
+            val targetFile = storage.confinedTargetFile(uniqueName)
+
+            val outBytes = muxer.extractAudio(sourceFile, targetFile, cleanExt)
+            val mime = when (cleanExt) {
+                "opus" -> "audio/ogg"
+                "mp3" -> "audio/mpeg"
+                else -> "audio/mp4"
+            }
+            val mediaUri = if (currentSettings.exportToPublicDownloads) {
+                storage.exportToMediaStoreDownloads(targetFile, uniqueName, mime).orEmpty()
+            } else ""
+
+            val now = System.currentTimeMillis()
+            val entity = DownloadTaskEntity(
+                url = sourceTask.url,
+                finalUrl = sourceTask.finalUrl,
+                fileName = uniqueName,
+                category = DownloadCategory.AUDIO,
+                status = DownloadStatus.COMPLETED,
+                totalBytes = outBytes,
+                downloadedBytes = outBytes,
+                segmentCount = 1,
+                supportsRanges = false,
+                mimeType = mime,
+                savePath = targetFile.absolutePath,
+                mediaStoreUri = mediaUri,
+                createdAt = now,
+                completedAt = now
+            )
+            val id = dao.insertTask(entity)
+            VeloxDownloadService.notifyCompleted(context, id, uniqueName, outBytes)
+            entity.copy(id = id)
         }
     }
 
@@ -587,10 +780,14 @@ class VeloxDownloadEngine(
         preProbed: ProbeResult? = null
     ): Long {
         val isHls = preProbed?.isHlsStream ?: CategoryClassifier.isHlsUrlOrMime(url, preProbed?.mimeType)
+        val isDash = preProbed?.isDashStream ?: CategoryClassifier.isDashUrlOrMime(url, preProbed?.mimeType)
         val rawName = explicitFileName.trim().ifBlank {
             preProbed?.suggestedFileName ?: UrlParser.extractFileName(url, null, preProbed?.mimeType)
         }
-        val normalizedName = if (isHls && !rawName.endsWith(".mp4", ignoreCase = true) && !rawName.endsWith(".ts", ignoreCase = true)) {
+        val normalizedName = if ((isHls || isDash) && !rawName.endsWith(".mp4", ignoreCase = true) &&
+            !rawName.endsWith(".ts", ignoreCase = true) && !rawName.endsWith(".mkv", ignoreCase = true) &&
+            !rawName.endsWith(".webm", ignoreCase = true)
+        ) {
             UrlParser.sanitizeFileName(rawName.substringBeforeLast('.') + ".mp4")
         } else {
             UrlParser.sanitizeFileName(rawName)
@@ -616,6 +813,7 @@ class VeloxDownloadEngine(
             referer = referer.trim(),
             cookieHeader = cookieHeader.trim(),
             isHlsStream = isHls,
+            isDashStream = isDash,
             expectedChecksum = expectedChecksum.trim().lowercase()
         )
 
@@ -663,8 +861,10 @@ class VeloxDownloadEngine(
     }
 
     suspend fun pauseTask(taskId: Long) {
+        val currentStatus = dao.getTaskById(taskId)?.status
         val handle = activeHandles.remove(taskId)
         handle?.abortNow()
+        if (currentStatus == DownloadStatus.MUXING) muxer.cancelAllActive()
         speedTracker.clearTask(taskId)
         dao.updateTaskStatus(taskId, DownloadStatus.PAUSED, "")
         scheduleQueuedTasks()
@@ -752,10 +952,11 @@ class VeloxDownloadEngine(
     }
 
     suspend fun deleteTask(taskId: Long, deleteFileFromDisk: Boolean) {
+        val task = dao.getTaskById(taskId)
         val handle = activeHandles.remove(taskId)
         handle?.abortNow()
+        if (task?.status == DownloadStatus.MUXING) muxer.cancelAllActive()
         speedTracker.clearTask(taskId)
-        val task = dao.getTaskById(taskId)
         if (task != null) {
             storage.partFileFor(task.savePath).delete()
             if (deleteFileFromDisk && task.savePath.isNotBlank()) {
@@ -825,6 +1026,7 @@ class VeloxDownloadEngine(
             it.abortNow()
             speedTracker.clearTask(it.taskId)
         }
+        muxer.cancelAllActive()
         dao.pauseAllActiveTasksInDb(reason)
         syncForegroundService(0)
     }
@@ -921,7 +1123,7 @@ class VeloxDownloadEngine(
         var task = dao.getTaskById(taskId) ?: return
         val settings = currentSettings
 
-        if (!task.isHlsStream && (task.totalBytes <= 0L || !task.supportsRanges)) {
+        if (!task.isHlsStream && !task.isDashStream && (task.totalBytes <= 0L || !task.supportsRanges)) {
             dao.updateTaskStatus(taskId, DownloadStatus.PROBING, "")
             val probe = probeUrl(task.url, task.userAgent, task.referer, task.cookieHeader).getOrNull()
             if (probe != null) {
@@ -932,7 +1134,8 @@ class VeloxDownloadEngine(
                 }
                 val shouldAdoptProbeName = task.fileName.startsWith("download_") ||
                     task.fileName.endsWith(".bin") ||
-                    (probe.isHlsStream && !task.fileName.endsWith(".mp4", ignoreCase = true))
+                    (probe.isAdaptiveStream && !task.fileName.endsWith(".mp4", ignoreCase = true) &&
+                        !task.fileName.endsWith(".mkv", ignoreCase = true) && !task.fileName.endsWith(".webm", ignoreCase = true))
                 val updatedName = if (shouldAdoptProbeName) {
                     storage.resolveUniqueFileName(probe.suggestedFileName)
                 } else {
@@ -952,7 +1155,8 @@ class VeloxDownloadEngine(
                     mimeType = probe.mimeType,
                     etag = probe.etag,
                     savePath = updatedPath,
-                    isHlsStream = probe.isHlsStream
+                    isHlsStream = probe.isHlsStream,
+                    isDashStream = probe.isDashStream
                 )
                 onFileNameResolved(updatedName)
                 dao.updateTask(task)
@@ -970,15 +1174,19 @@ class VeloxDownloadEngine(
         finalFile.parentFile?.mkdirs()
         val partFile = storage.partFileFor(finalFile.absolutePath)
         val bufferSizeBytes = settings.bufferSizeKb * 1024
+        val selection = if (task.streamConfigJson.isNotBlank()) {
+            runCatching { json.decodeFromString<StreamSelectionSpec>(task.streamConfigJson) }.getOrNull()
+        } else null
 
-        if (task.isHlsStream || CategoryClassifier.isHlsUrlOrMime(task.finalUrl, task.mimeType)) {
-            hlsDownloader.downloadHlsStream(
-                playlistUrl = task.finalUrl,
+        if (task.isDashStream || CategoryClassifier.isDashUrlOrMime(task.finalUrl, task.mimeType)) {
+            dashDownloader.downloadDashStream(
+                mpdUrl = task.finalUrl,
                 outputFile = partFile,
+                selection = selection,
                 userAgent = task.userAgent,
                 referer = task.referer,
                 cookieHeader = task.cookieHeader,
-                maxParallelWorkers = task.segmentCount.coerceIn(6, 16),
+                maxParallelWorkers = task.segmentCount.coerceIn(6, 20),
                 autoRetry = settings.autoRetry,
                 registerCall = registerCall,
                 unregisterCall = unregisterCall,
@@ -986,6 +1194,30 @@ class VeloxDownloadEngine(
                 onProgressEstimate = { doneBytes, estTotal ->
                     downloadedAtomic.set(doneBytes)
                     totalBytesAtomic.set(estTotal)
+                },
+                onMuxingStarted = {
+                    engineScope.launch { dao.updateTaskStatus(taskId, DownloadStatus.MUXING, "") }
+                }
+            )
+        } else if (task.isHlsStream || CategoryClassifier.isHlsUrlOrMime(task.finalUrl, task.mimeType)) {
+            hlsDownloader.downloadHlsStream(
+                playlistUrl = task.finalUrl,
+                outputFile = partFile,
+                selection = selection,
+                userAgent = task.userAgent,
+                referer = task.referer,
+                cookieHeader = task.cookieHeader,
+                maxParallelWorkers = task.segmentCount.coerceIn(6, 20),
+                autoRetry = settings.autoRetry,
+                registerCall = registerCall,
+                unregisterCall = unregisterCall,
+                onBytesDelta = { delta -> speedTracker.recordBytes(task.id, delta) },
+                onProgressEstimate = { doneBytes, estTotal ->
+                    downloadedAtomic.set(doneBytes)
+                    totalBytesAtomic.set(estTotal)
+                },
+                onMuxingStarted = {
+                    engineScope.launch { dao.updateTaskStatus(taskId, DownloadStatus.MUXING, "") }
                 }
             )
         } else {
@@ -1021,6 +1253,22 @@ class VeloxDownloadEngine(
                     registerCall = registerCall,
                     unregisterCall = unregisterCall
                 )
+            }
+
+            if (selection?.audioOnly == true) {
+                dao.updateTaskStatus(taskId, DownloadStatus.MUXING, "")
+                val extractedTemp = File(finalFile.parentFile, ".audio_${System.currentTimeMillis()}.${selection.outputContainer.ifBlank { "m4a" }}")
+                try {
+                    muxer.extractAudio(partFile, extractedTemp, selection.outputContainer.ifBlank { "m4a" })
+                    partFile.delete()
+                    if (!extractedTemp.renameTo(partFile)) {
+                        extractedTemp.copyTo(partFile, overwrite = true)
+                        extractedTemp.delete()
+                    }
+                } catch (t: Throwable) {
+                    extractedTemp.delete()
+                    throw t
+                }
             }
         }
 

@@ -113,12 +113,14 @@ fun SegmentProgressStrip(
 ) {
     val activeColor = when (status) {
         DownloadStatus.COMPLETED -> VeloxColors.EmeraldSuccess
+        DownloadStatus.MUXING -> VeloxColors.VioletAccent
         DownloadStatus.PAUSED -> VeloxColors.AmberPaused
         DownloadStatus.FAILED -> VeloxColors.CoralError
         else -> VeloxColors.CyanPrimary
     }
     val glowColor = when (status) {
         DownloadStatus.COMPLETED -> VeloxColors.EmeraldSuccess
+        DownloadStatus.MUXING -> VeloxColors.CyanPrimary
         DownloadStatus.PAUSED -> VeloxColors.AmberPaused
         DownloadStatus.FAILED -> VeloxColors.CoralError
         else -> VeloxColors.SkyGlow
@@ -176,7 +178,7 @@ fun SegmentProgressStrip(
                     cornerRadius = radius
                 )
             }
-        } else if (status == DownloadStatus.DOWNLOADING || status == DownloadStatus.PROBING) {
+        } else if (status == DownloadStatus.DOWNLOADING || status == DownloadStatus.PROBING || status == DownloadStatus.MUXING) {
             drawRoundRect(
                 brush = Brush.horizontalGradient(
                     listOf(Color.Transparent, activeColor, glowColor, Color.Transparent)
@@ -351,6 +353,7 @@ fun StatusPill(
     val (label, textColor, bgColor) = when (status) {
         DownloadStatus.DOWNLOADING -> Triple("Active", VeloxColors.CyanPrimary, VeloxColors.CyanContainer)
         DownloadStatus.PROBING -> Triple("Connecting", VeloxColors.SkyGlow, Color(0xFF082235))
+        DownloadStatus.MUXING -> Triple("Muxing", VeloxColors.VioletAccent, Color(0xFF1D1531))
         DownloadStatus.QUEUED -> Triple("Queued", VeloxColors.TextSecondary, VeloxColors.ObsidianElevated)
         DownloadStatus.PAUSED -> Triple("Paused", VeloxColors.AmberPaused, VeloxColors.AmberContainer)
         DownloadStatus.COMPLETED -> Triple("Done", VeloxColors.EmeraldSuccess, VeloxColors.EmeraldContainer)

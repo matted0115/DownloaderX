@@ -13,12 +13,13 @@ enum class DownloadStatus {
     QUEUED,
     PROBING,
     DOWNLOADING,
+    MUXING,
     PAUSED,
     COMPLETED,
     FAILED;
 
     val isActive: Boolean
-        get() = this == QUEUED || this == PROBING || this == DOWNLOADING
+        get() = this == QUEUED || this == PROBING || this == DOWNLOADING || this == MUXING
 }
 
 enum class SegmentState {
@@ -128,10 +129,22 @@ object CategoryClassifier {
         val cleanUrl = url.substringBefore('?').substringBefore('#').lowercase()
         val mime = mimeType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
         return cleanUrl.endsWith(".m3u8") ||
+            url.lowercase().contains(".m3u8?") ||
             mime == "application/vnd.apple.mpegurl" ||
             mime == "application/x-mpegurl" ||
             mime == "audio/mpegurl"
     }
+
+    fun isDashUrlOrMime(url: String, mimeType: String? = null): Boolean {
+        val cleanUrl = url.substringBefore('?').substringBefore('#').lowercase()
+        val mime = mimeType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        return cleanUrl.endsWith(".mpd") ||
+            url.lowercase().contains(".mpd?") ||
+            mime == "application/dash+xml"
+    }
+
+    fun isAdaptiveStream(url: String, mimeType: String? = null): Boolean =
+        isHlsUrlOrMime(url, mimeType) || isDashUrlOrMime(url, mimeType)
 
     private fun classifyByMime(contentType: String): DownloadCategory {
         val mime = contentType.substringBefore(';').trim().lowercase()
@@ -190,6 +203,8 @@ data class DownloadTaskEntity(
     val referer: String = "",
     val cookieHeader: String = "",
     val isHlsStream: Boolean = false,
+    val isDashStream: Boolean = false,
+    val streamConfigJson: String = "",
     val expectedChecksum: String = "",
     val computedSha256: String = "",
     val errorMessage: String = "",
@@ -254,8 +269,11 @@ data class ProbeResult(
     val etag: String,
     val category: DownloadCategory,
     val isHtmlPage: Boolean = false,
-    val isHlsStream: Boolean = false
-)
+    val isHlsStream: Boolean = false,
+    val isDashStream: Boolean = false
+) {
+    val isAdaptiveStream: Boolean get() = isHlsStream || isDashStream
+}
 
 @Immutable
 data class ParsedLinkEntry(
@@ -275,6 +293,7 @@ data class SniffedResource(
     val cookies: String = "",
     val userAgent: String = "",
     val isStream: Boolean = false,
+    val isDash: Boolean = false,
     val isPopupCapture: Boolean = false,
     val detectedAt: Long = System.currentTimeMillis()
 )
@@ -355,5 +374,79 @@ data class ExtractedArticle(
     val wordCount: Int = 0,
     val estimatedReadMinutes: Int = 1,
     val imageCount: Int = 0
+)
+
+enum class StreamProtocol(val label: String) {
+    HLS("HLS"),
+    DASH("DASH"),
+    DIRECT("Direct")
+}
+
+@Immutable
+@Serializable
+data class StreamVideoVariant(
+    val id: String,
+    val label: String,
+    val width: Int = 0,
+    val height: Int = 0,
+    val fps: Float = 0f,
+    val bandwidthBps: Long = 0L,
+    val codecs: String = "",
+    val codecBadge: String = "",
+    val estimatedBytes: Long = -1L,
+    val mediaUrl: String = "",
+    val audioGroupId: String = "",
+    val mimeType: String = "video/mp4",
+    val hasEmbeddedAudio: Boolean = true,
+    val dashRepresentationId: String = ""
+)
+
+@Immutable
+@Serializable
+data class StreamAudioTrack(
+    val id: String,
+    val label: String,
+    val language: String = "",
+    val bandwidthBps: Long = 0L,
+    val codecs: String = "",
+    val codecBadge: String = "",
+    val channels: String = "",
+    val estimatedBytes: Long = -1L,
+    val mediaUrl: String = "",
+    val groupId: String = "",
+    val isDefault: Boolean = false,
+    val mimeType: String = "audio/mp4",
+    val dashRepresentationId: String = ""
+)
+
+@Immutable
+data class StreamManifestInfo(
+    val sourceUrl: String,
+    val protocol: StreamProtocol,
+    val suggestedTitle: String,
+    val durationSeconds: Double = -1.0,
+    val videoVariants: List<StreamVideoVariant> = emptyList(),
+    val audioTracks: List<StreamAudioTrack> = emptyList(),
+    val isLive: Boolean = false,
+    val isDrmProtected: Boolean = false,
+    val userAgent: String = "",
+    val referer: String = "",
+    val cookieHeader: String = ""
+)
+
+@Immutable
+@Serializable
+data class StreamSelectionSpec(
+    val protocol: StreamProtocol = StreamProtocol.HLS,
+    val videoVariantId: String = "",
+    val videoMediaUrl: String = "",
+    val videoCodecBadge: String = "",
+    val videoLabel: String = "",
+    val audioTrackId: String = "",
+    val audioMediaUrl: String = "",
+    val audioCodecBadge: String = "",
+    val audioOnly: Boolean = false,
+    val outputContainer: String = "mp4",
+    val estimatedTotalBytes: Long = -1L
 )
 

@@ -48,6 +48,7 @@ import dev.velox.downloader.ui.screens.BrowserScreen
 import dev.velox.downloader.ui.screens.DownloadsScreen
 import dev.velox.downloader.ui.screens.SettingsScreen
 import dev.velox.downloader.ui.screens.SpeedControlSheet
+import dev.velox.downloader.ui.screens.StreamQualitySheet
 import dev.velox.downloader.ui.screens.TaskDetailSheet
 import dev.velox.downloader.ui.theme.VeloxColors
 import kotlinx.serialization.Serializable
@@ -72,7 +73,9 @@ fun VeloxApp(
     val batchProbeResults by viewModel.batchProbeResults.collectAsStateWithLifecycle()
     val isBatchProbing by viewModel.isBatchProbing.collectAsStateWithLifecycle()
     val articleState by viewModel.articleState.collectAsStateWithLifecycle()
+    val streamState by viewModel.streamState.collectAsStateWithLifecycle()
     val hashingTaskIds by viewModel.hashingTaskIds.collectAsStateWithLifecycle()
+    val extractingAudioTaskIds by viewModel.extractingAudioTaskIds.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val pendingIncomingUrl by viewModel.pendingIncomingUrl.collectAsStateWithLifecycle()
     val browserLaunchUrl by viewModel.browserLaunchUrl.collectAsStateWithLifecycle()
@@ -235,6 +238,7 @@ fun VeloxApp(
                                 clipboardProbe = clipboardProbe,
                                 onDismissClipboard = viewModel::dismissClipboardBanner,
                                 onSaveClipboardArticleAsPdf = { url -> viewModel.extractArticleFromUrl(url) },
+                                onInspectClipboardStream = { url -> viewModel.inspectStream(url) },
                                 onFilterSelected = viewModel::setFilter,
                                 onSortSelected = viewModel::setSortMode,
                                 onSearchQueryChanged = viewModel::setSearchQuery,
@@ -273,6 +277,14 @@ fun VeloxApp(
                                 onProbeResourceSize = viewModel::probeSniffedResourceSize,
                                 onDownloadCaptured = { resource, fileName, segments, preProbed ->
                                     viewModel.enqueueCapturedResource(resource, fileName, segments, preProbed)
+                                },
+                                onInspectStream = { resource ->
+                                    viewModel.inspectStream(
+                                        url = resource.url,
+                                        userAgent = resource.userAgent,
+                                        referer = resource.referer,
+                                        cookieHeader = resource.cookies
+                                    )
                                 },
                                 onBatchDownloadCaptured = { resources, probes, segments ->
                                     viewModel.enqueueCapturedResources(resources, probes, segments)
@@ -350,6 +362,12 @@ fun VeloxApp(
                 viewModel.resetProbe()
                 viewModel.extractArticleFromUrl(url, ua, referer, cookie)
             },
+            onInspectStream = { url, ua, referer, cookie ->
+                showAddSheet = false
+                addSheetInitialUrl = null
+                viewModel.resetProbe()
+                viewModel.inspectStream(url, ua, referer, cookie)
+            },
             onOpenInBrowser = { targetUrl ->
                 showAddSheet = false
                 addSheetInitialUrl = null
@@ -383,6 +401,13 @@ fun VeloxApp(
         onDismiss = viewModel::clearArticleState
     )
 
+    StreamQualitySheet(
+        state = streamState,
+        defaultSegments = uiState.settings.defaultSegments,
+        onConfirmDownload = viewModel::enqueueStreamDownload,
+        onDismiss = viewModel::clearStreamState
+    )
+
     val detailItem = selectedTaskId?.let { id ->
         uiState.allTasks.firstOrNull { it.task.id == id }
     }
@@ -391,9 +416,12 @@ fun VeloxApp(
             item = detailItem,
             liveMetrics = uiState.telemetry.taskMetrics[detailItem.task.id],
             isHashing = detailItem.task.id in hashingTaskIds,
+            isExtractingAudio = detailItem.task.id in extractingAudioTaskIds,
             onPause = { viewModel.pauseTask(detailItem.task.id) },
             onResume = { viewModel.resumeTask(detailItem.task.id) },
             onRetry = { viewModel.retryTask(detailItem.task.id) },
+            onPrioritize = { viewModel.prioritizeTask(detailItem.task.id) },
+            onExtractAudio = { viewModel.extractAudioFromTask(detailItem.task.id) },
             onUpdateUrl = { newUrl -> viewModel.updateTaskUrl(detailItem.task.id, newUrl) },
             onRename = { newName -> viewModel.renameTask(detailItem.task.id, newName) },
             onVerifySha256 = { viewModel.verifySha256(detailItem.task.id) },

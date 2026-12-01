@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.SelectAll
@@ -138,7 +139,7 @@ internal fun BrowserStartPage(
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Browse any file host, video page, or article website. Pop-up downloads, redirects, HLS streams, images, and isolated PDF articles are captured seamlessly.",
+                text = "Browse any file host, video page, or article website in its true natural colors. Pop-up downloads, redirects, HLS/DASH streams, images, and PDF articles are captured seamlessly.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = VeloxColors.TextSecondary,
                 textAlign = TextAlign.Center
@@ -150,9 +151,9 @@ internal fun BrowserStartPage(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                BrowserCapabilityChip(Icons.Rounded.HighQuality, "HLS & DASH Mux", VeloxColors.CyanPrimary)
                 BrowserCapabilityChip(Icons.Rounded.PictureAsPdf, "Article → PDF", VeloxColors.VioletAccent)
-                BrowserCapabilityChip(Icons.Rounded.Bolt, "Pop-up & Redirects", VeloxColors.CyanPrimary)
-                BrowserCapabilityChip(Icons.Rounded.PhotoLibrary, "Page Images & Media", VeloxColors.EmeraldSuccess)
+                BrowserCapabilityChip(Icons.Rounded.PhotoLibrary, "Files & Media", VeloxColors.EmeraldSuccess)
             }
 
             Spacer(modifier = Modifier.height(if (isWideScreen) 16.dp else 22.dp))
@@ -258,6 +259,7 @@ internal fun DetectedResourcesSheet(
     defaultSegments: Int,
     onProbeResourceSize: suspend (SniffedResource) -> ProbeResult?,
     onSelectResource: (SniffedResource, ProbeResult?) -> Unit,
+    onInspectStream: (SniffedResource) -> Unit,
     onQuickDownload: (SniffedResource, Int, ProbeResult?) -> Unit,
     onBatchDownload: (List<SniffedResource>, Map<String, ProbeResult>, Int) -> Unit,
     onClearAll: () -> Unit,
@@ -456,9 +458,10 @@ internal fun DetectedResourcesSheet(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    // Pre-download File Size Pill
+                                    // Pre-download File Size / Stream Type Pill
                                     val sizeTag = when {
                                         resolvedLength > 0L -> FormatUtils.formatBytes(resolvedLength)
+                                        resource.isDash -> "DASH A+V"
                                         resource.isStream -> "HLS Stream"
                                         isChecking -> "Checking…"
                                         else -> "Unknown size"
@@ -492,11 +495,22 @@ internal fun DetectedResourcesSheet(
                                 modifier = Modifier
                                     .size(46.dp)
                                     .clip(CircleShape)
-                                    .background(VeloxColors.CyanPrimary)
-                                    .clickable { onQuickDownload(resource, defaultSegments, probed) },
+                                    .background(if (resource.isStream) VeloxColors.EmeraldSuccess else VeloxColors.CyanPrimary)
+                                    .clickable {
+                                        if (resource.isStream) {
+                                            onInspectStream(resource)
+                                        } else {
+                                            onQuickDownload(resource, defaultSegments, probed)
+                                        }
+                                    },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Rounded.Download, contentDescription = "Download $displayName", tint = VeloxColors.PitchBlack, modifier = Modifier.size(20.dp))
+                                Icon(
+                                    imageVector = if (resource.isStream) Icons.Rounded.HighQuality else Icons.Rounded.Download,
+                                    contentDescription = if (resource.isStream) "Choose quality for $displayName" else "Download $displayName",
+                                    tint = VeloxColors.PitchBlack,
+                                    modifier = Modifier.size(20.dp)
+                                )
                             }
                         }
                     }
@@ -540,6 +554,7 @@ internal fun CapturedDownloadSheet(
     availableStorageBytes: Long,
     defaultSegments: Int,
     onProbeResourceSize: suspend (SniffedResource) -> ProbeResult?,
+    onInspectStream: () -> Unit,
     onConfirm: (fileName: String, segments: Int, resolvedProbe: ProbeResult?) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -635,6 +650,7 @@ internal fun CapturedDownloadSheet(
                         Text(
                             text = when {
                                 knownLength > 0L -> FormatUtils.formatBytes(knownLength)
+                                captured.isDash -> "MPEG-DASH Stream (A+V)"
                                 captured.isStream -> "HLS Media Stream"
                                 else -> "Size not reported by host"
                             },
@@ -655,12 +671,36 @@ internal fun CapturedDownloadSheet(
                     ) {
                         Icon(Icons.Rounded.Bolt, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(14.dp))
                         Text(
-                            text = if (captured.isStream) "Parallel HLS" else "Multi-TCP",
+                            text = when {
+                                captured.isDash -> "DASH FFmpeg"
+                                captured.isStream -> "Parallel HLS"
+                                else -> "Multi-TCP"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = VeloxColors.EmeraldSuccess,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
+                }
+            }
+
+            if (captured.isStream || captured.category == DownloadCategory.VIDEO) {
+                OutlinedButton(
+                    onClick = onInspectStream,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VeloxColors.EmeraldSuccess.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("captured_choose_quality_button")
+                ) {
+                    Icon(Icons.Rounded.HighQuality, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (captured.isStream) "Choose Quality, Audio & Format" else "Format / Extract Audio Options",
+                        color = VeloxColors.EmeraldSuccess,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
 

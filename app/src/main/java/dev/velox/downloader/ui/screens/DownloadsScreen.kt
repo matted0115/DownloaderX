@@ -122,6 +122,7 @@ fun DownloadsScreen(
     clipboardProbe: ProbeResult?,
     onDismissClipboard: () -> Unit,
     onSaveClipboardArticleAsPdf: (String) -> Unit,
+    onInspectClipboardStream: (String) -> Unit,
     onFilterSelected: (TaskFilter) -> Unit,
     onSortSelected: (SortMode) -> Unit,
     onSearchQueryChanged: (String) -> Unit,
@@ -251,9 +252,17 @@ fun DownloadsScreen(
                 clipboardUrl?.let { raw ->
                     val displayUrl = UrlParser.extractFirstUrl(raw) ?: raw
                     val isHtmlArticle = clipboardProbe?.isHtmlPage == true
+                    val isAdaptiveStream = clipboardProbe?.isAdaptiveStream == true
                     val probedSize = clipboardProbe?.contentLength?.takeIf { it > 0L && !isHtmlArticle }
-                    val accentColor = if (isHtmlArticle) VeloxColors.VioletAccent else VeloxColors.CyanPrimary
-                    val containerBg = if (isHtmlArticle) Color(0xFF18102A) else VeloxColors.CyanContainer
+                    val accentColor = when {
+                        isHtmlArticle -> VeloxColors.VioletAccent
+                        isAdaptiveStream -> VeloxColors.VioletAccent
+                        else -> VeloxColors.CyanPrimary
+                    }
+                    val containerBg = when {
+                        isHtmlArticle || isAdaptiveStream -> Color(0xFF18102A)
+                        else -> VeloxColors.CyanContainer
+                    }
 
                     OneUiSurfaceCard(
                         containerColor = containerBg,
@@ -261,7 +270,11 @@ fun DownloadsScreen(
                         cornerRadius = 20.dp,
                         onClick = {
                             onDismissClipboard()
-                            onOpenAddSheet(raw)
+                            if (isAdaptiveStream) {
+                                onInspectClipboardStream(displayUrl)
+                            } else {
+                                onOpenAddSheet(raw)
+                            }
                         },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -287,7 +300,12 @@ fun DownloadsScreen(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(
-                                        text = if (isHtmlArticle) "Webpage / Article copied" else stringResource(R.string.downloads_clipboard_prompt),
+                                        text = when {
+                                            isHtmlArticle -> "Webpage / Article copied"
+                                            clipboardProbe?.isDashStream == true -> "DASH stream copied"
+                                            clipboardProbe?.isHlsStream == true -> "HLS stream copied"
+                                            else -> stringResource(R.string.downloads_clipboard_prompt)
+                                        },
                                         style = MaterialTheme.typography.labelLarge,
                                         color = accentColor,
                                         maxLines = 1,
@@ -331,6 +349,26 @@ fun DownloadsScreen(
                                 ) {
                                     Text(
                                         text = "PDF",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = VeloxColors.PitchBlack,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(4.dp))
+                            } else if (isAdaptiveStream) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(VeloxColors.VioletAccent)
+                                        .clickable {
+                                            onDismissClipboard()
+                                            onInspectClipboardStream(displayUrl)
+                                        }
+                                        .testTag("clipboard_stream_quality_button")
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "Quality",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = VeloxColors.PitchBlack,
                                         fontWeight = FontWeight.Bold
@@ -963,6 +1001,7 @@ private fun TransferCard(
     val cardBg = if (isSelected) VeloxColors.CyanContainer else VeloxColors.ObsidianCard
     val cardBorder = when {
         isSelected -> VeloxColors.CyanPrimary
+        task.status == DownloadStatus.MUXING -> VeloxColors.VioletAccent.copy(alpha = 0.45f)
         task.status == DownloadStatus.DOWNLOADING -> VeloxColors.CyanPrimary.copy(alpha = 0.42f)
         else -> VeloxColors.HairlineBorder
     }
@@ -1031,6 +1070,8 @@ private fun TransferCard(
                     val action = when (task.status) {
                         DownloadStatus.DOWNLOADING, DownloadStatus.PROBING, DownloadStatus.QUEUED ->
                             CardAction(Icons.Rounded.Pause, stringResource(R.string.cd_pause), VeloxColors.CyanContainer, VeloxColors.CyanPrimary, onPause)
+                        DownloadStatus.MUXING ->
+                            CardAction(Icons.Rounded.Pause, stringResource(R.string.cd_pause), Color(0xFF1D1531), VeloxColors.VioletAccent, onPause)
                         DownloadStatus.PAUSED ->
                             CardAction(Icons.Rounded.PlayArrow, stringResource(R.string.cd_resume), VeloxColors.ObsidianElevated, VeloxColors.TextPrimary, onResume)
                         DownloadStatus.FAILED ->
@@ -1103,6 +1144,13 @@ private fun TransferCard(
                         if (eta > 0L) {
                             Text(FormatUtils.formatEta(eta), style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
                         }
+                    } else if (task.status == DownloadStatus.MUXING) {
+                        Text(
+                            text = "Muxing A+V…",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = VeloxColors.VioletAccent,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     } else if ((task.status == DownloadStatus.FAILED || task.status == DownloadStatus.PAUSED) && task.errorMessage.isNotBlank()) {
                         Text(
                             text = task.errorMessage,

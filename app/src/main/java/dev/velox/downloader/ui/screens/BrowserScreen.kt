@@ -114,6 +114,7 @@ fun BrowserScreen(
     onProbeResourceSize: suspend (SniffedResource) -> ProbeResult?,
     onDownloadCaptured: (resource: SniffedResource, fileName: String, segments: Int, preProbed: ProbeResult?) -> Unit,
     onBatchDownloadCaptured: (resources: List<SniffedResource>, resolvedProbes: Map<String, ProbeResult>, segments: Int) -> Unit,
+    onInspectStream: (SniffedResource) -> Unit,
     onCaptureArticleHtml: (html: String, sourceUrl: String) -> Unit,
     onBlobDownloaded: (fileName: String, mimeType: String, sourceUrl: String, bytes: ByteArray) -> Unit,
     onBannerMessage: (String) -> Unit,
@@ -558,7 +559,8 @@ fun BrowserScreen(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
-                            setBackgroundColor(android.graphics.Color.BLACK)
+                            setBackgroundColor(android.graphics.Color.WHITE)
+                            isForceDarkAllowed = false
 
                             CookieManager.getInstance().apply {
                                 setAcceptCookie(true)
@@ -575,6 +577,7 @@ fun BrowserScreen(
                                 builtInZoomControls = true
                                 displayZoomControls = false
                                 mediaPlaybackRequiresUserGesture = false
+                                isAlgorithmicDarkeningAllowed = false
                                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                 allowFileAccess = false
                                 allowContentAccess = false
@@ -680,7 +683,8 @@ fun BrowserScreen(
                                             ViewGroup.LayoutParams.MATCH_PARENT,
                                             ViewGroup.LayoutParams.MATCH_PARENT
                                         )
-                                        setBackgroundColor(android.graphics.Color.BLACK)
+                                        setBackgroundColor(android.graphics.Color.WHITE)
+                                        isForceDarkAllowed = false
                                         CookieManager.getInstance().setAcceptThirdPartyCookies(this@popup, true)
 
                                         settings.apply {
@@ -691,6 +695,7 @@ fun BrowserScreen(
                                             useWideViewPort = true
                                             builtInZoomControls = true
                                             displayZoomControls = false
+                                            isAlgorithmicDarkeningAllowed = false
                                             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                             allowFileAccess = false
                                             allowContentAccess = false
@@ -931,7 +936,15 @@ fun BrowserScreen(
             onProbeResourceSize = onProbeResourceSize,
             onSelectResource = { res, probed ->
                 showDetectedSheet = false
-                pendingCapture = res to probed
+                if (res.isStream) {
+                    onInspectStream(res)
+                } else {
+                    pendingCapture = res to probed
+                }
+            },
+            onInspectStream = { res ->
+                showDetectedSheet = false
+                onInspectStream(res)
             },
             onQuickDownload = { res, segs, probed ->
                 onDownloadCaptured(res, res.fileName, segs, probed)
@@ -956,6 +969,10 @@ fun BrowserScreen(
             availableStorageBytes = availableStorageBytes,
             defaultSegments = defaultSegments,
             onProbeResourceSize = onProbeResourceSize,
+            onInspectStream = {
+                pendingCapture = null
+                onInspectStream(captured)
+            },
             onConfirm = { customName, segs, resolvedProbe ->
                 onDownloadCaptured(captured, customName, segs, resolvedProbe)
                 pendingCapture = null

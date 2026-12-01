@@ -11,6 +11,8 @@ import dev.velox.downloader.data.model.ExtractedArticle
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SniffedResource
 import dev.velox.downloader.data.model.SortMode
+import dev.velox.downloader.data.model.StreamManifestInfo
+import dev.velox.downloader.data.model.StreamSelectionSpec
 import dev.velox.downloader.data.model.TaskFilter
 import dev.velox.downloader.data.model.TaskWithSegments
 import dev.velox.downloader.data.model.UserAgentPreset
@@ -45,6 +47,13 @@ sealed interface ArticleUiState {
     data class Ready(val article: ExtractedArticle) : ArticleUiState
     data class Exporting(val article: ExtractedArticle, val formatLabel: String) : ArticleUiState
     data class Error(val message: String) : ArticleUiState
+}
+
+sealed interface StreamUiState {
+    data object Idle : StreamUiState
+    data class Inspecting(val label: String) : StreamUiState
+    data class Ready(val manifest: StreamManifestInfo) : StreamUiState
+    data class Error(val message: String) : StreamUiState
 }
 
 @Immutable
@@ -83,6 +92,12 @@ class VeloxViewModel(
 
     private val _articleState = MutableStateFlow<ArticleUiState>(ArticleUiState.Idle)
     val articleState: StateFlow<ArticleUiState> = _articleState.asStateFlow()
+
+    private val _streamState = MutableStateFlow<StreamUiState>(StreamUiState.Idle)
+    val streamState: StateFlow<StreamUiState> = _streamState.asStateFlow()
+
+    private val _extractingAudioTaskIds = MutableStateFlow<Set<Long>>(emptySet())
+    val extractingAudioTaskIds: StateFlow<Set<Long>> = _extractingAudioTaskIds.asStateFlow()
 
     private val _hashingTaskIds = MutableStateFlow<Set<Long>>(emptySet())
     val hashingTaskIds: StateFlow<Set<Long>> = _hashingTaskIds.asStateFlow()
@@ -333,6 +348,55 @@ class VeloxViewModel(
         _articleState.value = ArticleUiState.Idle
     }
 
+    // Stream Quality & Format Selector (HLS / DASH / Direct Media)
+    fun inspectStream(
+        url: String,
+        userAgent: String = uiState.value.settings.defaultUserAgentPreset.value,
+        referer: String = "",
+        cookieHeader: String = ""
+    ) {
+        val clean = UrlParser.extractFirstUrl(url) ?: url.trim()
+        if (clean.isBlank()) {
+            _statusBanner.value = "Enter a valid stream URL"
+            return
+        }
+        viewModelScope.launch {
+            val host = clean.substringAfter("://", "").substringBefore('/').ifBlank { "stream" }
+            _streamState.value = StreamUiState.Inspecting("Analyzing streams from $host…")
+            repository.inspectStreamManifest(clean, userAgent, referer, cookieHeader)
+                .onSuccess { manifest -> _streamState.value = StreamUiState.Ready(manifest) }
+                .onFailure { err -> _streamState.value = StreamUiState.Error(err.message ?: "Unable to read stream manifest") }
+        }
+    }
+
+    fun enqueueStreamDownload(
+        manifest: StreamManifestInfo,
+        selection: StreamSelectionSpec,
+        fileName: String,
+        segmentCount: Int
+    ) {
+        viewModelScope.launch {
+            repository.enqueueStreamDownload(manifest, selection, fileName, segmentCount)
+            _streamState.value = StreamUiState.Idle
+            resetProbe()
+            dismissClipboardBanner()
+            refreshStorageUsage()
+            val qualityDesc = if (selection.audioOnly) {
+                "Audio (${selection.outputContainer.uppercase()})"
+            } else {
+                listOfNotNull(
+                    selection.videoLabel.takeIf { it.isNotBlank() },
+                    selection.videoCodecBadge.takeIf { it.isNotBlank() }
+                ).joinToString(" ").ifBlank { selection.outputContainer.uppercase() }
+            }
+            _statusBanner.value = "Downloading $qualityDesc"
+        }
+    }
+
+    fun clearStreamState() {
+        _streamState.value = StreamUiState.Idle
+    }
+
     fun enqueueFromInput(
         rawUrlInput: String,
         explicitFileName: String,
@@ -489,6 +553,29 @@ class VeloxViewModel(
     fun pauseTask(taskId: Long) = viewModelScope.launch { repository.pauseTask(taskId) }
     fun resumeTask(taskId: Long) = viewModelScope.launch { repository.resumeTask(taskId) }
     fun retryTask(taskId: Long) = viewModelScope.launch { repository.retryTask(taskId) }
+
+    fun prioritizeTask(taskId: Long) {
+        viewModelScope.launch {
+            repository.prioritizeTask(taskId)
+            _statusBanner.value = "Moved to front of queue"
+        }
+    }
+
+    fun extractAudioFromTask(taskId: Long, format: String = "m4a") {
+        if (taskId in _extractingAudioTaskIds.value) return
+        viewModelScope.launch {
+            _extractingAudioTaskIds.value = _extractingAudioTaskIds.value + taskId
+            repository.extractAudioFromTask(taskId, format)
+                .onSuccess { audioTask ->
+                    refreshStorageUsage()
+                    _statusBanner.value = "Extracted ${audioTask.fileName}"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "Audio extraction failed"
+                }
+            _extractingAudioTaskIds.value = _extractingAudioTaskIds.value - taskId
+        }
+    }
 
     fun updateTaskUrl(taskId: Long, newUrl: String) {
         viewModelScope.launch {

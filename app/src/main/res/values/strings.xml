@@ -39,6 +39,10 @@
     <string name="article_extracting_title">Isolating Article Content</string>
     <string name="article_save_pdf_action">Save Article as PDF</string>
 
+    <!-- Stream Quality & Format Studio -->
+    <string name="stream_inspecting_title">Inspecting Stream Manifest</string>
+    <string name="stream_quality_title">Stream Quality &amp; Format</string>
+
     <!-- Add Download Sheet -->
     <string name="add_sheet_title">New Download</string>
     <string name="add_url_label">URL, Article Link, cURL, or [01-05] Range</string>
@@ -93,7 +97,7 @@
     <string name="settings_default_segments">Connections per File</string>
     <string name="settings_max_concurrent">Concurrent Downloads</string>
     <string name="settings_work_stealing">Continuous Tail Work-Stealing</string>
-    <string name="settings_work_stealing_desc">Finished threads split remaining chunks down to 64 KB to hold peak speed until 100%</string>
+    <string name="settings_work_stealing_desc">Finished threads split remaining chunks down to 48 KB to hold peak speed until 100%</string>
     <string name="settings_buffer_size">Coalesced Disk Buffer</string>
     <string name="settings_wifi_only">Wi-Fi Only</string>
     <string name="settings_wifi_only_desc">Pause automatically on cellular and resume when Wi-Fi returns</string>
