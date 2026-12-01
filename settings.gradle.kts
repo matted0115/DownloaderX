@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Download Text"
+rootProject.name = "DownloaderX"
 include(":app")

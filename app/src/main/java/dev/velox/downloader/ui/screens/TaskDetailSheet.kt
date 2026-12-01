@@ -156,7 +156,7 @@ fun TaskDetailSheet(
             }
 
             if (speedHistory.isNotEmpty() || task.status == DownloadStatus.DOWNLOADING) {
-                SpeedSparklineChart(samples = speedHistory, modifier = Modifier.height(104.dp))
+                SpeedSparklineChart(samples = speedHistory, showPeakLabel = true, modifier = Modifier.height(108.dp))
             }
 
             // 3-Column Metrics
@@ -222,7 +222,7 @@ fun TaskDetailSheet(
                     InfoLine(label = "URL", value = task.url)
                     InfoLine(label = "MIME", value = task.mimeType)
                     if (task.mediaStoreUri.isNotBlank()) {
-                        InfoLine(label = "Exported", value = "Downloads/DownloadText/${task.fileName}")
+                        InfoLine(label = "Exported", value = "Downloads/DownloaderX/${task.fileName}")
                     }
                     if (task.errorMessage.isNotBlank()) {
                         InfoLine(label = "Notice", value = task.errorMessage, isError = task.status == DownloadStatus.FAILED)
@@ -512,7 +512,7 @@ fun TaskDetailSheet(
             title = { Text(stringResource(R.string.detail_delete_confirm_title)) },
             text = {
                 Column {
-                    Text("Remove \"${task.fileName}\" from Download Text?")
+                    Text("Remove \"${task.fileName}\" from DownloaderX?")
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,

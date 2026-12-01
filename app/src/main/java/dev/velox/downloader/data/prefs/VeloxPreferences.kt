@@ -29,7 +29,7 @@ private val defaultBookmarks = listOf(
 @Immutable
 data class VeloxSettings(
     val turboModeEnabled: Boolean = true,
-    val defaultSegments: Int = 12,
+    val defaultSegments: Int = 16,
     val maxConcurrentTasks: Int = 3,
     val globalSpeedLimitKbps: Long = 0L,
     val wifiOnly: Boolean = false,
@@ -37,7 +37,7 @@ data class VeloxSettings(
     val autoRetry: Boolean = true,
     val workStealingEnabled: Boolean = true,
     val exportToPublicDownloads: Boolean = true,
-    val bufferSizeKb: Int = 128,
+    val bufferSizeKb: Int = 256,
     val desktopModeBrowser: Boolean = false,
     val adBlockEnabled: Boolean = true,
     val clipboardAutoDetect: Boolean = true,
@@ -78,15 +78,15 @@ class VeloxPreferences(private val context: Context) {
 
         VeloxSettings(
             turboModeEnabled = prefs[Keys.TURBO_MODE] ?: true,
-            defaultSegments = (prefs[Keys.DEFAULT_SEGMENTS] ?: 12).coerceIn(1, 24),
-            maxConcurrentTasks = (prefs[Keys.MAX_CONCURRENT] ?: 3).coerceIn(1, 6),
+            defaultSegments = (prefs[Keys.DEFAULT_SEGMENTS] ?: 16).coerceIn(1, 32),
+            maxConcurrentTasks = (prefs[Keys.MAX_CONCURRENT] ?: 3).coerceIn(1, 8),
             globalSpeedLimitKbps = (prefs[Keys.SPEED_LIMIT_KBPS] ?: 0L).coerceAtLeast(0L),
             wifiOnly = prefs[Keys.WIFI_ONLY] ?: false,
             pauseOnLowBattery = prefs[Keys.PAUSE_LOW_BATTERY] ?: true,
             autoRetry = prefs[Keys.AUTO_RETRY] ?: true,
             workStealingEnabled = prefs[Keys.WORK_STEALING] ?: true,
             exportToPublicDownloads = prefs[Keys.EXPORT_PUBLIC] ?: true,
-            bufferSizeKb = (prefs[Keys.BUFFER_SIZE_KB] ?: 128).coerceIn(32, 512),
+            bufferSizeKb = (prefs[Keys.BUFFER_SIZE_KB] ?: 256).coerceIn(64, 1024),
             desktopModeBrowser = prefs[Keys.DESKTOP_BROWSER] ?: false,
             adBlockEnabled = prefs[Keys.AD_BLOCK] ?: true,
             clipboardAutoDetect = prefs[Keys.CLIPBOARD_DETECT] ?: true,
@@ -100,11 +100,11 @@ class VeloxPreferences(private val context: Context) {
     }
 
     suspend fun setDefaultSegments(segments: Int) {
-        context.veloxDataStore.edit { it[Keys.DEFAULT_SEGMENTS] = segments.coerceIn(1, 24) }
+        context.veloxDataStore.edit { it[Keys.DEFAULT_SEGMENTS] = segments.coerceIn(1, 32) }
     }
 
     suspend fun setMaxConcurrentTasks(maxTasks: Int) {
-        context.veloxDataStore.edit { it[Keys.MAX_CONCURRENT] = maxTasks.coerceIn(1, 6) }
+        context.veloxDataStore.edit { it[Keys.MAX_CONCURRENT] = maxTasks.coerceIn(1, 8) }
     }
 
     suspend fun setGlobalSpeedLimitKbps(limitKbps: Long) {
@@ -132,7 +132,7 @@ class VeloxPreferences(private val context: Context) {
     }
 
     suspend fun setBufferSizeKb(sizeKb: Int) {
-        context.veloxDataStore.edit { it[Keys.BUFFER_SIZE_KB] = sizeKb.coerceIn(32, 512) }
+        context.veloxDataStore.edit { it[Keys.BUFFER_SIZE_KB] = sizeKb.coerceIn(64, 1024) }
     }
 
     suspend fun setDesktopModeBrowser(enabled: Boolean) {

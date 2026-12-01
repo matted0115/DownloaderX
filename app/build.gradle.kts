@@ -14,8 +14,8 @@ android {
         // Exclusively Android 15 (API 35) and newer
         minSdk = 35
         targetSdk = 36
-        versionCode = providers.gradleProperty("veloxVersionCode").orNull?.toIntOrNull() ?: 200
-        versionName = providers.gradleProperty("veloxVersionName").orNull ?: "2.0.0"
+        versionCode = providers.gradleProperty("veloxVersionCode").orNull?.toIntOrNull() ?: 300
+        versionName = providers.gradleProperty("veloxVersionName").orNull ?: "3.0.0"
 
         // Exclusively 64-bit ARMv8a CPU architecture
         ndk {

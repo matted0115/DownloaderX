@@ -172,8 +172,8 @@ class VeloxDownloadService : Service() {
     }
 
     companion object {
-        private const val CHANNEL_ACTIVE_ID = "download_text_active"
-        private const val CHANNEL_COMPLETE_ID = "download_text_completed"
+        private const val CHANNEL_ACTIVE_ID = "downloaderx_active"
+        private const val CHANNEL_COMPLETE_ID = "downloaderx_completed"
         private const val NOTIFICATION_ID = 7001
         private const val ACTION_PAUSE_ALL = "dev.velox.downloader.ACTION_PAUSE_ALL"
 

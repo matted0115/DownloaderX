@@ -13,10 +13,10 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.net.SocketFactory
 
 /**
- * In-memory DNS cache with multi-IP CDN edge rotation across parallel workers.
+ * High-speed in-memory DNS cache with multi-IP CDN edge rotation across parallel TCP workers.
  */
 class FastDnsCache(
-    private val ttlMs: Long = 60_000L
+    private val ttlMs: Long = 120_000L
 ) : Dns {
 
     private data class CacheEntry(
@@ -54,10 +54,11 @@ class FastDnsCache(
 }
 
 /**
- * Tunes TCP sockets with a 512 KB receive buffer and TCP_NODELAY for high-BDP Wi-Fi 6E/7 and 5G links.
+ * Tunes TCP sockets with a 2 MB kernel receive window, TCP_NODELAY, and IPTOS_THROUGHPUT
+ * to saturate Wi-Fi 6E/7 and 5G high-BDP pipes at peak velocity.
  */
 class HighThroughputSocketFactory(
-    private val receiveBufferBytes: Int = 512 * 1024
+    private val receiveBufferBytes: Int = 2 * 1024 * 1024
 ) : SocketFactory() {
 
     private val delegate = getDefault()
@@ -67,6 +68,7 @@ class HighThroughputSocketFactory(
             tcpNoDelay = true
             receiveBufferSize = receiveBufferBytes
             keepAlive = true
+            trafficClass = 0x08 // IPTOS_THROUGHPUT
         }
         return this
     }
@@ -82,7 +84,7 @@ class HighThroughputSocketFactory(
 
 /**
  * Thread-safe token-bucket bandwidth cap shared across all concurrent download segments.
- * Zero overhead when limitBytesPerSec == 0 (Unlimited).
+ * Fast-path zero overhead when limitBytesPerSec == 0 (Unlimited).
  */
 class TokenBucketLimiter {
 
@@ -161,7 +163,7 @@ data class EngineTelemetry(
     val taskMetrics: Map<Long, TaskLiveMetrics> = emptyMap()
 )
 
-class SpeedTracker(private val historyCapacity: Int = 36) {
+class SpeedTracker(private val historyCapacity: Int = 40) {
 
     private class RingBuffer(private val capacity: Int) {
         private val buffer = LongArray(capacity)

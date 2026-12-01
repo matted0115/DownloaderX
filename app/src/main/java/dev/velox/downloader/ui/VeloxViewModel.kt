@@ -114,6 +114,15 @@ class VeloxViewModel(
         val availableBytes: Long
     )
 
+    init {
+        viewModelScope.launch {
+            repository.webpageCaptureRequests.collect { webpageUrl ->
+                _browserLaunchUrl.value = webpageUrl
+                _statusBanner.value = "Webpage detected — opened in Browser to capture download"
+            }
+        }
+    }
+
     fun setFilter(filter: TaskFilter) { _selectedFilter.value = filter }
     fun setSortMode(mode: SortMode) { _sortMode.value = mode }
     fun setSearchQuery(query: String) { _searchQuery.value = query }

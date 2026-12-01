@@ -72,8 +72,8 @@ enum class UserAgentPreset(val label: String, val value: String) {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
     ),
     VELOX_NATIVE(
-        "DownloadText/2.0",
-        "DownloadText/2.0 (Linux; Android 15; arm64-v8a)"
+        "DownloaderX/3.0",
+        "DownloaderX/3.0 (Linux; Android 15; arm64-v8a)"
     )
 }
 

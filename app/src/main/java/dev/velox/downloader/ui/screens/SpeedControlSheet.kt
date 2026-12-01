@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -47,7 +49,7 @@ private val speedLimitPresetsKbps = listOf(
 )
 
 /**
- * Compact on-demand Speed & Bandwidth modal sheet opened from the Downloads header speed pill.
+ * Scrollable on-demand Speed & Bandwidth modal sheet (works cleanly in both portrait & landscape).
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -69,6 +71,7 @@ fun SpeedControlSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
@@ -94,12 +97,12 @@ fun SpeedControlSheet(
                 }
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = "${uiState.telemetry.activeThreadCount} active threads",
+                        text = "${uiState.telemetry.activeThreadCount} active TCP threads",
                         style = MaterialTheme.typography.labelMedium,
                         color = VeloxColors.SkyGlow
                     )
                     Text(
-                        text = if (uiState.settings.turboModeEnabled) "Turbo Auto" else "Manual",
+                        text = if (uiState.settings.turboModeEnabled) "Multi-TCP Turbo" else "Manual",
                         style = MaterialTheme.typography.labelSmall,
                         color = VeloxColors.TextTertiary
                     )
@@ -108,6 +111,7 @@ fun SpeedControlSheet(
 
             SpeedSparklineChart(
                 samples = uiState.telemetry.aggregateSpeedHistory,
+                showPeakLabel = true,
                 modifier = Modifier.height(116.dp)
             )
 

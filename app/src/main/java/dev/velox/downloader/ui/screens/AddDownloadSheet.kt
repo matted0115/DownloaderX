@@ -97,7 +97,7 @@ fun AddDownloadSheet(
 
     var urlText by remember(initialUrl) { mutableStateOf(initialUrl.orEmpty()) }
     var fileNameText by remember { mutableStateOf("") }
-    var segments by remember { mutableIntStateOf(defaultSegments.coerceIn(1, 24)) }
+    var segments by remember { mutableIntStateOf(defaultSegments.coerceIn(1, 32)) }
     var selectedUa by remember { mutableStateOf(defaultUserAgent) }
     var refererText by remember { mutableStateOf("") }
     var cookieText by remember { mutableStateOf("") }
@@ -421,9 +421,9 @@ fun AddDownloadSheet(
 
             Slider(
                 value = segments.toFloat(),
-                onValueChange = { segments = it.roundToInt().coerceIn(1, 24) },
-                valueRange = 1f..24f,
-                steps = 22,
+                onValueChange = { segments = it.roundToInt().coerceIn(1, 32) },
+                valueRange = 1f..32f,
+                steps = 30,
                 colors = SliderDefaults.colors(
                     thumbColor = VeloxColors.CyanPrimary,
                     activeTrackColor = VeloxColors.CyanPrimary,

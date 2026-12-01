@@ -8,8 +8,12 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Scaffold
@@ -21,6 +25,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -35,6 +40,7 @@ import androidx.navigation.compose.rememberNavController
 import dev.velox.downloader.ui.VeloxViewModel
 import dev.velox.downloader.ui.components.FormatUtils
 import dev.velox.downloader.ui.components.VeloxBottomNavBar
+import dev.velox.downloader.ui.components.VeloxNavigationRail
 import dev.velox.downloader.ui.components.VeloxTab
 import dev.velox.downloader.ui.screens.AddDownloadSheet
 import dev.velox.downloader.ui.screens.BrowserScreen
@@ -70,11 +76,11 @@ fun VeloxApp(
 
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var showAddSheet by remember { mutableStateOf(false) }
-    var showSpeedSheet by remember { mutableStateOf(false) }
-    var addSheetInitialUrl by remember { mutableStateOf<String?>(null) }
-    var selectedTaskId by remember { mutableStateOf<Long?>(null) }
-    var activeBrowserUrl by remember { mutableStateOf<String?>(null) }
+    var showAddSheet by rememberSaveable { mutableStateOf(false) }
+    var showSpeedSheet by rememberSaveable { mutableStateOf(false) }
+    var addSheetInitialUrl by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedTaskId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var activeBrowserUrl by rememberSaveable { mutableStateOf<String?>(null) }
 
     var notificationsGranted by remember {
         mutableStateOf(
@@ -153,113 +159,146 @@ fun VeloxApp(
         else -> VeloxTab.DOWNLOADS
     }
 
-    Scaffold(
-        containerColor = VeloxColors.PitchBlack,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = {
-            SnackbarHost(hostState = snackbarHostState) { data ->
-                Snackbar(
-                    snackbarData = data,
-                    containerColor = VeloxColors.ObsidianElevated,
-                    contentColor = VeloxColors.TextPrimary,
-                    actionColor = VeloxColors.CyanPrimary,
-                    shape = RoundedCornerShape(16.dp)
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(VeloxColors.PitchBlack)
+    ) {
+        val isWideScreen = maxWidth >= 600.dp
+
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (isWideScreen) {
+                VeloxNavigationRail(
+                    selectedTab = currentTab,
+                    activeCount = uiState.telemetry.activeTaskCount,
+                    aggregateSpeedBytesPerSec = uiState.telemetry.aggregateSpeedBytesPerSec,
+                    onSelectTab = ::navigateToTab,
+                    onQuickAdd = {
+                        addSheetInitialUrl = null
+                        showAddSheet = true
+                    }
                 )
             }
-        },
-        bottomBar = {
-            VeloxBottomNavBar(
-                selectedTab = currentTab,
-                activeCount = uiState.telemetry.activeTaskCount,
-                onSelectTab = ::navigateToTab
-            )
-        }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(VeloxColors.PitchBlack)
-                .padding(bottom = innerPadding.calculateBottomPadding())
-        ) {
-            NavHost(
-                navController = navController,
-                startDestination = DownloadsRoute,
-                enterTransition = { EnterTransition.None },
-                exitTransition = { ExitTransition.None }
-            ) {
-                composable<DownloadsRoute> {
-                    DownloadsScreen(
-                        uiState = uiState,
-                        clipboardUrl = clipboardBannerUrl,
-                        onDismissClipboard = viewModel::dismissClipboardBanner,
-                        onFilterSelected = viewModel::setFilter,
-                        onSortSelected = viewModel::setSortMode,
-                        onSearchQueryChanged = viewModel::setSearchQuery,
-                        onOpenAddSheet = { initial ->
-                            addSheetInitialUrl = initial
-                            showAddSheet = true
-                        },
-                        onOpenSpeedSheet = { showSpeedSheet = true },
-                        onOpenBrowser = { navigateToTab(VeloxTab.BROWSER) },
-                        onImportTxtFile = { importTxtLauncher.launch(arrayOf("text/plain", "text/*")) },
-                        onOpenTaskDetail = { taskId -> selectedTaskId = taskId },
-                        onPauseTask = viewModel::pauseTask,
-                        onResumeTask = viewModel::resumeTask,
-                        onRetryTask = viewModel::retryTask,
-                        onPauseAll = viewModel::pauseAll,
-                        onResumeAll = viewModel::resumeAll,
-                        onClearCompleted = viewModel::clearCompleted,
-                        onBatchPause = viewModel::pauseTasks,
-                        onBatchResume = viewModel::resumeTasks,
-                        onBatchDelete = viewModel::deleteTasks
-                    )
-                }
 
-                composable<BrowserRoute> {
-                    BrowserScreen(
-                        initialUrl = activeBrowserUrl,
-                        defaultSegments = uiState.settings.defaultSegments,
-                        desktopMode = uiState.settings.desktopModeBrowser,
-                        adBlockEnabled = uiState.settings.adBlockEnabled,
-                        bookmarks = uiState.settings.bookmarks,
-                        onUrlChanged = { activeBrowserUrl = it },
-                        onToggleDesktopMode = viewModel::setDesktopModeBrowser,
-                        onToggleBookmark = viewModel::toggleBookmark,
-                        onDownloadCaptured = { resource, fileName, segments ->
-                            viewModel.enqueueCapturedResource(resource, fileName, segments)
-                        },
-                        onBlobDownloaded = { fileName, mimeType, sourceUrl, bytes ->
-                            viewModel.importBlobDownload(fileName, mimeType, sourceUrl, bytes)
-                        },
-                        onBannerMessage = viewModel::showBanner
-                    )
+            Scaffold(
+                modifier = Modifier.weight(1f),
+                containerColor = VeloxColors.PitchBlack,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                snackbarHost = {
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = if (isWideScreen) Modifier.navigationBarsPadding() else Modifier
+                    ) { data ->
+                        Snackbar(
+                            snackbarData = data,
+                            containerColor = VeloxColors.ObsidianElevated,
+                            contentColor = VeloxColors.TextPrimary,
+                            actionColor = VeloxColors.CyanPrimary,
+                            shape = RoundedCornerShape(16.dp)
+                        )
+                    }
+                },
+                bottomBar = {
+                    if (!isWideScreen) {
+                        VeloxBottomNavBar(
+                            selectedTab = currentTab,
+                            activeCount = uiState.telemetry.activeTaskCount,
+                            onSelectTab = ::navigateToTab
+                        )
+                    }
                 }
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(VeloxColors.PitchBlack)
+                        .padding(bottom = innerPadding.calculateBottomPadding())
+                        .then(if (isWideScreen) Modifier.displayCutoutPadding() else Modifier)
+                ) {
+                    NavHost(
+                        navController = navController,
+                        startDestination = DownloadsRoute,
+                        enterTransition = { EnterTransition.None },
+                        exitTransition = { ExitTransition.None }
+                    ) {
+                        composable<DownloadsRoute> {
+                            DownloadsScreen(
+                                uiState = uiState,
+                                isWideScreen = isWideScreen,
+                                clipboardUrl = clipboardBannerUrl,
+                                onDismissClipboard = viewModel::dismissClipboardBanner,
+                                onFilterSelected = viewModel::setFilter,
+                                onSortSelected = viewModel::setSortMode,
+                                onSearchQueryChanged = viewModel::setSearchQuery,
+                                onOpenAddSheet = { initial ->
+                                    addSheetInitialUrl = initial
+                                    showAddSheet = true
+                                },
+                                onOpenSpeedSheet = { showSpeedSheet = true },
+                                onOpenBrowser = { navigateToTab(VeloxTab.BROWSER) },
+                                onImportTxtFile = { importTxtLauncher.launch(arrayOf("text/plain", "text/*")) },
+                                onOpenTaskDetail = { taskId -> selectedTaskId = taskId },
+                                onPauseTask = viewModel::pauseTask,
+                                onResumeTask = viewModel::resumeTask,
+                                onRetryTask = viewModel::retryTask,
+                                onPauseAll = viewModel::pauseAll,
+                                onResumeAll = viewModel::resumeAll,
+                                onClearCompleted = viewModel::clearCompleted,
+                                onBatchPause = viewModel::pauseTasks,
+                                onBatchResume = viewModel::resumeTasks,
+                                onBatchDelete = viewModel::deleteTasks
+                            )
+                        }
 
-                composable<SettingsRoute> {
-                    SettingsScreen(
-                        uiState = uiState,
-                        notificationsGranted = notificationsGranted,
-                        onRequestNotifications = {
-                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        },
-                        onSetTurboMode = viewModel::setTurboModeEnabled,
-                        onSetDefaultSegments = viewModel::setDefaultSegments,
-                        onSetMaxConcurrent = viewModel::setMaxConcurrentTasks,
-                        onSetSpeedLimitKbps = viewModel::setGlobalSpeedLimitKbps,
-                        onSetWorkStealing = viewModel::setWorkStealingEnabled,
-                        onSetBufferSizeKb = viewModel::setBufferSizeKb,
-                        onSetWifiOnly = viewModel::setWifiOnly,
-                        onSetPauseOnLowBattery = viewModel::setPauseOnLowBattery,
-                        onSetAutoRetry = viewModel::setAutoRetry,
-                        onSetClipboardAutoDetect = viewModel::setClipboardAutoDetect,
-                        onSetAdBlock = viewModel::setAdBlockEnabled,
-                        onSetDesktopBrowser = viewModel::setDesktopModeBrowser,
-                        onSetPublicExport = viewModel::setExportToPublicDownloads,
-                        onSetDefaultUserAgent = viewModel::setDefaultUserAgentPreset,
-                        onImportTxtFile = { importTxtLauncher.launch(arrayOf("text/plain", "text/*")) },
-                        onClearTempFiles = viewModel::clearTempFiles,
-                        onShowBanner = viewModel::showBanner
-                    )
+                        composable<BrowserRoute> {
+                            BrowserScreen(
+                                initialUrl = activeBrowserUrl,
+                                isWideScreen = isWideScreen,
+                                defaultSegments = uiState.settings.defaultSegments,
+                                desktopMode = uiState.settings.desktopModeBrowser,
+                                adBlockEnabled = uiState.settings.adBlockEnabled,
+                                bookmarks = uiState.settings.bookmarks,
+                                onUrlChanged = { activeBrowserUrl = it },
+                                onToggleDesktopMode = viewModel::setDesktopModeBrowser,
+                                onToggleBookmark = viewModel::toggleBookmark,
+                                onDownloadCaptured = { resource, fileName, segments ->
+                                    viewModel.enqueueCapturedResource(resource, fileName, segments)
+                                },
+                                onBlobDownloaded = { fileName, mimeType, sourceUrl, bytes ->
+                                    viewModel.importBlobDownload(fileName, mimeType, sourceUrl, bytes)
+                                },
+                                onBannerMessage = viewModel::showBanner
+                            )
+                        }
+
+                        composable<SettingsRoute> {
+                            SettingsScreen(
+                                uiState = uiState,
+                                isWideScreen = isWideScreen,
+                                notificationsGranted = notificationsGranted,
+                                onRequestNotifications = {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                },
+                                onSetTurboMode = viewModel::setTurboModeEnabled,
+                                onSetDefaultSegments = viewModel::setDefaultSegments,
+                                onSetMaxConcurrent = viewModel::setMaxConcurrentTasks,
+                                onSetSpeedLimitKbps = viewModel::setGlobalSpeedLimitKbps,
+                                onSetWorkStealing = viewModel::setWorkStealingEnabled,
+                                onSetBufferSizeKb = viewModel::setBufferSizeKb,
+                                onSetWifiOnly = viewModel::setWifiOnly,
+                                onSetPauseOnLowBattery = viewModel::setPauseOnLowBattery,
+                                onSetAutoRetry = viewModel::setAutoRetry,
+                                onSetClipboardAutoDetect = viewModel::setClipboardAutoDetect,
+                                onSetAdBlock = viewModel::setAdBlockEnabled,
+                                onSetDesktopBrowser = viewModel::setDesktopModeBrowser,
+                                onSetPublicExport = viewModel::setExportToPublicDownloads,
+                                onSetDefaultUserAgent = viewModel::setDefaultUserAgentPreset,
+                                onImportTxtFile = { importTxtLauncher.launch(arrayOf("text/plain", "text/*")) },
+                                onClearTempFiles = viewModel::clearTempFiles,
+                                onShowBanner = viewModel::showBanner
+                            )
+                        }
+                    }
                 }
             }
         }

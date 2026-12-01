@@ -134,14 +134,14 @@ object FormatUtils {
         val exportText = buildExportText(tasks)
         return runCatching {
             val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-            val file = File(exportDir, "download_text_links_${System.currentTimeMillis()}.txt")
+            val file = File(exportDir, "downloaderx_links_${System.currentTimeMillis()}.txt")
             file.writeText(exportText, Charsets.UTF_8)
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_TEXT, exportText)
-                putExtra(Intent.EXTRA_SUBJECT, "Download Text Links (${tasks.size})")
+                putExtra(Intent.EXTRA_SUBJECT, "DownloaderX Links (${tasks.size})")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(Intent.createChooser(intent, "Export Download Links"))

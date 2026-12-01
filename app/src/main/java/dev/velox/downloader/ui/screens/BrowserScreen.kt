@@ -14,7 +14,6 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -47,6 +46,7 @@ import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material3.Icon
@@ -91,14 +91,16 @@ import java.net.URLEncoder
 import java.util.UUID
 
 /**
- * Memory-safe, lazy-initialized AMOLED Smart Download Browser:
- * - Only allocates Chromium WebView once a URL is opened (zero RAM waste on start page)
- * - Cleanly destroys main & popup WebViews on dispose (zero native leaks)
- * - Built-in ad/tracker host blocker, bookmarks, popup download capture, HLS & blob capture
+ * Universal Capture AMOLED Browser engineered for direct AND non-direct download websites:
+ * - Interactive in-app Pop-up Window resolver for countdowns, multi-hop redirects, file hosts & JS buttons
+ * - Tracker-Safe Passive Shield: NEVER blocks main-frame navigations, pop-up redirects, or download-gating scripts
+ * - Deep JS capture bridge catching URL.createObjectURL(blob), <a download>.click(), <video>/<audio>/<source>, HLS & signed CDN URLs
+ * - Lazy WebView allocation + full native destroy() cleanup + seamless auto-rotation preservation
  */
 @Composable
 fun BrowserScreen(
     initialUrl: String?,
+    isWideScreen: Boolean,
     defaultSegments: Int,
     desktopMode: Boolean,
     adBlockEnabled: Boolean,
@@ -124,17 +126,35 @@ fun BrowserScreen(
     var canGoBack by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
+    // Interactive Pop-up Window state (allows completing countdowns/redirects/buttons in pop-up sites)
+    var activePopupView by remember { mutableStateOf<WebView?>(null) }
+    var popupUrlDisplay by remember { mutableStateOf("") }
+    var popupVisible by remember { mutableStateOf(false) }
+
     val sniffedList = remember { mutableStateListOf<SniffedResource>() }
     var showDetectedSheet by remember { mutableStateOf(false) }
     var pendingCapture by remember { mutableStateOf<SniffedResource?>(null) }
-    val activePopups = remember { mutableListOf<WebView>() }
 
     val isBookmarked = currentUrl.isNotBlank() && bookmarks.any { it.url.equals(currentUrl, ignoreCase = true) }
 
     fun addSniffedUnique(resource: SniffedResource) {
         if (sniffedList.none { it.url == resource.url }) {
             sniffedList.add(0, resource)
-            if (sniffedList.size > 40) sniffedList.removeAt(sniffedList.lastIndex)
+            if (sniffedList.size > 50) sniffedList.removeAt(sniffedList.lastIndex)
+        }
+    }
+
+    fun closeActivePopup() {
+        val popup = activePopupView
+        activePopupView = null
+        popupVisible = false
+        popupUrlDisplay = ""
+        popup?.let {
+            runCatching {
+                it.stopLoading()
+                it.removeJavascriptInterface("DownloaderXBridge")
+                it.destroy()
+            }
         }
     }
 
@@ -147,6 +167,7 @@ fun BrowserScreen(
             trimmed.contains('.') && !trimmed.contains(' ') -> "https://$trimmed"
             else -> "https://duckduckgo.com/?q=${URLEncoder.encode(trimmed, "UTF-8")}"
         }
+        closeActivePopup()
         addressText = target
         currentUrl = target
         onUrlChanged(target)
@@ -178,8 +199,8 @@ fun BrowserScreen(
                         if (blob.size > 67108864) { return; }
                         var reader = new FileReader();
                         reader.onloadend = function() {
-                            if (typeof reader.result === 'string' && window.VeloxBlobBridge) {
-                                window.VeloxBlobBridge.onBlobData($safeToken, $safeName, $safeMime, reader.result);
+                            if (typeof reader.result === 'string' && window.DownloaderXBridge) {
+                                window.DownloaderXBridge.onBlobData($safeToken, $safeName, $safeMime, reader.result);
                             }
                         };
                         reader.readAsDataURL(blob);
@@ -192,16 +213,19 @@ fun BrowserScreen(
     }
 
     fun handleCapturedHttpDownload(
+        sourceWebView: WebView?,
         url: String,
         userAgent: String?,
         contentDisposition: String?,
         mimeType: String?,
         contentLength: Long,
+        refererOverride: String,
         isPopup: Boolean
     ) {
         val lower = url.lowercase()
         if (lower.startsWith("blob:") || lower.startsWith("data:")) {
-            handleBlobOrDataDownload(webViewRef, url, contentDisposition, mimeType)
+            handleBlobOrDataDownload(sourceWebView ?: webViewRef, url, contentDisposition, mimeType)
+            if (isPopup) closeActivePopup()
             return
         }
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
@@ -212,13 +236,75 @@ fun BrowserScreen(
             contentDisposition = contentDisposition,
             mimeType = mimeType,
             contentLength = contentLength,
-            referer = currentUrl,
+            referer = refererOverride.ifBlank { currentUrl },
             cookies = cookies,
             userAgent = userAgent.orEmpty(),
             isPopupCapture = isPopup
         )
         addSniffedUnique(captured)
         pendingCapture = captured
+        if (isPopup) closeActivePopup()
+    }
+
+    fun createCaptureBridge(hostWebView: WebView, isPopup: Boolean): Any {
+        return object {
+            @JavascriptInterface
+            fun onBlobData(token: String, fileName: String, mimeType: String, dataUrl: String) {
+                if (token != bridgeToken) return
+                val decoded = WebDownloadSniffer.decodeDataUri(dataUrl, fileName) ?: return
+                hostWebView.post {
+                    onBlobDownloaded(
+                        decoded.first,
+                        decoded.second.ifBlank { mimeType },
+                        currentUrl.ifBlank { "blob:" },
+                        decoded.third
+                    )
+                    if (isPopup) closeActivePopup()
+                }
+            }
+
+            @JavascriptInterface
+            fun onLinkDetected(token: String, url: String, suggestedName: String, mimeType: String) {
+                if (token != bridgeToken) return
+                if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) return
+                hostWebView.post {
+                    val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull().orEmpty()
+                    val ua = runCatching { hostWebView.settings.userAgentString }.getOrNull().orEmpty()
+                    val disp = if (suggestedName.isNotBlank()) "attachment; filename=\"$suggestedName\"" else null
+                    val res = WebDownloadSniffer.buildCapturedDownload(
+                        url = url,
+                        contentDisposition = disp,
+                        mimeType = mimeType.ifBlank { null },
+                        contentLength = -1L,
+                        referer = if (isPopup) popupUrlDisplay.ifBlank { currentUrl } else currentUrl,
+                        cookies = cookies,
+                        userAgent = ua,
+                        isPopupCapture = isPopup
+                    )
+                    addSniffedUnique(res)
+                }
+            }
+        }
+    }
+
+    fun scanActivePage() {
+        val targetView = if (popupVisible && activePopupView != null) activePopupView else webViewRef
+        if (targetView == null) {
+            onBannerMessage("Open a website first to scan for files")
+            return
+        }
+        val beforeCount = sniffedList.size
+        targetView.evaluateJavascript(
+            WebDownloadSniffer.buildPageCaptureScript(bridgeToken, triggerDomScan = true)
+        ) {
+            targetView.postDelayed({
+                if (sniffedList.isNotEmpty()) {
+                    showDetectedSheet = true
+                } else if (sniffedList.size == beforeCount) {
+                    onBannerMessage("No direct media found yet — tap the site's download or play button")
+                }
+            }, 250L)
+        }
     }
 
     LaunchedEffect(initialUrl) {
@@ -236,8 +322,15 @@ fun BrowserScreen(
         }
     }
 
-    BackHandler(enabled = canGoBack || currentUrl.isNotBlank()) {
-        if (canGoBack) {
+    BackHandler(enabled = popupVisible || canGoBack || currentUrl.isNotBlank()) {
+        if (popupVisible) {
+            val pop = activePopupView
+            if (pop != null && pop.canGoBack()) {
+                pop.goBack()
+            } else {
+                closeActivePopup()
+            }
+        } else if (canGoBack) {
             webViewRef?.goBack()
         } else {
             currentUrl = ""
@@ -249,12 +342,11 @@ fun BrowserScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            activePopups.forEach { runCatching { it.stopLoading(); it.destroy() } }
-            activePopups.clear()
+            closeActivePopup()
             webViewRef?.let { wv ->
                 runCatching {
                     wv.stopLoading()
-                    wv.removeJavascriptInterface("VeloxBlobBridge")
+                    wv.removeJavascriptInterface("DownloaderXBridge")
                     wv.destroy()
                 }
             }
@@ -268,17 +360,19 @@ fun BrowserScreen(
             .background(VeloxColors.PitchBlack)
             .statusBarsPadding()
     ) {
-        // Compact One UI 7 AMOLED Browser Toolbar
+        // Compact AMOLED Browser Toolbar (auto-scales smoothly in portrait & landscape)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(horizontal = 8.dp, vertical = if (isWideScreen) 5.dp else 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             IconButton(
                 onClick = {
-                    if (canGoBack) {
+                    if (popupVisible) {
+                        closeActivePopup()
+                    } else if (canGoBack) {
                         webViewRef?.goBack()
                     } else if (currentUrl.isNotBlank()) {
                         currentUrl = ""
@@ -286,22 +380,22 @@ fun BrowserScreen(
                         onUrlChanged(null)
                     }
                 },
-                enabled = canGoBack || currentUrl.isNotBlank(),
+                enabled = popupVisible || canGoBack || currentUrl.isNotBlank(),
                 modifier = Modifier.size(40.dp).testTag("browser_back_button")
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                     contentDescription = stringResource(R.string.cd_back),
-                    tint = if (canGoBack || currentUrl.isNotBlank()) VeloxColors.TextPrimary else VeloxColors.TextTertiary,
+                    tint = if (popupVisible || canGoBack || currentUrl.isNotBlank()) VeloxColors.TextPrimary else VeloxColors.TextTertiary,
                     modifier = Modifier.size(20.dp)
                 )
             }
 
-            // Pill Address Input
+            // Pill Address Bar
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(44.dp)
+                    .height(if (isWideScreen) 40.dp else 44.dp)
                     .clip(RoundedCornerShape(22.dp))
                     .background(VeloxColors.ObsidianCard)
                     .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(22.dp))
@@ -347,6 +441,18 @@ fun BrowserScreen(
             }
 
             if (currentUrl.isNotBlank()) {
+                IconButton(
+                    onClick = { scanActivePage() },
+                    modifier = Modifier.size(40.dp).testTag("browser_scan_page_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Radar,
+                        contentDescription = stringResource(R.string.browser_scan_page),
+                        tint = if (sniffedList.isNotEmpty()) VeloxColors.CyanPrimary else VeloxColors.TextPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
                 IconButton(
                     onClick = { onToggleBookmark(pageTitle, currentUrl) },
                     modifier = Modifier.size(40.dp).testTag("browser_bookmark_toggle")
@@ -401,11 +507,12 @@ fun BrowserScreen(
             Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(VeloxColors.SubtleDivider))
         }
 
-        // Viewport (Lazy WebView only instantiated when a URL is active)
+        // Viewport (Lazy WebView + Interactive Pop-up Window Resolver)
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (currentUrl.isBlank()) {
                 BrowserStartPage(
                     bookmarks = bookmarks,
+                    isWideScreen = isWideScreen,
                     onOpenUrl = { navigateToInput(it) },
                     onPasteAndGo = {
                         val clip = FormatUtils.readClipboardText(context)
@@ -418,17 +525,16 @@ fun BrowserScreen(
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
-                        WebView(ctx).apply {
+                        WebView(ctx).apply main@{
                             layoutParams = ViewGroup.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
                             setBackgroundColor(android.graphics.Color.BLACK)
 
-                            val mainWebView = this
                             CookieManager.getInstance().apply {
                                 setAcceptCookie(true)
-                                setAcceptThirdPartyCookies(mainWebView, true)
+                                setAcceptThirdPartyCookies(this@main, true)
                             }
 
                             settings.apply {
@@ -440,6 +546,7 @@ fun BrowserScreen(
                                 useWideViewPort = true
                                 builtInZoomControls = true
                                 displayZoomControls = false
+                                mediaPlaybackRequiresUserGesture = false
                                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                 allowFileAccess = false
                                 allowContentAccess = false
@@ -450,36 +557,33 @@ fun BrowserScreen(
                                 }
                             }
 
-                            addJavascriptInterface(
-                                object {
-                                    @JavascriptInterface
-                                    fun onBlobData(token: String, fileName: String, mimeType: String, dataUrl: String) {
-                                        if (token != bridgeToken) return
-                                        val decoded = WebDownloadSniffer.decodeDataUri(dataUrl, fileName) ?: return
-                                        post {
-                                            onBlobDownloaded(
-                                                decoded.first,
-                                                decoded.second.ifBlank { mimeType },
-                                                currentUrl.ifBlank { "blob:" },
-                                                decoded.third
-                                            )
-                                        }
-                                    }
-                                },
-                                "VeloxBlobBridge"
-                            )
+                            addJavascriptInterface(createCaptureBridge(this@main, isPopup = false), "DownloaderXBridge")
 
                             setDownloadListener(
                                 DownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
                                     post {
-                                        handleCapturedHttpDownload(url, userAgent, contentDisposition, mimetype, contentLength, false)
+                                        handleCapturedHttpDownload(
+                                            sourceWebView = this@main,
+                                            url = url,
+                                            userAgent = userAgent,
+                                            contentDisposition = contentDisposition,
+                                            mimeType = mimetype,
+                                            contentLength = contentLength,
+                                            refererOverride = currentUrl,
+                                            isPopup = false
+                                        )
                                     }
                                 }
                             )
 
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                    val reqUrl = request?.url?.toString().orEmpty()
                                     val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                                    if (scheme == "blob" || scheme == "data") {
+                                        post { handleBlobOrDataDownload(view, reqUrl, null, null) }
+                                        return true
+                                    }
                                     return scheme != "http" && scheme != "https"
                                 }
 
@@ -502,11 +606,16 @@ fun BrowserScreen(
                                     }
                                     pageTitle = view?.title.orEmpty()
                                     canGoBack = view?.canGoBack() == true
+                                    view?.evaluateJavascript(
+                                        WebDownloadSniffer.buildPageCaptureScript(bridgeToken, triggerDomScan = true),
+                                        null
+                                    )
                                 }
 
                                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                                     val reqUrl = request?.url?.toString() ?: return null
-                                    if (latestAdBlock && WebDownloadSniffer.isAdOrTrackerRequest(reqUrl)) {
+                                    // Tracker-Safe Shield: NEVER blocks main-frame navigations, redirect chains, or download URLs
+                                    if (latestAdBlock && WebDownloadSniffer.isPassiveTrackerSubresource(reqUrl, request.isForMainFrame)) {
                                         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                     }
                                     val referer = request.requestHeaders?.get("Referer").orEmpty().ifBlank { currentUrl }
@@ -536,36 +645,64 @@ fun BrowserScreen(
                                     resultMsg: Message?
                                 ): Boolean {
                                     val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                    closeActivePopup()
+
                                     val popupWebView = WebView(ctx).apply popup@{
-                                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                        layoutParams = ViewGroup.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT
+                                        )
+                                        setBackgroundColor(android.graphics.Color.BLACK)
+                                        CookieManager.getInstance().setAcceptThirdPartyCookies(this@popup, true)
+
                                         settings.apply {
                                             javaScriptEnabled = true
                                             domStorageEnabled = true
+                                            javaScriptCanOpenWindowsAutomatically = true
+                                            loadWithOverviewMode = true
+                                            useWideViewPort = true
+                                            builtInZoomControls = true
+                                            displayZoomControls = false
+                                            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                             allowFileAccess = false
                                             allowContentAccess = false
                                             userAgentString = view?.settings?.userAgentString
                                         }
+
+                                        addJavascriptInterface(createCaptureBridge(this@popup, isPopup = true), "DownloaderXBridge")
+
                                         setDownloadListener { dlUrl, ua, disp, mime, len ->
                                             post {
-                                                handleCapturedHttpDownload(dlUrl, ua, disp, mime, len, true)
-                                                activePopups.remove(this@popup)
-                                                destroy()
+                                                handleCapturedHttpDownload(
+                                                    sourceWebView = this@popup,
+                                                    url = dlUrl,
+                                                    userAgent = ua,
+                                                    contentDisposition = disp,
+                                                    mimeType = mime,
+                                                    contentLength = len,
+                                                    refererOverride = popupUrlDisplay.ifBlank { currentUrl },
+                                                    isPopup = true
+                                                )
                                             }
                                         }
+
                                         webViewClient = object : WebViewClient() {
                                             override fun shouldOverrideUrlLoading(popup: WebView?, request: WebResourceRequest?): Boolean {
                                                 val popupUrl = request?.url?.toString() ?: return false
                                                 val scheme = request.url?.scheme?.lowercase().orEmpty()
-                                                if (scheme != "http" && scheme != "https") return true
-                                                if (latestAdBlock && WebDownloadSniffer.isAdOrTrackerRequest(popupUrl)) {
-                                                    post { activePopups.remove(this@popup); destroy() }
+                                                if (scheme == "blob" || scheme == "data") {
+                                                    post {
+                                                        handleBlobOrDataDownload(popup, popupUrl, null, null)
+                                                        closeActivePopup()
+                                                    }
                                                     return true
                                                 }
+                                                if (scheme != "http" && scheme != "https") return true
 
                                                 val cookies = runCatching { CookieManager.getInstance().getCookie(popupUrl) }.getOrNull().orEmpty()
                                                 val sniffed = WebDownloadSniffer.sniffRequestUrl(
                                                     url = popupUrl,
-                                                    referer = currentUrl,
+                                                    referer = popupUrlDisplay.ifBlank { currentUrl },
                                                     cookies = cookies,
                                                     userAgent = settings.userAgentString.orEmpty()
                                                 )
@@ -574,42 +711,126 @@ fun BrowserScreen(
                                                         val flagged = sniffed.copy(isPopupCapture = true)
                                                         addSniffedUnique(flagged)
                                                         pendingCapture = flagged
-                                                        activePopups.remove(this@popup)
-                                                        destroy()
+                                                        closeActivePopup()
                                                     }
                                                     return true
                                                 }
-                                                if (isUserGesture) {
-                                                    post {
-                                                        view?.loadUrl(popupUrl)
-                                                        activePopups.remove(this@popup)
-                                                        destroy()
-                                                    }
-                                                    return true
+                                                // NEVER block redirector/interstitial hops in pop-ups — let them resolve!
+                                                post {
+                                                    popupUrlDisplay = popupUrl
+                                                    popupVisible = true
                                                 }
                                                 return false
                                             }
+
+                                            override fun onPageStarted(popup: WebView?, url: String?, favicon: Bitmap?) {
+                                                if (!url.isNullOrBlank()) {
+                                                    post {
+                                                        popupUrlDisplay = url
+                                                        popupVisible = true
+                                                    }
+                                                }
+                                            }
+
+                                            override fun onPageFinished(popup: WebView?, url: String?) {
+                                                if (!url.isNullOrBlank()) {
+                                                    post { popupUrlDisplay = url }
+                                                }
+                                                popup?.evaluateJavascript(
+                                                    WebDownloadSniffer.buildPageCaptureScript(bridgeToken, triggerDomScan = true),
+                                                    null
+                                                )
+                                            }
+
+                                            override fun shouldInterceptRequest(popup: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                                                val reqUrl = request?.url?.toString() ?: return null
+                                                if (latestAdBlock && WebDownloadSniffer.isPassiveTrackerSubresource(reqUrl, request.isForMainFrame)) {
+                                                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                                                }
+                                                val referer = request.requestHeaders?.get("Referer").orEmpty().ifBlank { popupUrlDisplay.ifBlank { currentUrl } }
+                                                val ua = request.requestHeaders?.get("User-Agent").orEmpty()
+                                                val cookies = runCatching { CookieManager.getInstance().getCookie(reqUrl) }.getOrNull().orEmpty()
+                                                val sniffed = WebDownloadSniffer.sniffRequestUrl(reqUrl, referer, cookies, ua)
+                                                if (sniffed != null) {
+                                                    post { addSniffedUnique(sniffed.copy(isPopupCapture = true)) }
+                                                }
+                                                return super.shouldInterceptRequest(popup, request)
+                                            }
                                         }
                                     }
-                                    activePopups.add(popupWebView)
-                                    popupWebView.postDelayed({
-                                        if (activePopups.remove(popupWebView)) runCatching { popupWebView.destroy() }
-                                    }, 15_000L)
 
+                                    activePopupView = popupWebView
+                                    popupVisible = true
                                     transport.webView = popupWebView
                                     resultMsg.sendToTarget()
                                     return true
                                 }
                             }
 
-                            webViewRef = this
+                            webViewRef = this@main
                             loadUrl(currentUrl)
                         }
                     }
                 )
             }
 
-            // Floating Thumb-Zone Detected Resources Pill
+            // Interactive In-App Pop-up Window Overlay (for countdowns, captchas, redirects & file hosts)
+            val popupView = activePopupView
+            if (popupVisible && popupView != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(VeloxColors.PitchBlack)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(VeloxColors.ObsidianElevated)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.browser_popup_active),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = VeloxColors.CyanPrimary,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (popupUrlDisplay.isNotBlank()) {
+                                Text(
+                                    text = FormatUtils.hostFromUrl(popupUrlDisplay),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VeloxColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { scanActivePage() },
+                            modifier = Modifier.size(40.dp).testTag("popup_scan_button")
+                        ) {
+                            Icon(Icons.Rounded.Radar, contentDescription = "Scan pop-up", tint = VeloxColors.CyanPrimary, modifier = Modifier.size(20.dp))
+                        }
+                        IconButton(
+                            onClick = { closeActivePopup() },
+                            modifier = Modifier.size(40.dp).testTag("popup_close_button")
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close pop-up", tint = VeloxColors.TextPrimary, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                    AndroidView(
+                        factory = {
+                            (popupView.parent as? ViewGroup)?.removeView(popupView)
+                            popupView
+                        },
+                        modifier = Modifier.weight(1f).fillMaxWidth()
+                    )
+                }
+            }
+
+            // Floating Thumb-Zone Caught Files Pill
             androidx.compose.animation.AnimatedVisibility(
                 visible = sniffedList.isNotEmpty(),
                 enter = slideInVertically { it } + fadeIn(),
@@ -643,12 +864,12 @@ fun BrowserScreen(
         DetectedResourcesSheet(
             sniffedList = sniffedList,
             defaultSegments = defaultSegments,
-            onSelectResource = { resource ->
+            onSelectResource = { res ->
                 showDetectedSheet = false
-                pendingCapture = resource
+                pendingCapture = res
             },
-            onQuickDownload = { resource, segs ->
-                onDownloadCaptured(resource, resource.fileName, segs)
+            onQuickDownload = { res, segs ->
+                onDownloadCaptured(res, res.fileName, segs)
                 showDetectedSheet = false
             },
             onClearAll = {
@@ -663,9 +884,9 @@ fun BrowserScreen(
         CapturedDownloadSheet(
             captured = captured,
             defaultSegments = defaultSegments,
-            onConfirm = { fileName, segs ->
+            onConfirm = { customName, segs ->
+                onDownloadCaptured(captured, customName, segs)
                 pendingCapture = null
-                onDownloadCaptured(captured, fileName, segs)
             },
             onDismiss = { pendingCapture = null }
         )

@@ -16,10 +16,13 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Bookmark
@@ -65,99 +68,107 @@ import kotlin.math.roundToInt
 @Composable
 internal fun BrowserStartPage(
     bookmarks: List<BrowserBookmark>,
+    isWideScreen: Boolean,
     onOpenUrl: (String) -> Unit,
     onPasteAndGo: () -> Unit
 ) {
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(VeloxColors.PitchBlack)
-            .padding(horizontal = 20.dp, vertical = 24.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = if (isWideScreen) 14.dp else 24.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = "Smart Browser",
-            style = MaterialTheme.typography.headlineLarge,
-            color = VeloxColors.TextPrimary
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = "Browse any site with ad blocking to capture pop-up downloads, videos, HLS streams, and blob files with full cookies.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = VeloxColors.TextSecondary,
-            textAlign = TextAlign.Center
-        )
-
-        Spacer(modifier = Modifier.height(22.dp))
-
-        Button(
-            onClick = onPasteAndGo,
-            shape = RoundedCornerShape(18.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = VeloxColors.CyanPrimary,
-                contentColor = VeloxColors.PitchBlack
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp)
-                .testTag("browser_paste_go_button")
+        Column(
+            modifier = Modifier.widthIn(max = if (isWideScreen) 720.dp else 480.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Paste URL & Open", fontWeight = FontWeight.Bold)
-        }
+            Text(
+                text = "DownloaderX Browser",
+                style = if (isWideScreen) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineLarge,
+                color = VeloxColors.TextPrimary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Open any download website, file host, or video page. Pop-up windows, countdown redirects, HLS streams, and blob downloads are caught automatically with full session cookies.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = VeloxColors.TextSecondary,
+                textAlign = TextAlign.Center
+            )
 
-        if (bookmarks.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(22.dp))
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            Spacer(modifier = Modifier.height(if (isWideScreen) 14.dp else 22.dp))
+
+            Button(
+                onClick = onPasteAndGo,
+                shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.CyanPrimary,
+                    contentColor = VeloxColors.PitchBlack
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 420.dp)
+                    .height(50.dp)
+                    .testTag("browser_paste_go_button")
             ) {
-                bookmarks.chunked(2).forEach { pair ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        pair.forEach { bm ->
-                            OneUiSurfaceCard(
-                                containerColor = VeloxColors.ObsidianCard,
-                                cornerRadius = 20.dp,
-                                onClick = { onOpenUrl(bm.url) },
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(14.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Paste URL & Open", fontWeight = FontWeight.Bold)
+            }
+
+            if (bookmarks.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(if (isWideScreen) 14.dp else 22.dp))
+                val cols = if (isWideScreen) 4 else 2
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    bookmarks.chunked(cols).forEach { rowItems ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            rowItems.forEach { bm ->
+                                OneUiSurfaceCard(
+                                    containerColor = VeloxColors.ObsidianCard,
+                                    cornerRadius = 20.dp,
+                                    onClick = { onOpenUrl(bm.url) },
+                                    modifier = Modifier.weight(1f)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Bookmark,
-                                        contentDescription = null,
-                                        tint = VeloxColors.CyanPrimary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = bm.title,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = VeloxColors.TextPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                    Row(
+                                        modifier = Modifier.padding(13.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Bookmark,
+                                            contentDescription = null,
+                                            tint = VeloxColors.CyanPrimary,
+                                            modifier = Modifier.size(17.dp)
                                         )
-                                        Text(
-                                            text = FormatUtils.hostFromUrl(bm.url),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = VeloxColors.TextTertiary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = bm.title,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = VeloxColors.TextPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = FormatUtils.hostFromUrl(bm.url),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = VeloxColors.TextTertiary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if (pair.size == 1) {
-                            Spacer(modifier = Modifier.weight(1f))
+                            repeat(cols - rowItems.size) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
                         }
                     }
                 }
@@ -278,7 +289,7 @@ internal fun CapturedDownloadSheet(
     onDismiss: () -> Unit
 ) {
     var editableName by remember(captured.url) { mutableStateOf(captured.fileName) }
-    var segments by remember(captured.url) { mutableIntStateOf(defaultSegments.coerceIn(1, 24)) }
+    var segments by remember(captured.url) { mutableIntStateOf(defaultSegments.coerceIn(1, 32)) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -290,6 +301,7 @@ internal fun CapturedDownloadSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
@@ -300,7 +312,7 @@ internal fun CapturedDownloadSheet(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (captured.isPopupCapture) "Pop-up Download Captured" else stringResource(R.string.browser_captured_title),
+                        text = if (captured.isPopupCapture) "Pop-up Download Caught" else stringResource(R.string.browser_captured_title),
                         style = MaterialTheme.typography.titleLarge,
                         color = VeloxColors.TextPrimary
                     )
@@ -340,13 +352,13 @@ internal fun CapturedDownloadSheet(
             Column {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(stringResource(R.string.add_threads_label), style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextSecondary)
-                    Text("$segments threads", style = MaterialTheme.typography.labelMedium, color = VeloxColors.CyanPrimary)
+                    Text("$segments TCP threads", style = MaterialTheme.typography.labelMedium, color = VeloxColors.CyanPrimary)
                 }
                 Slider(
                     value = segments.toFloat(),
-                    onValueChange = { segments = it.roundToInt().coerceIn(1, 24) },
-                    valueRange = 1f..24f,
-                    steps = 22,
+                    onValueChange = { segments = it.roundToInt().coerceIn(1, 32) },
+                    valueRange = 1f..32f,
+                    steps = 30,
                     colors = SliderDefaults.colors(
                         thumbColor = VeloxColors.CyanPrimary,
                         activeTrackColor = VeloxColors.CyanPrimary,

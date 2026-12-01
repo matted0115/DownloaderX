@@ -13,22 +13,27 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.Android
 import androidx.compose.material.icons.outlined.AudioFile
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Tune
@@ -52,6 +57,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,6 +66,9 @@ import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.engine.LiveSegmentSnapshot
 import dev.velox.downloader.ui.theme.VeloxColors
 
+/**
+ * AMOLED pitch-black Samsung One UI 7 card surface with hairline border and optional tap/long-press.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun OneUiSurfaceCard(
@@ -72,18 +81,16 @@ fun OneUiSurfaceCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val shape = RoundedCornerShape(cornerRadius)
-    val interactionMod = when {
-        onClick != null && onLongClick != null -> Modifier.combinedClickable(
-            onClick = onClick,
+    val interactiveMod = when {
+        onClick != null || onLongClick != null -> modifier.clip(shape).combinedClickable(
+            onClick = { onClick?.invoke() },
             onLongClick = onLongClick
         )
-        onClick != null -> Modifier.clickable(onClick = onClick)
-        else -> Modifier
+        else -> modifier
     }
+
     Surface(
-        modifier = modifier
-            .clip(shape)
-            .then(interactionMod),
+        modifier = interactiveMod,
         shape = shape,
         color = containerColor,
         border = BorderStroke(1.dp, borderColor)
@@ -92,6 +99,9 @@ fun OneUiSurfaceCard(
     }
 }
 
+/**
+ * Multi-segment progress bar visualizing parallel TCP workers along the file byte range.
+ */
 @Composable
 fun SegmentProgressStrip(
     totalBytes: Long,
@@ -99,16 +109,20 @@ fun SegmentProgressStrip(
     status: DownloadStatus,
     segments: List<LiveSegmentSnapshot>,
     modifier: Modifier = Modifier,
-    height: Dp = 6.dp
+    height: Dp = 7.dp
 ) {
     val activeColor = when (status) {
         DownloadStatus.COMPLETED -> VeloxColors.EmeraldSuccess
-        DownloadStatus.FAILED -> VeloxColors.CoralError
         DownloadStatus.PAUSED -> VeloxColors.AmberPaused
+        DownloadStatus.FAILED -> VeloxColors.CoralError
         else -> VeloxColors.CyanPrimary
     }
-    val secondaryActiveColor = VeloxColors.SkyGlow
-    val trackColor = VeloxColors.ObsidianElevated
+    val glowColor = when (status) {
+        DownloadStatus.COMPLETED -> VeloxColors.EmeraldSuccess
+        DownloadStatus.PAUSED -> VeloxColors.AmberPaused
+        DownloadStatus.FAILED -> VeloxColors.CoralError
+        else -> VeloxColors.SkyGlow
+    }
 
     Canvas(
         modifier = modifier
@@ -116,69 +130,88 @@ fun SegmentProgressStrip(
             .height(height)
             .clip(RoundedCornerShape(percent = 50))
     ) {
-        val radius = CornerRadius(size.height / 2f, size.height / 2f)
+        val w = size.width
+        val h = size.height
+        val radius = CornerRadius(h / 2f, h / 2f)
+
         drawRoundRect(
-            color = trackColor,
+            color = VeloxColors.ObsidianElevated,
             topLeft = Offset.Zero,
-            size = size,
+            size = Size(w, h),
             cornerRadius = radius
         )
 
         if (status == DownloadStatus.COMPLETED) {
             drawRoundRect(
-                color = VeloxColors.EmeraldSuccess,
+                brush = Brush.horizontalGradient(listOf(VeloxColors.EmeraldSuccess, Color(0xFF34F5A8))),
                 topLeft = Offset.Zero,
-                size = size,
+                size = Size(w, h),
                 cornerRadius = radius
             )
             return@Canvas
         }
 
-        if (totalBytes > 0L && segments.isNotEmpty()) {
-            val totalF = totalBytes.toFloat()
-            val gapPx = if (segments.size > 1) 1.dp.toPx() else 0f
+        if (totalBytes > 0L && segments.size > 1) {
             for (seg in segments) {
-                val segStartX = (seg.startByte.toFloat() / totalF) * size.width
-                val segDownloaded = seg.downloadedBytes
-                if (segDownloaded <= 0L) continue
-                val segFillW = ((segDownloaded.toFloat() / totalF) * size.width - gapPx * 0.35f).coerceAtLeast(2f)
-                val segColor = if (seg.active) activeColor else secondaryActiveColor.copy(alpha = 0.72f)
+                val startFrac = (seg.startByte.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                val segDoneFrac = (seg.downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                if (segDoneFrac <= 0f) continue
+                val segX = startFrac * w
+                val segW = (segDoneFrac * w).coerceAtLeast(2.5f).coerceAtMost(w - segX)
+                val color = if (seg.active && status == DownloadStatus.DOWNLOADING) glowColor else activeColor
                 drawRoundRect(
-                    color = segColor,
-                    topLeft = Offset(segStartX.coerceIn(0f, size.width - 1f), 0f),
-                    size = Size(segFillW.coerceAtMost(size.width - segStartX), size.height),
-                    cornerRadius = CornerRadius(size.height / 3f, size.height / 3f)
+                    color = color,
+                    topLeft = Offset(segX, 0f),
+                    size = Size(segW, h),
+                    cornerRadius = CornerRadius(h / 3f, h / 3f)
                 )
             }
         } else if (totalBytes > 0L) {
             val fraction = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
             if (fraction > 0f) {
                 drawRoundRect(
-                    color = activeColor,
+                    brush = Brush.horizontalGradient(listOf(activeColor, glowColor)),
                     topLeft = Offset.Zero,
-                    size = Size(size.width * fraction, size.height),
+                    size = Size((w * fraction).coerceAtLeast(h), h),
                     cornerRadius = radius
                 )
             }
+        } else if (status == DownloadStatus.DOWNLOADING || status == DownloadStatus.PROBING) {
+            drawRoundRect(
+                brush = Brush.horizontalGradient(
+                    listOf(Color.Transparent, activeColor, glowColor, Color.Transparent)
+                ),
+                topLeft = Offset.Zero,
+                size = Size(w, h),
+                cornerRadius = radius
+            )
         }
     }
 }
 
+/**
+ * Live throughput sparkline waveform on pitch-black AMOLED.
+ */
 @Composable
 fun SpeedSparklineChart(
     samples: List<Long>,
     modifier: Modifier = Modifier,
-    lineColor: Color = VeloxColors.CyanPrimary
+    lineColor: Color = VeloxColors.CyanPrimary,
+    showPeakLabel: Boolean = false
 ) {
-    val peak = samples.maxOrNull()?.coerceAtLeast(1024L) ?: 1024L
+    val peak = samples.maxOrNull() ?: 0L
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .background(VeloxColors.ObsidianSurface, RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(18.dp))
+            .background(VeloxColors.PitchBlack)
             .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(18.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp, vertical = 10.dp)
+        ) {
             val w = size.width
             val h = size.height
             if (w <= 0f || h <= 0f) return@Canvas
@@ -186,7 +219,7 @@ fun SpeedSparklineChart(
             for (i in 1..2) {
                 val y = (h / 3f) * i
                 drawLine(
-                    color = VeloxColors.HairlineBorder.copy(alpha = 0.5f),
+                    color = VeloxColors.SubtleDivider,
                     start = Offset(0f, y),
                     end = Offset(w, y),
                     strokeWidth = 1.dp.toPx()
@@ -195,33 +228,36 @@ fun SpeedSparklineChart(
 
             if (samples.size < 2) {
                 drawLine(
-                    color = lineColor.copy(alpha = 0.24f),
-                    start = Offset(0f, h - 2.dp.toPx()),
-                    end = Offset(w, h - 2.dp.toPx()),
-                    strokeWidth = 2.dp.toPx()
+                    color = lineColor.copy(alpha = 0.25f),
+                    start = Offset(0f, h - 2f),
+                    end = Offset(w, h - 2f),
+                    strokeWidth = 2.dp.toPx(),
+                    cap = StrokeCap.Round
                 )
                 return@Canvas
             }
 
+            val maxVal = (peak.coerceAtLeast(128 * 1024L)).toFloat()
             val stepX = w / (samples.size - 1).coerceAtLeast(1)
-            val strokePath = Path()
+
+            val linePath = Path()
             val fillPath = Path()
 
-            samples.forEachIndexed { index, value ->
-                val x = index * stepX
-                val ratio = (value.toFloat() / peak.toFloat()).coerceIn(0f, 1f)
-                val y = h - (ratio * (h - 8.dp.toPx())) - 4.dp.toPx()
-                if (index == 0) {
-                    strokePath.moveTo(x, y)
+            samples.forEachIndexed { idx, value ->
+                val x = idx * stepX
+                val normalized = (value.toFloat() / maxVal).coerceIn(0f, 1f)
+                val y = h - (normalized * (h - 6.dp.toPx())) - 3.dp.toPx()
+                if (idx == 0) {
+                    linePath.moveTo(x, y)
                     fillPath.moveTo(x, h)
                     fillPath.lineTo(x, y)
                 } else {
-                    val prevX = (index - 1) * stepX
-                    val prevRatio = (samples[index - 1].toFloat() / peak.toFloat()).coerceIn(0f, 1f)
-                    val prevY = h - (prevRatio * (h - 8.dp.toPx())) - 4.dp.toPx()
-                    val midX = (prevX + x) / 2f
-                    strokePath.cubicTo(midX, prevY, midX, y, x, y)
-                    fillPath.cubicTo(midX, prevY, midX, y, x, y)
+                    val prevX = (idx - 1) * stepX
+                    val prevNorm = (samples[idx - 1].toFloat() / maxVal).coerceIn(0f, 1f)
+                    val prevY = h - (prevNorm * (h - 6.dp.toPx())) - 3.dp.toPx()
+                    val ctrlX = (prevX + x) / 2f
+                    linePath.cubicTo(ctrlX, prevY, ctrlX, y, x, y)
+                    fillPath.cubicTo(ctrlX, prevY, ctrlX, y, x, y)
                 }
             }
 
@@ -231,22 +267,47 @@ fun SpeedSparklineChart(
             drawPath(
                 path = fillPath,
                 brush = Brush.verticalGradient(
-                    colors = listOf(lineColor.copy(alpha = 0.30f), lineColor.copy(alpha = 0.01f))
+                    colors = listOf(
+                        lineColor.copy(alpha = 0.34f),
+                        lineColor.copy(alpha = 0.05f),
+                        Color.Transparent
+                    )
                 )
             )
             drawPath(
-                path = strokePath,
+                path = linePath,
                 color = lineColor,
-                style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                style = Stroke(
+                    width = 2.2.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round
+                )
+            )
+
+            val lastNorm = (samples.last().toFloat() / maxVal).coerceIn(0f, 1f)
+            val lastY = h - (lastNorm * (h - 6.dp.toPx())) - 3.dp.toPx()
+            drawCircle(
+                color = lineColor.copy(alpha = 0.28f),
+                radius = 6.dp.toPx(),
+                center = Offset(w, lastY)
+            )
+            drawCircle(
+                color = lineColor,
+                radius = 3.2.dp.toPx(),
+                center = Offset(w, lastY)
             )
         }
 
-        Text(
-            text = "Peak ${FormatUtils.formatSpeed(samples.maxOrNull() ?: 0L)}",
-            style = MaterialTheme.typography.labelSmall,
-            color = VeloxColors.TextTertiary,
-            modifier = Modifier.align(Alignment.TopEnd)
-        )
+        if (showPeakLabel && peak > 0L) {
+            Text(
+                text = "Peak ${FormatUtils.formatSpeed(peak)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = VeloxColors.TextSecondary,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            )
+        }
     }
 }
 
@@ -270,7 +331,7 @@ fun CategoryIconBadge(
             .size(44.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(bg)
-            .border(1.dp, tint.copy(alpha = 0.24f), RoundedCornerShape(14.dp)),
+            .border(1.dp, tint.copy(alpha = 0.26f), RoundedCornerShape(14.dp)),
         contentAlignment = Alignment.Center
     ) {
         Icon(
@@ -326,7 +387,7 @@ enum class VeloxTab(val label: String, val icon: ImageVector, val testTag: Strin
 }
 
 /**
- * Clean 3-tab Samsung One UI 7 bottom bar on pitch-black AMOLED with edge-to-edge gesture bar insets.
+ * Clean 3-tab AMOLED One UI 7 bottom bar for Portrait / Compact screens.
  */
 @Composable
 fun VeloxBottomNavBar(
@@ -375,7 +436,7 @@ fun VeloxBottomNavBar(
                                 .background(if (selected) VeloxColors.CyanContainer else Color.Transparent)
                                 .border(
                                     width = if (selected) 1.dp else 0.dp,
-                                    color = if (selected) VeloxColors.CyanPrimary.copy(alpha = 0.25f) else Color.Transparent,
+                                    color = if (selected) VeloxColors.CyanPrimary.copy(alpha = 0.28f) else Color.Transparent,
                                     shape = RoundedCornerShape(percent = 50)
                                 )
                                 .padding(horizontal = 20.dp, vertical = 5.dp),
@@ -418,5 +479,152 @@ fun VeloxBottomNavBar(
                 }
             }
         }
+    }
+}
+
+/**
+ * Adaptive AMOLED Left Navigation Rail for Landscape, Foldables, and Tablets.
+ */
+@Composable
+fun VeloxNavigationRail(
+    selectedTab: VeloxTab,
+    activeCount: Int,
+    aggregateSpeedBytesPerSec: Long,
+    onSelectTab: (VeloxTab) -> Unit,
+    onQuickAdd: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .fillMaxHeight()
+            .background(VeloxColors.PitchBlack)
+            .displayCutoutPadding()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        Column(
+            modifier = Modifier
+                .width(84.dp)
+                .fillMaxHeight()
+                .padding(vertical = 12.dp, horizontal = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(VeloxColors.CyanPrimary)
+                        .clickable(onClick = onQuickAdd)
+                        .testTag("rail_quick_add_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "Add download",
+                        tint = VeloxColors.PitchBlack,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                VeloxTab.entries.forEach { tab ->
+                    val selected = tab == selectedTab
+                    val tint = if (selected) VeloxColors.CyanPrimary else VeloxColors.TextSecondary
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { onSelectTab(tab) }
+                            .testTag(tab.testTag)
+                            .padding(vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Box(contentAlignment = Alignment.TopEnd) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(percent = 50))
+                                    .background(if (selected) VeloxColors.CyanContainer else Color.Transparent)
+                                    .border(
+                                        width = if (selected) 1.dp else 0.dp,
+                                        color = if (selected) VeloxColors.CyanPrimary.copy(alpha = 0.28f) else Color.Transparent,
+                                        shape = RoundedCornerShape(percent = 50)
+                                    )
+                                    .padding(horizontal = 16.dp, vertical = 5.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = tab.icon,
+                                    contentDescription = tab.label,
+                                    tint = tint,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                            if (tab == VeloxTab.DOWNLOADS && activeCount > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(end = 4.dp)
+                                        .clip(CircleShape)
+                                        .background(VeloxColors.CyanPrimary)
+                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                ) {
+                                    Text(
+                                        text = activeCount.toString(),
+                                        fontSize = 9.sp,
+                                        lineHeight = 11.sp,
+                                        color = VeloxColors.PitchBlack,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = tab.label,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontSize = 10.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = tint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            if (activeCount > 0) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(VeloxColors.CyanContainer)
+                        .border(1.dp, VeloxColors.CyanPrimary.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = FormatUtils.formatSpeed(aggregateSpeedBytesPerSec),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 9.sp,
+                        color = VeloxColors.CyanPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Clip
+                    )
+                }
+            } else {
+                Spacer(modifier = Modifier.height(4.dp))
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .fillMaxHeight()
+                .background(VeloxColors.SubtleDivider)
+        )
     }
 }

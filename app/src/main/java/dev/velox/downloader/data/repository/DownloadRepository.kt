@@ -9,6 +9,7 @@ import dev.velox.downloader.data.prefs.VeloxSettings
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.VeloxDownloadEngine
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
 class DownloadRepository(
@@ -19,6 +20,7 @@ class DownloadRepository(
     val allTasks: Flow<List<TaskWithSegments>> = dao.observeAllTasksWithSegments()
     val settings: Flow<VeloxSettings> = preferences.settingsFlow
     val telemetry: StateFlow<EngineTelemetry> = engine.telemetry
+    val webpageCaptureRequests: SharedFlow<String> = engine.webpageCaptureRequests
 
     suspend fun probeUrl(
         url: String,

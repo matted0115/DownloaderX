@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,17 +20,25 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
@@ -67,11 +76,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -93,12 +108,14 @@ import dev.velox.downloader.ui.components.CategoryIconBadge
 import dev.velox.downloader.ui.components.FormatUtils
 import dev.velox.downloader.ui.components.OneUiSurfaceCard
 import dev.velox.downloader.ui.components.SegmentProgressStrip
+import dev.velox.downloader.ui.components.SpeedSparklineChart
 import dev.velox.downloader.ui.components.StatusPill
 import dev.velox.downloader.ui.theme.VeloxColors
 
 @Composable
 fun DownloadsScreen(
     uiState: VeloxUiState,
+    isWideScreen: Boolean,
     clipboardUrl: String?,
     onDismissClipboard: () -> Unit,
     onFilterSelected: (TaskFilter) -> Unit,
@@ -121,7 +138,7 @@ fun DownloadsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var searchExpanded by remember { mutableStateOf(false) }
+    var searchExpanded by rememberSaveable { mutableStateOf(false) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var moreMenuExpanded by remember { mutableStateOf(false) }
 
@@ -141,6 +158,19 @@ fun DownloadsScreen(
         modifier = modifier
             .fillMaxSize()
             .background(VeloxColors.PitchBlack)
+            .drawBehind {
+                if (hasActive) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(VeloxColors.CyanPrimary.copy(alpha = 0.11f), Color.Transparent),
+                            center = Offset(size.width * 0.22f, 0f),
+                            radius = size.width * 0.72f
+                        ),
+                        center = Offset(size.width * 0.22f, 0f),
+                        radius = size.width * 0.72f
+                    )
+                }
+            }
             .statusBarsPadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -168,6 +198,7 @@ fun DownloadsScreen(
             } else {
                 DownloadsHeader(
                     uiState = uiState,
+                    isWideScreen = isWideScreen,
                     hasActive = hasActive,
                     completedCount = completedCount,
                     searchExpanded = searchExpanded,
@@ -190,6 +221,23 @@ fun DownloadsScreen(
                 )
             }
 
+            // Live Peak-Speed Hero Card (appears exclusively while downloading)
+            AnimatedVisibility(
+                visible = hasActive && !inSelectionMode,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                ActiveThroughputBanner(
+                    speedBytesPerSec = uiState.telemetry.aggregateSpeedBytesPerSec,
+                    activeThreads = uiState.telemetry.activeThreadCount,
+                    activeCount = uiState.telemetry.activeTaskCount,
+                    speedHistory = uiState.telemetry.aggregateSpeedHistory,
+                    isWideScreen = isWideScreen,
+                    onOpenSpeedSheet = onOpenSpeedSheet,
+                    onPauseAll = onPauseAll
+                )
+            }
+
             // One-Tap Smart Clipboard Link Banner
             AnimatedVisibility(
                 visible = !clipboardUrl.isNullOrBlank() && !inSelectionMode,
@@ -200,7 +248,7 @@ fun DownloadsScreen(
                     val displayUrl = UrlParser.extractFirstUrl(raw) ?: raw
                     OneUiSurfaceCard(
                         containerColor = VeloxColors.CyanContainer,
-                        borderColor = VeloxColors.CyanPrimary.copy(alpha = 0.4f),
+                        borderColor = VeloxColors.CyanPrimary.copy(alpha = 0.42f),
                         cornerRadius = 20.dp,
                         onClick = {
                             onDismissClipboard()
@@ -240,7 +288,7 @@ fun DownloadsScreen(
                             }
                             IconButton(
                                 onClick = onDismissClipboard,
-                                modifier = Modifier.size(36.dp)
+                                modifier = Modifier.size(40.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
@@ -302,10 +350,11 @@ fun DownloadsScreen(
                 Spacer(modifier = Modifier.height(10.dp))
             }
 
-            // List or Clean Empty State
+            // Adaptive List (Portrait 1-col / Landscape 2-col Grid) or Elevated Empty State
             if (uiState.filteredTasks.isEmpty()) {
                 EmptyTransfersState(
                     hasAnyTasks = uiState.allTasks.isNotEmpty(),
+                    isWideScreen = isWideScreen,
                     onPasteClipboard = {
                         val clip = FormatUtils.readClipboardText(context)
                         onOpenAddSheet(clip)
@@ -317,6 +366,40 @@ fun DownloadsScreen(
                         onSearchQueryChanged("")
                     }
                 )
+            } else if (isWideScreen) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .navigationBarsPadding()
+                ) {
+                    items(items = uiState.filteredTasks, key = { it.task.id }) { item ->
+                        val isSelected = item.task.id in selectedIds
+                        TransferCard(
+                            item = item,
+                            liveMetrics = uiState.telemetry.taskMetrics[item.task.id],
+                            isSelected = isSelected,
+                            selectionMode = inSelectionMode,
+                            onClick = {
+                                if (inSelectionMode) {
+                                    selectedIds = if (isSelected) selectedIds - item.task.id else selectedIds + item.task.id
+                                } else {
+                                    onOpenTaskDetail(item.task.id)
+                                }
+                            },
+                            onLongClick = {
+                                selectedIds = if (isSelected) selectedIds - item.task.id else selectedIds + item.task.id
+                            },
+                            onPause = { onPauseTask(item.task.id) },
+                            onResume = { onResumeTask(item.task.id) },
+                            onRetry = { onRetryTask(item.task.id) },
+                            onOpenFile = { FormatUtils.openDownloadedFile(context, item.task) }
+                        )
+                    }
+                }
             } else {
                 LazyColumn(
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 92.dp),
@@ -350,7 +433,8 @@ fun DownloadsScreen(
             }
         }
 
-        if (!inSelectionMode) {
+        // Portrait FAB (Landscape has Quick Add inside the NavigationRail)
+        if (!inSelectionMode && !isWideScreen) {
             ExtendedFloatingActionButton(
                 onClick = { onOpenAddSheet(null) },
                 containerColor = VeloxColors.CyanPrimary,
@@ -430,8 +514,93 @@ fun DownloadsScreen(
 }
 
 @Composable
+private fun ActiveThroughputBanner(
+    speedBytesPerSec: Long,
+    activeThreads: Int,
+    activeCount: Int,
+    speedHistory: List<Long>,
+    isWideScreen: Boolean,
+    onOpenSpeedSheet: () -> Unit,
+    onPauseAll: () -> Unit
+) {
+    OneUiSurfaceCard(
+        containerColor = VeloxColors.ObsidianCard,
+        borderColor = VeloxColors.CyanPrimary.copy(alpha = 0.36f),
+        cornerRadius = 22.dp,
+        onClick = onOpenSpeedSheet,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .testTag("active_throughput_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = if (isWideScreen) 10.dp else 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(modifier = Modifier.weight(1.1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Bolt,
+                        contentDescription = null,
+                        tint = VeloxColors.CyanPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "${activeThreads}x Multi-TCP • $activeCount active",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VeloxColors.SkyGlow
+                    )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = FormatUtils.formatSpeed(speedBytesPerSec),
+                    style = if (isWideScreen) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.displaySmall,
+                    color = VeloxColors.CyanPrimary,
+                    maxLines = 1
+                )
+            }
+
+            if (speedHistory.size >= 2) {
+                SpeedSparklineChart(
+                    samples = speedHistory,
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .height(if (isWideScreen) 46.dp else 54.dp)
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(VeloxColors.AmberContainer)
+                    .border(1.dp, VeloxColors.AmberPaused.copy(alpha = 0.4f), CircleShape)
+                    .clickable(onClick = onPauseAll)
+                    .testTag("hero_pause_all_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Pause,
+                    contentDescription = stringResource(R.string.downloads_pause_all),
+                    tint = VeloxColors.AmberPaused,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+    Spacer(modifier = Modifier.height(6.dp))
+}
+
+@Composable
 private fun DownloadsHeader(
     uiState: VeloxUiState,
+    isWideScreen: Boolean,
     hasActive: Boolean,
     completedCount: Int,
     searchExpanded: Boolean,
@@ -452,65 +621,79 @@ private fun DownloadsHeader(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .padding(horizontal = 16.dp, vertical = if (isWideScreen) 8.dp else 12.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.downloads_title),
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = VeloxColors.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(3.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    // Interactive Speed & Bandwidth Pill
-                    val limitActive = uiState.settings.globalSpeedLimitKbps > 0L
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(percent = 50))
-                            .background(if (hasActive || limitActive) VeloxColors.CyanContainer else VeloxColors.ObsidianCard)
-                            .border(
-                                1.dp,
-                                if (hasActive || limitActive) VeloxColors.CyanPrimary.copy(alpha = 0.35f) else VeloxColors.HairlineBorder,
-                                RoundedCornerShape(percent = 50)
-                            )
-                            .clickable(onClick = onOpenSpeedSheet)
-                            .testTag("header_speed_pill")
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Speed,
-                            contentDescription = "Speed & bandwidth limit",
-                            tint = if (hasActive || limitActive) VeloxColors.CyanPrimary else VeloxColors.TextSecondary,
-                            modifier = Modifier.size(13.dp)
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Downloader",
+                            style = if (isWideScreen) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineLarge,
+                            color = VeloxColors.TextPrimary,
+                            maxLines = 1
                         )
                         Text(
-                            text = when {
-                                hasActive -> "${FormatUtils.formatSpeed(uiState.telemetry.aggregateSpeedBytesPerSec)} • ${uiState.telemetry.activeThreadCount}x"
-                                limitActive -> "Cap ${FormatUtils.formatSpeedLimit(uiState.settings.globalSpeedLimitKbps)}"
-                                else -> "Speed"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (hasActive || limitActive) VeloxColors.CyanPrimary else VeloxColors.TextSecondary
+                            text = "X",
+                            style = if (isWideScreen) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineLarge,
+                            color = VeloxColors.CyanPrimary,
+                            maxLines = 1
                         )
                     }
-                    if (!hasActive && uiState.allTasks.isNotEmpty()) {
-                        Text(
-                            text = "${uiState.allTasks.size} • ${FormatUtils.formatBytes(uiState.localStorageBytes)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = VeloxColors.TextTertiary
-                        )
+                    if (!isWideScreen) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val limitActive = uiState.settings.globalSpeedLimitKbps > 0L
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(percent = 50))
+                                .background(if (hasActive || limitActive) VeloxColors.CyanContainer else VeloxColors.ObsidianCard)
+                                .border(
+                                    1.dp,
+                                    if (hasActive || limitActive) VeloxColors.CyanPrimary.copy(alpha = 0.35f) else VeloxColors.HairlineBorder,
+                                    RoundedCornerShape(percent = 50)
+                                )
+                                .clickable(onClick = onOpenSpeedSheet)
+                                .testTag("header_speed_pill")
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Speed,
+                                contentDescription = "Speed & bandwidth limit",
+                                tint = if (hasActive || limitActive) VeloxColors.CyanPrimary else VeloxColors.TextSecondary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = when {
+                                    limitActive -> "Cap ${FormatUtils.formatSpeedLimit(uiState.settings.globalSpeedLimitKbps)}"
+                                    hasActive -> "Peak Turbo"
+                                    else -> "Speed Cap"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (hasActive || limitActive) VeloxColors.CyanPrimary else VeloxColors.TextSecondary
+                            )
+                        }
+                        if (uiState.allTasks.isNotEmpty()) {
+                            Text(
+                                text = "${uiState.allTasks.size} • ${FormatUtils.formatBytes(uiState.localStorageBytes)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VeloxColors.TextTertiary
+                            )
+                        }
                     }
                 }
             }
@@ -638,7 +821,7 @@ private fun DownloadsHeader(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 10.dp)
+                    .padding(top = 8.dp)
                     .testTag("downloads_search_input")
             )
         }
@@ -728,7 +911,7 @@ private fun TransferCard(
     val cardBg = if (isSelected) VeloxColors.CyanContainer else VeloxColors.ObsidianCard
     val cardBorder = when {
         isSelected -> VeloxColors.CyanPrimary
-        task.status == DownloadStatus.DOWNLOADING -> VeloxColors.CyanPrimary.copy(alpha = 0.35f)
+        task.status == DownloadStatus.DOWNLOADING -> VeloxColors.CyanPrimary.copy(alpha = 0.42f)
         else -> VeloxColors.HairlineBorder
     }
 
@@ -830,7 +1013,7 @@ private fun TransferCard(
                 downloadedBytes = downloaded,
                 status = task.status,
                 segments = segments,
-                height = 6.dp
+                height = 7.dp
             )
 
             Spacer(modifier = Modifier.height(9.dp))
@@ -852,7 +1035,7 @@ private fun TransferCard(
                 )
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (task.status == DownloadStatus.DOWNLOADING) {
@@ -900,100 +1083,157 @@ private data class CardAction(
 @Composable
 private fun EmptyTransfersState(
     hasAnyTasks: Boolean,
+    isWideScreen: Boolean,
     onPasteClipboard: () -> Unit,
     onImportTxtFile: () -> Unit,
     onOpenBrowser: () -> Unit,
     onClearFilter: () -> Unit
 ) {
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 28.dp, vertical = 32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp, vertical = if (isWideScreen) 14.dp else 28.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = if (hasAnyTasks) "No matching downloads" else stringResource(R.string.downloads_empty_title),
-            style = MaterialTheme.typography.headlineMedium,
-            color = VeloxColors.TextPrimary
-        )
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        Text(
-            text = if (hasAnyTasks) {
-                "Clear your search or switch back to All to see your downloads."
-            } else {
-                stringResource(R.string.downloads_empty_body)
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            color = VeloxColors.TextSecondary,
-            textAlign = TextAlign.Center
-        )
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        if (hasAnyTasks) {
-            OutlinedButton(
-                onClick = onClearFilter,
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
-                modifier = Modifier
-                    .height(50.dp)
-                    .testTag("empty_reset_filter_button")
-            ) {
-                Text("Show All", color = VeloxColors.CyanPrimary)
+        Column(
+            modifier = Modifier.widthIn(max = 460.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            if (!hasAnyTasks) {
+                Canvas(modifier = Modifier.size(if (isWideScreen) 64.dp else 80.dp)) {
+                    val cx = size.width / 2f
+                    val cy = size.height / 2f
+                    val r = size.minDimension / 2f
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(VeloxColors.CyanPrimary.copy(alpha = 0.24f), Color.Transparent),
+                            center = Offset(cx, cy),
+                            radius = r
+                        )
+                    )
+                    drawCircle(
+                        color = VeloxColors.CyanPrimary.copy(alpha = 0.35f),
+                        radius = r * 0.72f,
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                    // Sharp downward arrow
+                    drawLine(
+                        color = VeloxColors.CyanPrimary,
+                        start = Offset(cx, cy - r * 0.32f),
+                        end = Offset(cx, cy + r * 0.24f),
+                        strokeWidth = 3.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = VeloxColors.CyanPrimary,
+                        start = Offset(cx - r * 0.24f, cy + r * 0.04f),
+                        end = Offset(cx, cy + r * 0.26f),
+                        strokeWidth = 3.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = VeloxColors.CyanPrimary,
+                        start = Offset(cx + r * 0.24f, cy + r * 0.04f),
+                        end = Offset(cx, cy + r * 0.26f),
+                        strokeWidth = 3.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = VeloxColors.SkyGlow,
+                        start = Offset(cx - r * 0.28f, cy + r * 0.42f),
+                        end = Offset(cx + r * 0.28f, cy + r * 0.42f),
+                        strokeWidth = 2.5.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
+                Spacer(modifier = Modifier.height(if (isWideScreen) 10.dp else 18.dp))
             }
-        } else {
-            Button(
-                onClick = onPasteClipboard,
-                shape = RoundedCornerShape(18.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = VeloxColors.CyanPrimary,
-                    contentColor = VeloxColors.PitchBlack
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .testTag("empty_paste_clipboard_button")
-            ) {
-                Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(stringResource(R.string.downloads_paste_text), fontWeight = FontWeight.Bold)
-            }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = if (hasAnyTasks) "No matching downloads" else stringResource(R.string.downloads_empty_title),
+                style = MaterialTheme.typography.headlineMedium,
+                color = VeloxColors.TextPrimary,
+                textAlign = TextAlign.Center
+            )
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = if (hasAnyTasks) {
+                    "Clear your search or switch back to All to see your downloads."
+                } else {
+                    stringResource(R.string.downloads_empty_body)
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = VeloxColors.TextSecondary,
+                textAlign = TextAlign.Center
+            )
+
+            Spacer(modifier = Modifier.height(if (isWideScreen) 16.dp else 22.dp))
+
+            if (hasAnyTasks) {
                 OutlinedButton(
-                    onClick = onImportTxtFile,
+                    onClick = onClearFilter,
                     shape = RoundedCornerShape(18.dp),
                     border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
                     modifier = Modifier
-                        .weight(1f)
                         .height(50.dp)
-                        .testTag("empty_import_txt_button")
+                        .testTag("empty_reset_filter_button")
                 ) {
-                    Icon(Icons.Rounded.Description, contentDescription = null, tint = VeloxColors.TextPrimary, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Import .txt", color = VeloxColors.TextPrimary)
+                    Text("Show All", color = VeloxColors.CyanPrimary)
+                }
+            } else {
+                Button(
+                    onClick = onPasteClipboard,
+                    shape = RoundedCornerShape(18.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = VeloxColors.CyanPrimary,
+                        contentColor = VeloxColors.PitchBlack
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("empty_paste_button")
+                ) {
+                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(stringResource(R.string.downloads_paste_text), fontWeight = FontWeight.Bold)
                 }
 
-                OutlinedButton(
-                    onClick = onOpenBrowser,
-                    shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(50.dp)
-                        .testTag("empty_open_browser_button")
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Rounded.Language, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.downloads_open_browser), color = VeloxColors.TextPrimary)
+                    OutlinedButton(
+                        onClick = onImportTxtFile,
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("empty_import_txt_button")
+                    ) {
+                        Icon(Icons.Rounded.Description, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Import .txt", color = VeloxColors.TextPrimary)
+                    }
+
+                    OutlinedButton(
+                        onClick = onOpenBrowser,
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("empty_open_browser_button")
+                    ) {
+                        Icon(Icons.Rounded.Language, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Browser", color = VeloxColors.TextPrimary)
+                    }
                 }
             }
         }

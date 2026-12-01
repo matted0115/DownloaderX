@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Download Text</string>
+    <string name="app_name">DownloaderX</string>
 
     <!-- Navigation -->
     <string name="nav_downloads">Downloads</string>
@@ -8,7 +8,7 @@
     <string name="nav_settings">Settings</string>
 
     <!-- Downloads Screen -->
-    <string name="downloads_title">Download Text</string>
+    <string name="downloads_title">DownloaderX</string>
     <string name="downloads_search_hint">Search files, links, or domains</string>
     <string name="downloads_add">Add</string>
     <string name="downloads_pause_all">Pause All</string>
@@ -16,44 +16,46 @@
     <string name="downloads_import_txt">Import Links (.txt)</string>
     <string name="downloads_export_txt">Export Links (.txt)</string>
     <string name="downloads_clear_completed">Clear Completed</string>
-    <string name="downloads_empty_title">Ready to download</string>
-    <string name="downloads_empty_body">Paste any link or raw text containing URLs, import a .txt list, or open a site in Browser to catch embedded files and streams.</string>
+    <string name="downloads_empty_title">Ready for full speed</string>
+    <string name="downloads_empty_body">Paste any direct link or text with URLs, import a .txt queue, or open download websites in Browser to capture pop-up, redirect, video, and blob downloads.</string>
     <string name="downloads_open_browser">Open Browser</string>
-    <string name="downloads_paste_text">Paste Text / Link</string>
-    <string name="downloads_clipboard_prompt">Link detected in clipboard</string>
+    <string name="downloads_paste_text">Paste Link or Text</string>
+    <string name="downloads_clipboard_prompt">Link ready from clipboard</string>
 
     <!-- Browser Screen -->
-    <string name="browser_url_hint">Search or enter URL</string>
-    <string name="browser_detected_single">1 file detected</string>
-    <string name="browser_detected_plural">%1$d files detected</string>
-    <string name="browser_detected_sheet_title">Detected Files &amp; Streams</string>
-    <string name="browser_captured_title">Download Captured</string>
-    <string name="browser_start_turbo">Download Now</string>
+    <string name="browser_url_hint">Search or enter website URL</string>
+    <string name="browser_detected_single">1 file caught</string>
+    <string name="browser_detected_plural">%1$d files caught</string>
+    <string name="browser_detected_sheet_title">Caught Files &amp; Streams</string>
+    <string name="browser_captured_title">Download Caught</string>
+    <string name="browser_start_turbo">Max-Speed Download</string>
     <string name="browser_desktop_mode">Desktop site</string>
+    <string name="browser_scan_page">Scan page for media &amp; links</string>
+    <string name="browser_popup_active">Pop-up Download Window</string>
 
     <!-- Add Download Sheet -->
-    <string name="add_sheet_title">Add Download</string>
+    <string name="add_sheet_title">New Download</string>
     <string name="add_url_label">Link, Raw Text, or [01-05] Range</string>
-    <string name="add_url_placeholder">Paste any URL or text containing links…</string>
+    <string name="add_url_placeholder">Paste any URL, webpage link, or text list…</string>
     <string name="add_paste">Paste</string>
-    <string name="add_inspect">Check Link</string>
+    <string name="add_inspect">Inspect</string>
     <string name="add_inspecting">Checking…</string>
     <string name="add_filename_label">File Name (Optional)</string>
-    <string name="add_threads_label">Parallel Connections</string>
+    <string name="add_threads_label">Parallel TCP Connections</string>
     <string name="add_advanced_options">Headers, Cookies &amp; Checksum</string>
     <string name="add_referer_label">Referer (Optional)</string>
     <string name="add_cookie_label">Cookie Header (Optional)</string>
     <string name="add_checksum_label">Expected SHA-256 (Optional)</string>
     <string name="add_user_agent_label">User-Agent</string>
-    <string name="add_start_button">Start Download</string>
+    <string name="add_start_button">Start Max-Speed Download</string>
     <string name="add_start_batch_button">Download %1$d Links</string>
     <string name="add_open_in_browser">Open in Browser to Capture</string>
-    <string name="add_range_ready">Multi-connection supported</string>
+    <string name="add_range_ready">Multi-TCP acceleration ready</string>
     <string name="add_single_stream">Single stream</string>
-    <string name="add_html_detected">This link is a webpage. Open it in Browser to capture embedded or pop-up downloads.</string>
+    <string name="add_html_detected">This is a webpage, not a direct file. Open it in DownloaderX Browser to catch pop-up, countdown, redirect, or embedded downloads.</string>
 
     <!-- Task Detail Sheet -->
-    <string name="detail_segments_title">Segments</string>
+    <string name="detail_segments_title">Live TCP Segments</string>
     <string name="detail_file_info_title">File Details</string>
     <string name="detail_verify_hash">Verify SHA-256</string>
     <string name="detail_verifying_hash">Calculating hash…</string>
@@ -69,38 +71,38 @@
     <string name="detail_delete_also_file">Also delete file from storage</string>
 
     <!-- Speed & Bandwidth Sheet -->
-    <string name="speed_sheet_title">Speed &amp; Bandwidth</string>
+    <string name="speed_sheet_title">Live Throughput</string>
     <string name="speed_limit_title">Bandwidth Cap</string>
     <string name="speed_unlimited">Unlimited</string>
 
     <!-- Settings Screen -->
     <string name="settings_title">Settings</string>
-    <string name="settings_section_speed">Speed &amp; Engine</string>
+    <string name="settings_section_speed">Hyper-Speed Engine</string>
     <string name="settings_section_network">Network &amp; Battery</string>
-    <string name="settings_section_browser">Browser &amp; Privacy</string>
+    <string name="settings_section_browser">Smart Browser</string>
     <string name="settings_section_storage">Storage &amp; Links</string>
     <string name="settings_section_about">App Info</string>
-    <string name="settings_turbo_mode">Adaptive Turbo Scaling</string>
-    <string name="settings_turbo_mode_desc">Auto-scale parallel connections, rotate CDN edge IPs, and recover stalled sockets</string>
+    <string name="settings_turbo_mode">Sustained Peak-Speed Turbo</string>
+    <string name="settings_turbo_mode_desc">Dedicated HTTP/1.1 TCP sockets per thread, CDN edge rotation, and auto-replacement of throttled sockets</string>
     <string name="settings_default_segments">Connections per File</string>
     <string name="settings_max_concurrent">Concurrent Downloads</string>
-    <string name="settings_work_stealing">Dynamic Work-Stealing</string>
-    <string name="settings_work_stealing_desc">Finished threads split slow trailing segments automatically</string>
-    <string name="settings_buffer_size">Write Buffer Size</string>
+    <string name="settings_work_stealing">Continuous Tail Work-Stealing</string>
+    <string name="settings_work_stealing_desc">Finished threads split remaining chunks down to 64 KB to hold peak speed until 100%</string>
+    <string name="settings_buffer_size">Coalesced Disk Buffer</string>
     <string name="settings_wifi_only">Wi-Fi Only</string>
     <string name="settings_wifi_only_desc">Pause automatically on cellular and resume when Wi-Fi returns</string>
     <string name="settings_low_battery">Pause on Low Battery</string>
     <string name="settings_low_battery_desc">Pause active downloads below 15% when not charging</string>
-    <string name="settings_auto_retry">Auto-Retry Drops</string>
-    <string name="settings_auto_retry_desc">Reconnect interrupted segments from the last saved byte</string>
+    <string name="settings_auto_retry">Resilient Auto-Retry</string>
+    <string name="settings_auto_retry_desc">Recover dropped or rate-limited sockets automatically from the last saved byte</string>
     <string name="settings_clipboard_detect">Clipboard Link Banner</string>
     <string name="settings_clipboard_detect_desc">Offer one-tap download when a URL is copied</string>
-    <string name="settings_ad_block">Block Ads &amp; Trackers</string>
-    <string name="settings_ad_block_desc">Filter common ad and analytics domains inside the built-in browser</string>
+    <string name="settings_ad_block">Safe Tracker Shield</string>
+    <string name="settings_ad_block_desc">Filter passive tracking pixels while never blocking download redirects or pop-ups</string>
     <string name="settings_desktop_browser">Request Desktop Sites</string>
     <string name="settings_desktop_browser_desc">Use desktop Chrome user-agent inside the built-in browser</string>
     <string name="settings_clear_browser_data">Clear Browser Cookies &amp; Cache</string>
-    <string name="settings_public_export">Save to Downloads/DownloadText</string>
+    <string name="settings_public_export">Save to Downloads/DownloaderX</string>
     <string name="settings_public_export_desc">Export completed files to public Downloads via MediaStore</string>
     <string name="settings_clear_temp">Clear Incomplete Temp Files</string>
 

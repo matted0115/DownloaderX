@@ -21,8 +21,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
@@ -34,6 +37,7 @@ import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -61,9 +65,11 @@ class VeloxDownloadEngine(
 
     private val storage = StorageHelper(context)
     private val limiter = TokenBucketLimiter()
-    private val speedTracker = SpeedTracker(historyCapacity = 36)
-    private val fastDns = FastDnsCache(ttlMs = 60_000L)
+    private val speedTracker = SpeedTracker(historyCapacity = 40)
+    private val fastDns = FastDnsCache(ttlMs = 120_000L)
+    private val socketFactory = HighThroughputSocketFactory(receiveBufferBytes = 2 * 1024 * 1024)
 
+    /** Standard HTTP/2 + HTTP/1.1 client for probing, redirects, single-stream, and HLS. */
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .dispatcher(
             Dispatcher().apply {
@@ -72,8 +78,8 @@ class VeloxDownloadEngine(
             }
         )
         .dns(fastDns)
-        .socketFactory(HighThroughputSocketFactory(receiveBufferBytes = 512 * 1024))
-        .connectionPool(ConnectionPool(32, 3, TimeUnit.MINUTES))
+        .socketFactory(socketFactory)
+        .connectionPool(ConnectionPool(32, 4, TimeUnit.MINUTES))
         .connectTimeout(18, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
@@ -82,10 +88,35 @@ class VeloxDownloadEngine(
         .retryOnConnectionFailure(true)
         .build()
 
+    /**
+     * Dedicated Multi-TCP HTTP/1.1 client for parallel byte-range segments.
+     * Prevents HTTP/2 single-socket multiplexing so every worker gets its own TCP socket,
+     * independent kernel CWND, and rotated CDN edge IP for sustained peak throughput.
+     */
+    private val turboRangeClient: OkHttpClient = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 256
+                maxRequestsPerHost = 64
+            }
+        )
+        .dns(fastDns)
+        .socketFactory(socketFactory)
+        .connectionPool(ConnectionPool(64, 5, TimeUnit.MINUTES))
+        .connectTimeout(16, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(true)
+        .build()
+
     private val hlsDownloader = HlsDownloader(okHttpClient, limiter)
     private val segmentDownloader = SegmentDownloader(
         dao = dao,
-        okHttpClient = okHttpClient,
+        turboRangeClient = turboRangeClient,
+        singleStreamClient = okHttpClient,
         limiter = limiter,
         speedTracker = speedTracker,
         settingsProvider = { currentSettings },
@@ -112,6 +143,9 @@ class VeloxDownloadEngine(
     private val activeHandles = ConcurrentHashMap<Long, ActiveTaskHandle>()
     private val _telemetry = MutableStateFlow(EngineTelemetry())
     val telemetry: StateFlow<EngineTelemetry> = _telemetry.asStateFlow()
+
+    private val _webpageCaptureRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val webpageCaptureRequests: SharedFlow<String> = _webpageCaptureRequests.asSharedFlow()
 
     @Volatile
     private var currentSettings: VeloxSettings = VeloxSettings()
@@ -396,7 +430,7 @@ class VeloxDownloadEngine(
             status = DownloadStatus.QUEUED,
             totalBytes = preProbed?.contentLength ?: -1L,
             downloadedBytes = 0L,
-            segmentCount = segmentCount.coerceIn(1, 24),
+            segmentCount = segmentCount.coerceIn(1, 32),
             supportsRanges = preProbed?.supportsRanges ?: false,
             etag = preProbed?.etag.orEmpty(),
             mimeType = preProbed?.mimeType ?: "application/octet-stream",
@@ -714,6 +748,11 @@ class VeloxDownloadEngine(
             dao.updateTaskStatus(taskId, DownloadStatus.PROBING, "")
             val probe = probeUrl(task.url, task.userAgent, task.referer, task.cookieHeader).getOrNull()
             if (probe != null) {
+                if (probe.isHtmlPage && !task.fileName.endsWith(".html", ignoreCase = true) && !task.fileName.endsWith(".htm", ignoreCase = true)) {
+                    dao.deleteTaskById(taskId)
+                    _webpageCaptureRequests.tryEmit(probe.finalUrl)
+                    return
+                }
                 val shouldAdoptProbeName = task.fileName.startsWith("download_") ||
                     task.fileName.endsWith(".bin") ||
                     (probe.isHlsStream && !task.fileName.endsWith(".mp4", ignoreCase = true))
@@ -762,7 +801,7 @@ class VeloxDownloadEngine(
                 userAgent = task.userAgent,
                 referer = task.referer,
                 cookieHeader = task.cookieHeader,
-                maxParallelWorkers = task.segmentCount.coerceIn(4, 12),
+                maxParallelWorkers = task.segmentCount.coerceIn(6, 16),
                 autoRetry = settings.autoRetry,
                 registerCall = registerCall,
                 unregisterCall = unregisterCall,

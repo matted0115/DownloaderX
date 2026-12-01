@@ -18,10 +18,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -57,7 +59,7 @@ import dev.velox.downloader.ui.components.OneUiSurfaceCard
 import dev.velox.downloader.ui.theme.VeloxColors
 import kotlin.math.roundToInt
 
-private val bufferSizesKb = listOf(64, 128, 256, 512)
+private val bufferSizesKb = listOf(128, 256, 512, 1024)
 private val speedCapPresetsKbps = listOf(
     0L to "Unlimited",
     2048L to "2 MB/s",
@@ -70,6 +72,7 @@ private val speedCapPresetsKbps = listOf(
 @Composable
 fun SettingsScreen(
     uiState: VeloxUiState,
+    isWideScreen: Boolean,
     notificationsGranted: Boolean,
     onRequestNotifications: () -> Unit,
     onSetTurboMode: (Boolean) -> Unit,
@@ -94,14 +97,21 @@ fun SettingsScreen(
     val context = LocalContext.current
     val settings = uiState.settings
 
-    LazyColumn(
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(VeloxColors.PitchBlack)
             .statusBarsPadding()
+            .then(if (isWideScreen) Modifier.navigationBarsPadding() else Modifier),
+        contentAlignment = Alignment.TopCenter
     ) {
+        LazyColumn(
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 760.dp)
+        ) {
         item {
             Text(
                 text = stringResource(R.string.settings_title),
@@ -133,8 +143,8 @@ fun SettingsScreen(
                     Slider(
                         value = settings.defaultSegments.toFloat(),
                         onValueChange = { onSetDefaultSegments(it.roundToInt()) },
-                        valueRange = 1f..24f,
-                        steps = 22,
+                        valueRange = 1f..32f,
+                        steps = 30,
                         colors = SliderDefaults.colors(
                             thumbColor = VeloxColors.CyanPrimary,
                             activeTrackColor = VeloxColors.CyanPrimary,
@@ -152,8 +162,8 @@ fun SettingsScreen(
                     Slider(
                         value = settings.maxConcurrentTasks.toFloat(),
                         onValueChange = { onSetMaxConcurrent(it.roundToInt()) },
-                        valueRange = 1f..6f,
-                        steps = 4,
+                        valueRange = 1f..8f,
+                        steps = 6,
                         colors = SliderDefaults.colors(
                             thumbColor = VeloxColors.CyanPrimary,
                             activeTrackColor = VeloxColors.CyanPrimary,
@@ -413,6 +423,7 @@ fun SettingsScreen(
                 }
             }
         }
+    }
     }
 }
 

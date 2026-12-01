@@ -109,14 +109,14 @@ class StorageHelper(private val context: Context) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, displayName)
                 put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/DownloadText")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/DownloaderX")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
             try {
                 resolver.openOutputStream(uri)?.use { out ->
                     FileInputStream(sourceFile).use { input ->
-                        input.copyTo(out, bufferSize = 128 * 1024)
+                        input.copyTo(out, bufferSize = 256 * 1024)
                     }
                 }
                 values.clear()

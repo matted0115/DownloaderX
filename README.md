@@ -1,17 +1,15 @@
-# Download Text
+# DownloaderX
 
-AMOLED pitch-black multi-segment download manager and text link extractor engineered exclusively for **Android 15+ (API 35+)** and **64-bit `arm64-v8a`**, tuned for **Samsung One UI 7** at **480 DPI**.
+An AMOLED pitch-black (`#000000`) multi-TCP download manager and smart capture browser built exclusively for **Android 15+ (`minSdk = 35`)** and **64-bit `arm64-v8a`**, optimized for Samsung One UI 7, 480 DPI displays, and full portrait/landscape auto-rotation.
 
-## Features
+## Key Capabilities
 
-- **Text & Link Extractor**: Paste any raw text, chat message, `.txt` file, or highlight text in any app (`Download Text` action) to automatically extract and batch-queue every HTTP/HTTPS link or `[01-10]` range.
-- **High-Throughput Multi-Segment Engine**: Scales up to 24 parallel byte-range connections with multi-IP CDN rotation, 512 KB TCP receive windows, ETA-guided dynamic work-stealing, automatic stall recovery, instant socket cancellation, and expired-link URL refresh without losing progress.
-- **Zero-Idle Battery Efficiency**: Demand-driven telemetry loop sleeps completely when no downloads are active, live Wi-Fi-only `NetworkCallback` enforcement, low-battery auto-pause (<15%), and Android 15 `dataSync` foreground service timeout handling.
-- **Built-in AMOLED Smart Browser**: Captures embedded downloads, pop-up redirects, authenticated cookies/referer headers, HLS (`.m3u8`) streams with AES-128 decryption, and `blob:`/`data:` files, complete with bookmarks and ad/tracker domain blocking.
-- **Pure AMOLED Pitch-Black UI**: True `#000000` canvas, Samsung One UI 7 rounded cards, thumb-zone actions, multi-select batch controls, and zero-permission `MediaStore.Downloads` export to `Downloads/DownloadText`.
+- **Sustained Peak-Speed Multi-TCP Engine**: Dedicated HTTP/1.1 parallel TCP sockets (up to 32 threads), 2 MB socket receive buffers, coalesced disk writes, CDN edge IP rotation, straggler socket replacement, and continuous tail work-stealing down to 64 KB.
+- **Universal Non-Direct & Pop-up Download Capture**: Interactive in-app pop-up window resolver for countdowns, multi-hop redirects, file hosts, HLS (`.m3u8`) streams, `blob:`/`data:` URLs, and DOM media scanning—with a safe tracker shield that never breaks download redirects.
+- **Text & Batch Queue Tools**: Paste raw text containing URLs, highlight text in any app (`ACTION_PROCESS_TEXT`), import/export `.txt` link lists, expand `[01-05]` ranges, refresh expired links, rename files, verify SHA-256 checksums, and manage batches with long-press selection.
+- **Adaptive AMOLED One UI 7 Interface**: Pure `#000000` background with automatic portrait bottom navigation and landscape navigation rail + multi-column grids.
+- **Battery-Safe & Android 15 Compliant**: Demand-driven telemetry (zero idle CPU wakeups), `onTimeout()` foreground service handling, Wi-Fi-only auto-pause/resume, and low-battery protection.
 
-## Automatic GitHub Actions APK Builds & Seamless Updates
+## Automated CI/CD (Node.js 24 & `setup-java@v5`)
 
-Every push to GitHub automatically compiles and uploads **`download-text.apk`** using Node.js 24 (`actions/checkout@v6`, `actions/setup-java@v5`, `gradle/actions/setup-gradle@v5`, `actions/upload-artifact@v6`).
-
-- **In-place updates without uninstalling**: Builds preserve the exact same `applicationId` (`dev.velox.downloader`) and persistent signing keystore (`debug.keystore.base64` or `VELOX_KEYSTORE_BASE64` secret), while monotonically incrementing `versionCode` (`200 + github.run_number`) and keeping local database migrations intact.
+Every push triggers `.github/workflows/build-apk.yml` using Node.js 24 (`FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true`) and `actions/setup-java@v5`, producing a signed `DownloaderX.apk` with a consistent keystore and monotonically increasing `versionCode` so updates install in-place without uninstalling.
