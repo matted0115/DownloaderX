@@ -41,7 +41,8 @@ data class VeloxUiState(
     val searchQuery: String = "",
     val settings: VeloxSettings = VeloxSettings(),
     val telemetry: EngineTelemetry = EngineTelemetry(),
-    val localStorageBytes: Long = 0L
+    val localStorageBytes: Long = 0L,
+    val availableStorageBytes: Long = -1L
 )
 
 class VeloxViewModel(
@@ -51,7 +52,9 @@ class VeloxViewModel(
     private val _selectedFilter = MutableStateFlow(TaskFilter.ALL)
     private val _sortMode = MutableStateFlow(SortMode.NEWEST)
     private val _searchQuery = MutableStateFlow("")
-    private val _storageBytes = MutableStateFlow(repository.localStorageBytes())
+    private val _storageMetrics = MutableStateFlow(
+        repository.localStorageBytes() to repository.availableStorageBytes()
+    )
 
     private val _probeState = MutableStateFlow<ProbeUiState>(ProbeUiState.Idle)
     val probeState: StateFlow<ProbeUiState> = _probeState.asStateFlow()
@@ -68,8 +71,13 @@ class VeloxViewModel(
     private val _browserLaunchUrl = MutableStateFlow<String?>(null)
     val browserLaunchUrl: StateFlow<String?> = _browserLaunchUrl.asStateFlow()
 
-    private val filterControls = combine(_selectedFilter, _sortMode, _searchQuery, _storageBytes) { filter, sort, query, storage ->
-        FilterControls(filter, sort, query, storage)
+    private val _clipboardBannerUrl = MutableStateFlow<String?>(null)
+    val clipboardBannerUrl: StateFlow<String?> = _clipboardBannerUrl.asStateFlow()
+
+    private var lastDismissedClipboardUrl: String? = null
+
+    private val filterControls = combine(_selectedFilter, _sortMode, _searchQuery, _storageMetrics) { filter, sort, query, storage ->
+        FilterControls(filter, sort, query, storage.first, storage.second)
     }
 
     val uiState: StateFlow<VeloxUiState> = combine(
@@ -89,7 +97,8 @@ class VeloxViewModel(
             searchQuery = controls.query,
             settings = settings,
             telemetry = telemetry,
-            localStorageBytes = controls.storageBytes
+            localStorageBytes = controls.localBytes,
+            availableStorageBytes = controls.availableBytes
         )
     }.stateIn(
         scope = viewModelScope,
@@ -101,19 +110,34 @@ class VeloxViewModel(
         val filter: TaskFilter,
         val sortMode: SortMode,
         val query: String,
-        val storageBytes: Long
+        val localBytes: Long,
+        val availableBytes: Long
     )
 
-    fun setFilter(filter: TaskFilter) {
-        _selectedFilter.value = filter
+    fun setFilter(filter: TaskFilter) { _selectedFilter.value = filter }
+    fun setSortMode(mode: SortMode) { _sortMode.value = mode }
+    fun setSearchQuery(query: String) { _searchQuery.value = query }
+
+    fun inspectClipboardText(rawClipboard: String?) {
+        if (!uiState.value.settings.clipboardAutoDetect) {
+            _clipboardBannerUrl.value = null
+            return
+        }
+        val firstUrl = UrlParser.extractFirstUrl(rawClipboard)
+        if (firstUrl != null &&
+            firstUrl != lastDismissedClipboardUrl &&
+            uiState.value.allTasks.none { it.task.url == firstUrl }
+        ) {
+            _clipboardBannerUrl.value = rawClipboard?.trim() ?: firstUrl
+        }
     }
 
-    fun setSortMode(mode: SortMode) {
-        _sortMode.value = mode
-    }
-
-    fun setSearchQuery(query: String) {
-        _searchQuery.value = query
+    fun dismissClipboardBanner() {
+        val current = _clipboardBannerUrl.value
+        if (current != null) {
+            lastDismissedClipboardUrl = UrlParser.extractFirstUrl(current) ?: current
+        }
+        _clipboardBannerUrl.value = null
     }
 
     fun consumeIncomingUrl(): String? {
@@ -126,6 +150,8 @@ class VeloxViewModel(
         val parsed = UrlParser.parseBatchInput(rawText)
         if (parsed.isNotEmpty()) {
             _pendingIncomingUrl.value = rawText.trim()
+        } else {
+            _statusBanner.value = "No valid HTTP/HTTPS links found in shared text"
         }
     }
 
@@ -139,33 +165,21 @@ class VeloxViewModel(
         return current
     }
 
-    fun showBanner(message: String) {
-        _statusBanner.value = message
-    }
-
-    fun clearBanner() {
-        _statusBanner.value = null
-    }
-
-    fun resetProbe() {
-        _probeState.value = ProbeUiState.Idle
-    }
+    fun showBanner(message: String) { _statusBanner.value = message }
+    fun clearBanner() { _statusBanner.value = null }
+    fun resetProbe() { _probeState.value = ProbeUiState.Idle }
 
     fun probeUrl(url: String, userAgent: String, referer: String, cookieHeader: String = "") {
-        val trimmed = url.trim()
-        if (!UrlParser.isSupportedHttpUrl(trimmed)) {
+        val extracted = UrlParser.extractFirstUrl(url)
+        if (extracted == null) {
             _probeState.value = ProbeUiState.Error("Enter a valid HTTP or HTTPS URL")
             return
         }
         viewModelScope.launch {
             _probeState.value = ProbeUiState.Loading
-            repository.probeUrl(trimmed, userAgent, referer, cookieHeader)
-                .onSuccess { result ->
-                    _probeState.value = ProbeUiState.Success(result)
-                }
-                .onFailure { err ->
-                    _probeState.value = ProbeUiState.Error(err.message ?: "Unable to reach host")
-                }
+            repository.probeUrl(extracted, userAgent, referer, cookieHeader)
+                .onSuccess { result -> _probeState.value = ProbeUiState.Success(result) }
+                .onFailure { err -> _probeState.value = ProbeUiState.Error(err.message ?: "Unable to reach host") }
         }
     }
 
@@ -207,9 +221,31 @@ class VeloxViewModel(
                 )
             }
             _probeState.value = ProbeUiState.Idle
+            dismissClipboardBanner()
             refreshStorageUsage()
+            _statusBanner.value = if (entries.size == 1) {
+                "Download started"
+            } else {
+                "Queued ${entries.size} downloads"
+            }
         }
         return entries.size
+    }
+
+    fun importLinksFromText(rawText: String) {
+        val settings = uiState.value.settings
+        val count = enqueueFromInput(
+            rawUrlInput = rawText,
+            explicitFileName = "",
+            segmentCount = settings.defaultSegments,
+            userAgent = settings.defaultUserAgentPreset.value,
+            referer = "",
+            cookieHeader = "",
+            expectedChecksum = ""
+        )
+        if (count == 0) {
+            _statusBanner.value = "No valid links found in file"
+        }
     }
 
     fun enqueueCapturedResource(
@@ -228,16 +264,11 @@ class VeloxViewModel(
                 cookieHeader = resource.cookies
             )
             refreshStorageUsage()
-            _statusBanner.value = "Started downloading $chosenName"
+            _statusBanner.value = "Downloading $chosenName"
         }
     }
 
-    fun importBlobDownload(
-        fileName: String,
-        mimeType: String,
-        sourceUrl: String,
-        bytes: ByteArray
-    ) {
+    fun importBlobDownload(fileName: String, mimeType: String, sourceUrl: String, bytes: ByteArray) {
         viewModelScope.launch {
             repository.importBlobBytes(fileName, mimeType, sourceUrl, bytes)
                 .onSuccess {
@@ -245,21 +276,29 @@ class VeloxViewModel(
                     _statusBanner.value = "Saved $fileName"
                 }
                 .onFailure { err ->
-                    _statusBanner.value = err.message ?: "Failed to save captured file"
+                    _statusBanner.value = err.message ?: "Failed to save file"
                 }
         }
     }
 
-    fun pauseTask(taskId: Long) {
-        viewModelScope.launch { repository.pauseTask(taskId) }
+    fun pauseTask(taskId: Long) = viewModelScope.launch { repository.pauseTask(taskId) }
+    fun resumeTask(taskId: Long) = viewModelScope.launch { repository.resumeTask(taskId) }
+    fun retryTask(taskId: Long) = viewModelScope.launch { repository.retryTask(taskId) }
+
+    fun updateTaskUrl(taskId: Long, newUrl: String) {
+        viewModelScope.launch {
+            repository.updateTaskUrl(taskId, newUrl)
+                .onSuccess { _statusBanner.value = "Link updated — resuming download" }
+                .onFailure { err -> _statusBanner.value = err.message ?: "Invalid URL" }
+        }
     }
 
-    fun resumeTask(taskId: Long) {
-        viewModelScope.launch { repository.resumeTask(taskId) }
-    }
-
-    fun retryTask(taskId: Long) {
-        viewModelScope.launch { repository.retryTask(taskId) }
+    fun renameTask(taskId: Long, newName: String) {
+        viewModelScope.launch {
+            repository.renameTask(taskId, newName)
+                .onSuccess { _statusBanner.value = "Renamed successfully" }
+                .onFailure { err -> _statusBanner.value = err.message ?: "Rename failed" }
+        }
     }
 
     fun deleteTask(taskId: Long, deleteFileFromDisk: Boolean) {
@@ -269,18 +308,31 @@ class VeloxViewModel(
         }
     }
 
-    fun pauseAll() {
-        viewModelScope.launch { repository.pauseAll() }
+    fun deleteTasks(taskIds: Collection<Long>, deleteFilesFromDisk: Boolean) {
+        if (taskIds.isEmpty()) return
+        viewModelScope.launch {
+            repository.deleteTasks(taskIds, deleteFilesFromDisk)
+            refreshStorageUsage()
+            _statusBanner.value = "Removed ${taskIds.size} item${if (taskIds.size == 1) "" else "s"}"
+        }
     }
 
-    fun resumeAll() {
-        viewModelScope.launch { repository.resumeAll() }
+    fun pauseTasks(taskIds: Collection<Long>) {
+        viewModelScope.launch { taskIds.forEach { repository.pauseTask(it) } }
     }
+
+    fun resumeTasks(taskIds: Collection<Long>) {
+        viewModelScope.launch { taskIds.forEach { repository.resumeTask(it) } }
+    }
+
+    fun pauseAll() = viewModelScope.launch { repository.pauseAll() }
+    fun resumeAll() = viewModelScope.launch { repository.resumeAll() }
 
     fun clearCompleted() {
         viewModelScope.launch {
             repository.clearCompleted()
             refreshStorageUsage()
+            _statusBanner.value = "Cleared completed entries"
         }
     }
 
@@ -301,29 +353,31 @@ class VeloxViewModel(
         viewModelScope.launch {
             _hashingTaskIds.value = _hashingTaskIds.value + taskId
             repository.computeFileSha256(taskId)
-                .onFailure { err ->
-                    _statusBanner.value = err.message ?: "Checksum calculation failed"
-                }
+                .onFailure { err -> _statusBanner.value = err.message ?: "Checksum failed" }
             _hashingTaskIds.value = _hashingTaskIds.value - taskId
         }
     }
 
     fun refreshStorageUsage() {
-        _storageBytes.value = repository.localStorageBytes()
+        _storageMetrics.value = repository.localStorageBytes() to repository.availableStorageBytes()
     }
 
-    // Settings mutations
+    // Settings
     fun setTurboModeEnabled(enabled: Boolean) = viewModelScope.launch { repository.setTurboModeEnabled(enabled) }
     fun setDefaultSegments(value: Int) = viewModelScope.launch { repository.setDefaultSegments(value) }
     fun setMaxConcurrentTasks(value: Int) = viewModelScope.launch { repository.setMaxConcurrentTasks(value) }
     fun setGlobalSpeedLimitKbps(value: Long) = viewModelScope.launch { repository.setGlobalSpeedLimitKbps(value) }
     fun setWifiOnly(enabled: Boolean) = viewModelScope.launch { repository.setWifiOnly(enabled) }
+    fun setPauseOnLowBattery(enabled: Boolean) = viewModelScope.launch { repository.setPauseOnLowBattery(enabled) }
     fun setAutoRetry(enabled: Boolean) = viewModelScope.launch { repository.setAutoRetry(enabled) }
     fun setWorkStealingEnabled(enabled: Boolean) = viewModelScope.launch { repository.setWorkStealingEnabled(enabled) }
     fun setExportToPublicDownloads(enabled: Boolean) = viewModelScope.launch { repository.setExportToPublicDownloads(enabled) }
     fun setBufferSizeKb(value: Int) = viewModelScope.launch { repository.setBufferSizeKb(value) }
     fun setDesktopModeBrowser(enabled: Boolean) = viewModelScope.launch { repository.setDesktopModeBrowser(enabled) }
+    fun setAdBlockEnabled(enabled: Boolean) = viewModelScope.launch { repository.setAdBlockEnabled(enabled) }
+    fun setClipboardAutoDetect(enabled: Boolean) = viewModelScope.launch { repository.setClipboardAutoDetect(enabled) }
     fun setDefaultUserAgentPreset(preset: UserAgentPreset) = viewModelScope.launch { repository.setDefaultUserAgentPreset(preset) }
+    fun toggleBookmark(title: String, url: String) = viewModelScope.launch { repository.toggleBookmark(title, url) }
 
     private fun computeFilterCounts(tasks: List<TaskWithSegments>): Map<TaskFilter, Int> {
         val counts = HashMap<TaskFilter, Int>(TaskFilter.entries.size)

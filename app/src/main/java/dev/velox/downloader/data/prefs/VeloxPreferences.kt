@@ -10,28 +10,44 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import dev.velox.downloader.data.model.BrowserBookmark
 import dev.velox.downloader.data.model.UserAgentPreset
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 private val Context.veloxDataStore: DataStore<Preferences> by preferencesDataStore(name = "velox_prefs")
+
+private val defaultBookmarks = listOf(
+    BrowserBookmark("DuckDuckGo", "https://duckduckgo.com"),
+    BrowserBookmark("GitHub", "https://github.com"),
+    BrowserBookmark("Archive.org", "https://archive.org"),
+    BrowserBookmark("APKMirror", "https://www.apkmirror.com")
+)
 
 @Immutable
 data class VeloxSettings(
     val turboModeEnabled: Boolean = true,
     val defaultSegments: Int = 12,
     val maxConcurrentTasks: Int = 3,
-    val globalSpeedLimitKbps: Long = 0L, // 0 = Unlimited
+    val globalSpeedLimitKbps: Long = 0L,
     val wifiOnly: Boolean = false,
+    val pauseOnLowBattery: Boolean = true,
     val autoRetry: Boolean = true,
     val workStealingEnabled: Boolean = true,
     val exportToPublicDownloads: Boolean = true,
     val bufferSizeKb: Int = 128,
     val desktopModeBrowser: Boolean = false,
-    val defaultUserAgentPreset: UserAgentPreset = UserAgentPreset.CHROME_ANDROID_15
+    val adBlockEnabled: Boolean = true,
+    val clipboardAutoDetect: Boolean = true,
+    val defaultUserAgentPreset: UserAgentPreset = UserAgentPreset.CHROME_ANDROID_15,
+    val bookmarks: List<BrowserBookmark> = defaultBookmarks
 )
 
 class VeloxPreferences(private val context: Context) {
+
+    private val json = Json { ignoreUnknownKeys = true }
 
     private object Keys {
         val TURBO_MODE = booleanPreferencesKey("turbo_mode_enabled")
@@ -39,19 +55,26 @@ class VeloxPreferences(private val context: Context) {
         val MAX_CONCURRENT = intPreferencesKey("max_concurrent_tasks")
         val SPEED_LIMIT_KBPS = longPreferencesKey("global_speed_limit_kbps")
         val WIFI_ONLY = booleanPreferencesKey("wifi_only")
+        val PAUSE_LOW_BATTERY = booleanPreferencesKey("pause_on_low_battery")
         val AUTO_RETRY = booleanPreferencesKey("auto_retry")
         val WORK_STEALING = booleanPreferencesKey("work_stealing_enabled")
         val EXPORT_PUBLIC = booleanPreferencesKey("export_public_downloads")
         val BUFFER_SIZE_KB = intPreferencesKey("buffer_size_kb")
         val DESKTOP_BROWSER = booleanPreferencesKey("desktop_mode_browser")
+        val AD_BLOCK = booleanPreferencesKey("ad_block_enabled")
+        val CLIPBOARD_DETECT = booleanPreferencesKey("clipboard_auto_detect")
         val USER_AGENT_PRESET = stringPreferencesKey("default_user_agent_preset")
+        val BOOKMARKS_JSON = stringPreferencesKey("browser_bookmarks_json")
     }
 
     val settingsFlow: Flow<VeloxSettings> = context.veloxDataStore.data.map { prefs ->
-        val uaName = prefs[Keys.USER_AGENT_PRESET]
-        val uaPreset = uaName?.let { name ->
-            runCatching { UserAgentPreset.valueOf(name) }.getOrNull()
-        } ?: UserAgentPreset.CHROME_ANDROID_15
+        val uaPreset = prefs[Keys.USER_AGENT_PRESET]
+            ?.let { name -> runCatching { UserAgentPreset.valueOf(name) }.getOrNull() }
+            ?: UserAgentPreset.CHROME_ANDROID_15
+
+        val bookmarks = prefs[Keys.BOOKMARKS_JSON]
+            ?.let { raw -> runCatching { json.decodeFromString<List<BrowserBookmark>>(raw) }.getOrNull() }
+            ?: defaultBookmarks
 
         VeloxSettings(
             turboModeEnabled = prefs[Keys.TURBO_MODE] ?: true,
@@ -59,12 +82,16 @@ class VeloxPreferences(private val context: Context) {
             maxConcurrentTasks = (prefs[Keys.MAX_CONCURRENT] ?: 3).coerceIn(1, 6),
             globalSpeedLimitKbps = (prefs[Keys.SPEED_LIMIT_KBPS] ?: 0L).coerceAtLeast(0L),
             wifiOnly = prefs[Keys.WIFI_ONLY] ?: false,
+            pauseOnLowBattery = prefs[Keys.PAUSE_LOW_BATTERY] ?: true,
             autoRetry = prefs[Keys.AUTO_RETRY] ?: true,
             workStealingEnabled = prefs[Keys.WORK_STEALING] ?: true,
             exportToPublicDownloads = prefs[Keys.EXPORT_PUBLIC] ?: true,
             bufferSizeKb = (prefs[Keys.BUFFER_SIZE_KB] ?: 128).coerceIn(32, 512),
             desktopModeBrowser = prefs[Keys.DESKTOP_BROWSER] ?: false,
-            defaultUserAgentPreset = uaPreset
+            adBlockEnabled = prefs[Keys.AD_BLOCK] ?: true,
+            clipboardAutoDetect = prefs[Keys.CLIPBOARD_DETECT] ?: true,
+            defaultUserAgentPreset = uaPreset,
+            bookmarks = bookmarks
         )
     }
 
@@ -88,6 +115,10 @@ class VeloxPreferences(private val context: Context) {
         context.veloxDataStore.edit { it[Keys.WIFI_ONLY] = enabled }
     }
 
+    suspend fun setPauseOnLowBattery(enabled: Boolean) {
+        context.veloxDataStore.edit { it[Keys.PAUSE_LOW_BATTERY] = enabled }
+    }
+
     suspend fun setAutoRetry(enabled: Boolean) {
         context.veloxDataStore.edit { it[Keys.AUTO_RETRY] = enabled }
     }
@@ -108,7 +139,35 @@ class VeloxPreferences(private val context: Context) {
         context.veloxDataStore.edit { it[Keys.DESKTOP_BROWSER] = enabled }
     }
 
+    suspend fun setAdBlockEnabled(enabled: Boolean) {
+        context.veloxDataStore.edit { it[Keys.AD_BLOCK] = enabled }
+    }
+
+    suspend fun setClipboardAutoDetect(enabled: Boolean) {
+        context.veloxDataStore.edit { it[Keys.CLIPBOARD_DETECT] = enabled }
+    }
+
     suspend fun setDefaultUserAgentPreset(preset: UserAgentPreset) {
         context.veloxDataStore.edit { it[Keys.USER_AGENT_PRESET] = preset.name }
+    }
+
+    suspend fun toggleBookmark(title: String, url: String) {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isBlank()) return
+        context.veloxDataStore.edit { prefs ->
+            val current = prefs[Keys.BOOKMARKS_JSON]
+                ?.let { runCatching { json.decodeFromString<List<BrowserBookmark>>(it) }.getOrNull() }
+                ?: defaultBookmarks
+            val exists = current.any { it.url.equals(cleanUrl, ignoreCase = true) }
+            val updated = if (exists) {
+                current.filterNot { it.url.equals(cleanUrl, ignoreCase = true) }
+            } else {
+                val safeTitle = title.trim().ifBlank {
+                    cleanUrl.substringAfter("://").substringBefore('/')
+                }.take(32)
+                (listOf(BrowserBookmark(safeTitle, cleanUrl)) + current).take(16)
+            }
+            prefs[Keys.BOOKMARKS_JSON] = json.encodeToString(updated)
+        }
     }
 }

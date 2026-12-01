@@ -33,25 +33,23 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.velox.downloader.ui.VeloxViewModel
+import dev.velox.downloader.ui.components.FormatUtils
 import dev.velox.downloader.ui.components.VeloxBottomNavBar
 import dev.velox.downloader.ui.components.VeloxTab
 import dev.velox.downloader.ui.screens.AddDownloadSheet
 import dev.velox.downloader.ui.screens.BrowserScreen
 import dev.velox.downloader.ui.screens.DownloadsScreen
-import dev.velox.downloader.ui.screens.EngineMonitorScreen
 import dev.velox.downloader.ui.screens.SettingsScreen
+import dev.velox.downloader.ui.screens.SpeedControlSheet
 import dev.velox.downloader.ui.screens.TaskDetailSheet
 import dev.velox.downloader.ui.theme.VeloxColors
 import kotlinx.serialization.Serializable
 
 @Serializable
-data object TransfersRoute
+data object DownloadsRoute
 
 @Serializable
 data object BrowserRoute
-
-@Serializable
-data object SpeedRoute
 
 @Serializable
 data object SettingsRoute
@@ -68,10 +66,12 @@ fun VeloxApp(
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val pendingIncomingUrl by viewModel.pendingIncomingUrl.collectAsStateWithLifecycle()
     val browserLaunchUrl by viewModel.browserLaunchUrl.collectAsStateWithLifecycle()
+    val clipboardBannerUrl by viewModel.clipboardBannerUrl.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
 
     var showAddSheet by remember { mutableStateOf(false) }
+    var showSpeedSheet by remember { mutableStateOf(false) }
     var addSheetInitialUrl by remember { mutableStateOf<String?>(null) }
     var selectedTaskId by remember { mutableStateOf<Long?>(null) }
     var activeBrowserUrl by remember { mutableStateOf<String?>(null) }
@@ -91,17 +91,27 @@ fun VeloxApp(
         notificationsGranted = granted
     }
 
+    val importTxtLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val text = FormatUtils.readTextFromUri(context, uri)
+            if (!text.isNullOrBlank()) {
+                viewModel.importLinksFromText(text)
+            } else {
+                viewModel.showBanner("Could not read selected text file")
+            }
+        }
+    }
+
     fun navigateToTab(tab: VeloxTab) {
         val targetRoute: Any = when (tab) {
-            VeloxTab.TRANSFERS -> TransfersRoute
+            VeloxTab.DOWNLOADS -> DownloadsRoute
             VeloxTab.BROWSER -> BrowserRoute
-            VeloxTab.SPEED -> SpeedRoute
             VeloxTab.SETTINGS -> SettingsRoute
         }
         navController.navigate(targetRoute) {
-            popUpTo(navController.graph.startDestinationId) {
-                saveState = true
-            }
+            popUpTo(navController.graph.startDestinationId) { saveState = true }
             launchSingleTop = true
             restoreState = true
         }
@@ -139,9 +149,8 @@ fun VeloxApp(
     val currentDest = navBackStackEntry?.destination
     val currentTab = when {
         currentDest?.hasRoute<BrowserRoute>() == true -> VeloxTab.BROWSER
-        currentDest?.hasRoute<SpeedRoute>() == true -> VeloxTab.SPEED
         currentDest?.hasRoute<SettingsRoute>() == true -> VeloxTab.SETTINGS
-        else -> VeloxTab.TRANSFERS
+        else -> VeloxTab.DOWNLOADS
     }
 
     Scaffold(
@@ -174,13 +183,15 @@ fun VeloxApp(
         ) {
             NavHost(
                 navController = navController,
-                startDestination = TransfersRoute,
+                startDestination = DownloadsRoute,
                 enterTransition = { EnterTransition.None },
                 exitTransition = { ExitTransition.None }
             ) {
-                composable<TransfersRoute> {
+                composable<DownloadsRoute> {
                     DownloadsScreen(
                         uiState = uiState,
+                        clipboardUrl = clipboardBannerUrl,
+                        onDismissClipboard = viewModel::dismissClipboardBanner,
                         onFilterSelected = viewModel::setFilter,
                         onSortSelected = viewModel::setSortMode,
                         onSearchQueryChanged = viewModel::setSearchQuery,
@@ -188,13 +199,19 @@ fun VeloxApp(
                             addSheetInitialUrl = initial
                             showAddSheet = true
                         },
+                        onOpenSpeedSheet = { showSpeedSheet = true },
                         onOpenBrowser = { navigateToTab(VeloxTab.BROWSER) },
+                        onImportTxtFile = { importTxtLauncher.launch(arrayOf("text/plain", "text/*")) },
                         onOpenTaskDetail = { taskId -> selectedTaskId = taskId },
                         onPauseTask = viewModel::pauseTask,
                         onResumeTask = viewModel::resumeTask,
                         onRetryTask = viewModel::retryTask,
                         onPauseAll = viewModel::pauseAll,
-                        onResumeAll = viewModel::resumeAll
+                        onResumeAll = viewModel::resumeAll,
+                        onClearCompleted = viewModel::clearCompleted,
+                        onBatchPause = viewModel::pauseTasks,
+                        onBatchResume = viewModel::resumeTasks,
+                        onBatchDelete = viewModel::deleteTasks
                     )
                 }
 
@@ -203,7 +220,11 @@ fun VeloxApp(
                         initialUrl = activeBrowserUrl,
                         defaultSegments = uiState.settings.defaultSegments,
                         desktopMode = uiState.settings.desktopModeBrowser,
+                        adBlockEnabled = uiState.settings.adBlockEnabled,
+                        bookmarks = uiState.settings.bookmarks,
+                        onUrlChanged = { activeBrowserUrl = it },
                         onToggleDesktopMode = viewModel::setDesktopModeBrowser,
+                        onToggleBookmark = viewModel::toggleBookmark,
                         onDownloadCaptured = { resource, fileName, segments ->
                             viewModel.enqueueCapturedResource(resource, fileName, segments)
                         },
@@ -211,16 +232,6 @@ fun VeloxApp(
                             viewModel.importBlobDownload(fileName, mimeType, sourceUrl, bytes)
                         },
                         onBannerMessage = viewModel::showBanner
-                    )
-                }
-
-                composable<SpeedRoute> {
-                    EngineMonitorScreen(
-                        uiState = uiState,
-                        onSetSpeedLimitKbps = viewModel::setGlobalSpeedLimitKbps,
-                        onPauseAll = viewModel::pauseAll,
-                        onResumeAll = viewModel::resumeAll,
-                        onClearCompleted = viewModel::clearCompleted
                     )
                 }
 
@@ -234,18 +245,32 @@ fun VeloxApp(
                         onSetTurboMode = viewModel::setTurboModeEnabled,
                         onSetDefaultSegments = viewModel::setDefaultSegments,
                         onSetMaxConcurrent = viewModel::setMaxConcurrentTasks,
+                        onSetSpeedLimitKbps = viewModel::setGlobalSpeedLimitKbps,
                         onSetWorkStealing = viewModel::setWorkStealingEnabled,
                         onSetBufferSizeKb = viewModel::setBufferSizeKb,
                         onSetWifiOnly = viewModel::setWifiOnly,
+                        onSetPauseOnLowBattery = viewModel::setPauseOnLowBattery,
                         onSetAutoRetry = viewModel::setAutoRetry,
+                        onSetClipboardAutoDetect = viewModel::setClipboardAutoDetect,
+                        onSetAdBlock = viewModel::setAdBlockEnabled,
                         onSetDesktopBrowser = viewModel::setDesktopModeBrowser,
                         onSetPublicExport = viewModel::setExportToPublicDownloads,
                         onSetDefaultUserAgent = viewModel::setDefaultUserAgentPreset,
-                        onClearTempFiles = viewModel::clearTempFiles
+                        onImportTxtFile = { importTxtLauncher.launch(arrayOf("text/plain", "text/*")) },
+                        onClearTempFiles = viewModel::clearTempFiles,
+                        onShowBanner = viewModel::showBanner
                     )
                 }
             }
         }
+    }
+
+    if (showSpeedSheet) {
+        SpeedControlSheet(
+            uiState = uiState,
+            onSetSpeedLimitKbps = viewModel::setGlobalSpeedLimitKbps,
+            onDismiss = { showSpeedSheet = false }
+        )
     }
 
     if (showAddSheet) {
@@ -253,9 +278,14 @@ fun VeloxApp(
             initialUrl = addSheetInitialUrl,
             defaultSegments = uiState.settings.defaultSegments,
             defaultUserAgent = uiState.settings.defaultUserAgentPreset,
+            availableStorageBytes = uiState.availableStorageBytes,
             probeState = probeState,
             onProbeUrl = viewModel::probeUrl,
             onResetProbe = viewModel::resetProbe,
+            onImportTxtFile = {
+                showAddSheet = false
+                importTxtLauncher.launch(arrayOf("text/plain", "text/*"))
+            },
             onOpenInBrowser = { targetUrl ->
                 showAddSheet = false
                 addSheetInitialUrl = null
@@ -294,6 +324,8 @@ fun VeloxApp(
             onPause = { viewModel.pauseTask(detailItem.task.id) },
             onResume = { viewModel.resumeTask(detailItem.task.id) },
             onRetry = { viewModel.retryTask(detailItem.task.id) },
+            onUpdateUrl = { newUrl -> viewModel.updateTaskUrl(detailItem.task.id, newUrl) },
+            onRename = { newName -> viewModel.renameTask(detailItem.task.id, newName) },
             onVerifySha256 = { viewModel.verifySha256(detailItem.task.id) },
             onDelete = { deleteFile ->
                 val id = detailItem.task.id

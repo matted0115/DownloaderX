@@ -7,6 +7,7 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import androidx.room.Relation
+import kotlinx.serialization.Serializable
 
 enum class DownloadStatus {
     QUEUED,
@@ -59,8 +60,8 @@ enum class SortMode(val label: String) {
 
 enum class UserAgentPreset(val label: String, val value: String) {
     CHROME_ANDROID_15(
-        "Chrome 134 (Android 15)",
-        "Mozilla/5.0 (Linux; Android 15; SM-S938B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+        "Chrome 135 (Android 15)",
+        "Mozilla/5.0 (Linux; Android 15; SM-S938B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36"
     ),
     SAMSUNG_INTERNET(
         "Samsung Internet 27",
@@ -68,13 +69,20 @@ enum class UserAgentPreset(val label: String, val value: String) {
     ),
     DESKTOP_CHROME(
         "Chrome Desktop",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
     ),
     VELOX_NATIVE(
-        "Velox/1.0 (Android 15)",
-        "Velox/1.0 (Linux; Android 15; arm64-v8a)"
+        "DownloadText/2.0",
+        "DownloadText/2.0 (Linux; Android 15; arm64-v8a)"
     )
 }
+
+@Immutable
+@Serializable
+data class BrowserBookmark(
+    val title: String,
+    val url: String
+)
 
 object CategoryClassifier {
     private val videoExts = setOf(

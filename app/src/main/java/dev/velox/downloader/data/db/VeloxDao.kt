@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadSegmentEntity
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.DownloadTaskEntity
@@ -22,14 +23,13 @@ interface VeloxDao {
 
     @Transaction
     @Query("SELECT * FROM download_tasks WHERE id = :taskId")
-    fun observeTaskWithSegments(taskId: Long): Flow<TaskWithSegments?>
-
-    @Transaction
-    @Query("SELECT * FROM download_tasks WHERE id = :taskId")
     suspend fun getTaskWithSegments(taskId: Long): TaskWithSegments?
 
     @Query("SELECT * FROM download_tasks WHERE id = :taskId")
     suspend fun getTaskById(taskId: Long): DownloadTaskEntity?
+
+    @Query("SELECT * FROM download_tasks WHERE url = :url LIMIT 1")
+    suspend fun findTaskByUrl(url: String): DownloadTaskEntity?
 
     @Query("SELECT * FROM download_tasks WHERE status = :status ORDER BY createdAt ASC")
     suspend fun getTasksByStatus(status: DownloadStatus): List<DownloadTaskEntity>
@@ -73,6 +73,17 @@ interface VeloxDao {
     @Query("UPDATE download_tasks SET status = :status, errorMessage = :errorMessage WHERE id = :taskId")
     suspend fun updateTaskStatus(taskId: Long, status: DownloadStatus, errorMessage: String = "")
 
+    @Query("UPDATE download_tasks SET url = :newUrl, finalUrl = :newUrl, errorMessage = '' WHERE id = :taskId")
+    suspend fun updateTaskUrl(taskId: Long, newUrl: String)
+
+    @Query("UPDATE download_tasks SET fileName = :fileName, savePath = :savePath, category = :category WHERE id = :taskId")
+    suspend fun updateTaskFileName(
+        taskId: Long,
+        fileName: String,
+        savePath: String,
+        category: DownloadCategory
+    )
+
     @Query(
         "UPDATE download_tasks SET status = 'COMPLETED', downloadedBytes = :finalBytes, totalBytes = :finalBytes, savePath = :savePath, mediaStoreUri = :mediaStoreUri, completedAt = :completedAt, errorMessage = '' WHERE id = :taskId"
     )
@@ -93,6 +104,6 @@ interface VeloxDao {
     @Query("DELETE FROM download_tasks WHERE status = 'COMPLETED'")
     suspend fun deleteCompletedTasks()
 
-    @Query("UPDATE download_tasks SET status = 'PAUSED' WHERE status IN ('DOWNLOADING', 'PROBING', 'QUEUED')")
-    suspend fun pauseAllActiveTasksInDb()
+    @Query("UPDATE download_tasks SET status = 'PAUSED', errorMessage = :reason WHERE status IN ('DOWNLOADING', 'PROBING', 'QUEUED')")
+    suspend fun pauseAllActiveTasksInDb(reason: String = "")
 }

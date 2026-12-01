@@ -2,9 +2,11 @@ package dev.velox.downloader.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,11 +27,10 @@ import androidx.compose.material.icons.outlined.AudioFile
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.outlined.InsertDriveFile
+import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -59,6 +60,7 @@ import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.engine.LiveSegmentSnapshot
 import dev.velox.downloader.ui.theme.VeloxColors
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun OneUiSurfaceCard(
     modifier: Modifier = Modifier,
@@ -66,13 +68,22 @@ fun OneUiSurfaceCard(
     borderColor: Color = VeloxColors.HairlineBorder,
     cornerRadius: Dp = 24.dp,
     onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val shape = RoundedCornerShape(cornerRadius)
+    val interactionMod = when {
+        onClick != null && onLongClick != null -> Modifier.combinedClickable(
+            onClick = onClick,
+            onLongClick = onLongClick
+        )
+        onClick != null -> Modifier.clickable(onClick = onClick)
+        else -> Modifier
+    }
     Surface(
         modifier = modifier
             .clip(shape)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+            .then(interactionMod),
         shape = shape,
         color = containerColor,
         border = BorderStroke(1.dp, borderColor)
@@ -184,7 +195,7 @@ fun SpeedSparklineChart(
 
             if (samples.size < 2) {
                 drawLine(
-                    color = lineColor.copy(alpha = 0.22f),
+                    color = lineColor.copy(alpha = 0.24f),
                     start = Offset(0f, h - 2.dp.toPx()),
                     end = Offset(w, h - 2.dp.toPx()),
                     strokeWidth = 2.dp.toPx()
@@ -220,20 +231,13 @@ fun SpeedSparklineChart(
             drawPath(
                 path = fillPath,
                 brush = Brush.verticalGradient(
-                    colors = listOf(
-                        lineColor.copy(alpha = 0.28f),
-                        lineColor.copy(alpha = 0.01f)
-                    )
+                    colors = listOf(lineColor.copy(alpha = 0.30f), lineColor.copy(alpha = 0.01f))
                 )
             )
             drawPath(
                 path = strokePath,
                 color = lineColor,
-                style = Stroke(
-                    width = 2.2.dp.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
-                )
+                style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
             )
         }
 
@@ -258,7 +262,7 @@ fun CategoryIconBadge(
         DownloadCategory.DOCUMENT -> Triple(Icons.Outlined.Description, VeloxColors.SkyGlow, Color(0xFF0A2030))
         DownloadCategory.APP -> Triple(Icons.Outlined.Android, VeloxColors.EmeraldSuccess, VeloxColors.EmeraldContainer)
         DownloadCategory.IMAGE -> Triple(Icons.Outlined.Image, Color(0xFFF472B6), Color(0xFF2B101F))
-        DownloadCategory.OTHER -> Triple(Icons.Outlined.InsertDriveFile, VeloxColors.TextSecondary, VeloxColors.ObsidianElevated)
+        DownloadCategory.OTHER -> Triple(Icons.AutoMirrored.Outlined.InsertDriveFile, VeloxColors.TextSecondary, VeloxColors.ObsidianElevated)
     }
 
     Box(
@@ -266,7 +270,7 @@ fun CategoryIconBadge(
             .size(44.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(bg)
-            .border(1.dp, tint.copy(alpha = 0.22f), RoundedCornerShape(14.dp)),
+            .border(1.dp, tint.copy(alpha = 0.24f), RoundedCornerShape(14.dp)),
         contentAlignment = Alignment.Center
     ) {
         Icon(
@@ -316,15 +320,13 @@ fun StatusPill(
 }
 
 enum class VeloxTab(val label: String, val icon: ImageVector, val testTag: String) {
-    TRANSFERS("Transfers", Icons.Rounded.Download, "nav_tab_transfers"),
+    DOWNLOADS("Downloads", Icons.Rounded.Download, "nav_tab_downloads"),
     BROWSER("Browser", Icons.Rounded.Language, "nav_tab_browser"),
-    SPEED("Speed", Icons.Rounded.Speed, "nav_tab_speed"),
     SETTINGS("Settings", Icons.Rounded.Tune, "nav_tab_settings")
 }
 
 /**
- * Clean Samsung One UI 7 bottom navigation bar on pitch-black AMOLED.
- * Explicitly applies navigationBarsPadding() for Android 15 edge-to-edge gesture bar safety.
+ * Clean 3-tab Samsung One UI 7 bottom bar on pitch-black AMOLED with edge-to-edge gesture bar insets.
  */
 @Composable
 fun VeloxBottomNavBar(
@@ -348,7 +350,7 @@ fun VeloxBottomNavBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .padding(horizontal = 16.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -371,7 +373,12 @@ fun VeloxBottomNavBar(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(percent = 50))
                                 .background(if (selected) VeloxColors.CyanContainer else Color.Transparent)
-                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                                .border(
+                                    width = if (selected) 1.dp else 0.dp,
+                                    color = if (selected) VeloxColors.CyanPrimary.copy(alpha = 0.25f) else Color.Transparent,
+                                    shape = RoundedCornerShape(percent = 50)
+                                )
+                                .padding(horizontal = 20.dp, vertical = 5.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -381,7 +388,7 @@ fun VeloxBottomNavBar(
                                 modifier = Modifier.size(22.dp)
                             )
                         }
-                        if (tab == VeloxTab.TRANSFERS && activeCount > 0) {
+                        if (tab == VeloxTab.DOWNLOADS && activeCount > 0) {
                             Box(
                                 modifier = Modifier
                                     .padding(end = 6.dp)

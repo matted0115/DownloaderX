@@ -1,6 +1,8 @@
 package dev.velox.downloader.ui.screens
 
 import android.os.Build
+import android.webkit.CookieManager
+import android.webkit.WebStorage
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,6 +26,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material3.HorizontalDivider
@@ -54,6 +58,13 @@ import dev.velox.downloader.ui.theme.VeloxColors
 import kotlin.math.roundToInt
 
 private val bufferSizesKb = listOf(64, 128, 256, 512)
+private val speedCapPresetsKbps = listOf(
+    0L to "Unlimited",
+    2048L to "2 MB/s",
+    5120L to "5 MB/s",
+    10240L to "10 MB/s",
+    25600L to "25 MB/s"
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -64,14 +75,20 @@ fun SettingsScreen(
     onSetTurboMode: (Boolean) -> Unit,
     onSetDefaultSegments: (Int) -> Unit,
     onSetMaxConcurrent: (Int) -> Unit,
+    onSetSpeedLimitKbps: (Long) -> Unit,
     onSetWorkStealing: (Boolean) -> Unit,
     onSetBufferSizeKb: (Int) -> Unit,
     onSetWifiOnly: (Boolean) -> Unit,
+    onSetPauseOnLowBattery: (Boolean) -> Unit,
     onSetAutoRetry: (Boolean) -> Unit,
+    onSetClipboardAutoDetect: (Boolean) -> Unit,
+    onSetAdBlock: (Boolean) -> Unit,
     onSetDesktopBrowser: (Boolean) -> Unit,
     onSetPublicExport: (Boolean) -> Unit,
     onSetDefaultUserAgent: (UserAgentPreset) -> Unit,
+    onImportTxtFile: () -> Unit,
     onClearTempFiles: () -> Unit,
+    onShowBanner: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -93,7 +110,7 @@ fun SettingsScreen(
             )
         }
 
-        // Speed & Acceleration
+        // Speed & Engine
         item {
             SectionHeader(stringResource(R.string.settings_section_speed))
             Spacer(modifier = Modifier.height(8.dp))
@@ -109,20 +126,9 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = VeloxColors.SubtleDivider, modifier = Modifier.padding(vertical = 10.dp))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = stringResource(R.string.settings_default_segments),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = VeloxColors.TextPrimary
-                        )
-                        Text(
-                            text = "${settings.defaultSegments}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = VeloxColors.CyanPrimary
-                        )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(stringResource(R.string.settings_default_segments), style = MaterialTheme.typography.titleMedium, color = VeloxColors.TextPrimary)
+                        Text("${settings.defaultSegments}", style = MaterialTheme.typography.labelMedium, color = VeloxColors.CyanPrimary)
                     }
                     Slider(
                         value = settings.defaultSegments.toFloat(),
@@ -139,20 +145,9 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = VeloxColors.SubtleDivider, modifier = Modifier.padding(vertical = 8.dp))
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = stringResource(R.string.settings_max_concurrent),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = VeloxColors.TextPrimary
-                        )
-                        Text(
-                            text = "${settings.maxConcurrentTasks}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = VeloxColors.CyanPrimary
-                        )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(stringResource(R.string.settings_max_concurrent), style = MaterialTheme.typography.titleMedium, color = VeloxColors.TextPrimary)
+                        Text("${settings.maxConcurrentTasks}", style = MaterialTheme.typography.labelMedium, color = VeloxColors.CyanPrimary)
                     }
                     Slider(
                         value = settings.maxConcurrentTasks.toFloat(),
@@ -169,6 +164,33 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = VeloxColors.SubtleDivider, modifier = Modifier.padding(vertical = 8.dp))
 
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(stringResource(R.string.speed_limit_title), style = MaterialTheme.typography.titleMedium, color = VeloxColors.TextPrimary)
+                        Text(FormatUtils.formatSpeedLimit(settings.globalSpeedLimitKbps), style = MaterialTheme.typography.labelMedium, color = VeloxColors.CyanPrimary)
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        speedCapPresetsKbps.forEach { (kbps, label) ->
+                            val selected = settings.globalSpeedLimitKbps == kbps
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (selected) VeloxColors.CyanPrimary else VeloxColors.ObsidianElevated)
+                                    .clickable { onSetSpeedLimitKbps(kbps) }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) VeloxColors.PitchBlack else VeloxColors.TextPrimary,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = VeloxColors.SubtleDivider, modifier = Modifier.padding(vertical = 10.dp))
+
                     SwitchPreferenceRow(
                         title = stringResource(R.string.settings_work_stealing),
                         subtitle = stringResource(R.string.settings_work_stealing_desc),
@@ -179,16 +201,9 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = VeloxColors.SubtleDivider, modifier = Modifier.padding(vertical = 10.dp))
 
-                    Text(
-                        text = stringResource(R.string.settings_buffer_size),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = VeloxColors.TextPrimary
-                    )
+                    Text(stringResource(R.string.settings_buffer_size), style = MaterialTheme.typography.titleMedium, color = VeloxColors.TextPrimary)
                     Spacer(modifier = Modifier.height(10.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         bufferSizesKb.forEach { kb ->
                             val selected = settings.bufferSizeKb == kb
                             Box(
@@ -202,7 +217,7 @@ fun SettingsScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = "${kb} KB",
+                                    text = "$kb KB",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (selected) VeloxColors.PitchBlack else VeloxColors.TextPrimary,
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
@@ -214,7 +229,7 @@ fun SettingsScreen(
             }
         }
 
-        // Network
+        // Network & Battery
         item {
             SectionHeader(stringResource(R.string.settings_section_network))
             Spacer(modifier = Modifier.height(8.dp))
@@ -227,9 +242,15 @@ fun SettingsScreen(
                         onCheckedChange = onSetWifiOnly,
                         testTag = "settings_wifi_only_switch"
                     )
-
                     HorizontalDivider(color = VeloxColors.SubtleDivider, modifier = Modifier.padding(vertical = 10.dp))
-
+                    SwitchPreferenceRow(
+                        title = stringResource(R.string.settings_low_battery),
+                        subtitle = stringResource(R.string.settings_low_battery_desc),
+                        checked = settings.pauseOnLowBattery,
+                        onCheckedChange = onSetPauseOnLowBattery,
+                        testTag = "settings_low_battery_switch"
+                    )
+                    HorizontalDivider(color = VeloxColors.SubtleDivider, modifier = Modifier.padding(vertical = 10.dp))
                     SwitchPreferenceRow(
                         title = stringResource(R.string.settings_auto_retry),
                         subtitle = stringResource(R.string.settings_auto_retry_desc),
@@ -237,38 +258,29 @@ fun SettingsScreen(
                         onCheckedChange = onSetAutoRetry,
                         testTag = "settings_auto_retry_switch"
                     )
-
                     HorizontalDivider(color = VeloxColors.SubtleDivider, modifier = Modifier.padding(vertical = 10.dp))
-
-                    Text(
-                        text = stringResource(R.string.add_user_agent_label),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = VeloxColors.TextPrimary
+                    SwitchPreferenceRow(
+                        title = stringResource(R.string.settings_clipboard_detect),
+                        subtitle = stringResource(R.string.settings_clipboard_detect_desc),
+                        checked = settings.clipboardAutoDetect,
+                        onCheckedChange = onSetClipboardAutoDetect,
+                        testTag = "settings_clipboard_detect_switch"
                     )
+                    HorizontalDivider(color = VeloxColors.SubtleDivider, modifier = Modifier.padding(vertical = 10.dp))
+                    Text(stringResource(R.string.add_user_agent_label), style = MaterialTheme.typography.titleMedium, color = VeloxColors.TextPrimary)
                     Spacer(modifier = Modifier.height(10.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         UserAgentPreset.entries.forEach { preset ->
                             val selected = preset == settings.defaultUserAgentPreset
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(if (selected) VeloxColors.CyanContainer else VeloxColors.ObsidianElevated)
-                                    .border(
-                                        1.dp,
-                                        if (selected) VeloxColors.CyanPrimary else VeloxColors.HairlineBorder,
-                                        RoundedCornerShape(14.dp)
-                                    )
+                                    .border(1.dp, if (selected) VeloxColors.CyanPrimary else VeloxColors.HairlineBorder, RoundedCornerShape(14.dp))
                                     .clickable { onSetDefaultUserAgent(preset) }
                                     .padding(horizontal = 12.dp, vertical = 8.dp)
                             ) {
-                                Text(
-                                    text = preset.label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (selected) VeloxColors.CyanPrimary else VeloxColors.TextSecondary
-                                )
+                                Text(preset.label, style = MaterialTheme.typography.labelSmall, color = if (selected) VeloxColors.CyanPrimary else VeloxColors.TextSecondary)
                             }
                         }
                     }
@@ -276,12 +288,20 @@ fun SettingsScreen(
             }
         }
 
-        // Built-in Browser
+        // Browser & Privacy
         item {
             SectionHeader(stringResource(R.string.settings_section_browser))
             Spacer(modifier = Modifier.height(8.dp))
             OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, cornerRadius = 24.dp) {
-                Column(modifier = Modifier.padding(18.dp)) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SwitchPreferenceRow(
+                        title = stringResource(R.string.settings_ad_block),
+                        subtitle = stringResource(R.string.settings_ad_block_desc),
+                        checked = settings.adBlockEnabled,
+                        onCheckedChange = onSetAdBlock,
+                        testTag = "settings_ad_block_switch"
+                    )
+                    HorizontalDivider(color = VeloxColors.SubtleDivider)
                     SwitchPreferenceRow(
                         title = stringResource(R.string.settings_desktop_browser),
                         subtitle = stringResource(R.string.settings_desktop_browser_desc),
@@ -289,19 +309,34 @@ fun SettingsScreen(
                         onCheckedChange = onSetDesktopBrowser,
                         testTag = "settings_desktop_browser_switch"
                     )
+                    HorizontalDivider(color = VeloxColors.SubtleDivider)
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                CookieManager.getInstance().removeAllCookies(null)
+                                CookieManager.getInstance().flush()
+                                WebStorage.getInstance().deleteAllData()
+                            }
+                            onShowBanner("Cleared browser cookies & site data")
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_clear_browser_button")
+                    ) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.settings_clear_browser_data), color = VeloxColors.TextPrimary)
+                    }
                 }
             }
         }
 
-        // Storage
+        // Storage & Links
         item {
             SectionHeader(stringResource(R.string.settings_section_storage))
             Spacer(modifier = Modifier.height(8.dp))
             OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, cornerRadius = 24.dp) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     SwitchPreferenceRow(
                         title = stringResource(R.string.settings_public_export),
                         subtitle = stringResource(R.string.settings_public_export_desc),
@@ -309,66 +344,43 @@ fun SettingsScreen(
                         onCheckedChange = onSetPublicExport,
                         testTag = "settings_public_export_switch"
                     )
-
                     HorizontalDivider(color = VeloxColors.SubtleDivider)
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "App Storage Used",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = VeloxColors.TextSecondary
-                        )
-                        Text(
-                            text = FormatUtils.formatBytes(uiState.localStorageBytes),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = VeloxColors.TextPrimary
-                        )
+                    InfoRow("App Storage Used", FormatUtils.formatBytes(uiState.localStorageBytes))
+                    if (uiState.availableStorageBytes > 0L) {
+                        InfoRow("Device Free Space", FormatUtils.formatBytes(uiState.availableStorageBytes))
                     }
-
                     OutlinedButton(
                         onClick = onClearTempFiles,
                         shape = RoundedCornerShape(16.dp),
                         border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("settings_clear_temp_button")
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_clear_temp_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CleaningServices,
-                            contentDescription = null,
-                            tint = VeloxColors.CyanPrimary,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Icon(Icons.Rounded.CleaningServices, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(stringResource(R.string.settings_clear_temp), color = VeloxColors.TextPrimary)
                     }
-
-                    OutlinedButton(
-                        onClick = { FormatUtils.shareExportedLinks(context, uiState.allTasks.map { it.task }) },
-                        enabled = uiState.allTasks.isNotEmpty(),
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("settings_export_links_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.IosShare,
-                            contentDescription = null,
-                            tint = VeloxColors.TextSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = stringResource(R.string.transfers_export_txt),
-                            color = if (uiState.allTasks.isNotEmpty()) VeloxColors.TextPrimary else VeloxColors.TextTertiary
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = onImportTxtFile,
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("settings_import_links_button")
+                        ) {
+                            Icon(Icons.Rounded.Description, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Import .txt", color = VeloxColors.TextPrimary)
+                        }
+                        OutlinedButton(
+                            onClick = { FormatUtils.shareExportedLinks(context, uiState.allTasks.map { it.task }) },
+                            enabled = uiState.allTasks.isNotEmpty(),
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("settings_export_links_button")
+                        ) {
+                            Icon(Icons.Rounded.IosShare, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Export .txt", color = if (uiState.allTasks.isNotEmpty()) VeloxColors.TextPrimary else VeloxColors.TextTertiary)
+                        }
                     }
                 }
             }
@@ -379,36 +391,25 @@ fun SettingsScreen(
             SectionHeader(stringResource(R.string.settings_section_about))
             Spacer(modifier = Modifier.height(8.dp))
             OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, cornerRadius = 24.dp) {
-                Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (!notificationsGranted) {
                         OutlinedButton(
                             onClick = onRequestNotifications,
                             shape = RoundedCornerShape(16.dp),
                             border = BorderStroke(1.dp, VeloxColors.CyanPrimary.copy(alpha = 0.6f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("settings_enable_notifications_button")
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_enable_notifications_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.NotificationsActive,
-                                contentDescription = null,
-                                tint = VeloxColors.CyanPrimary,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Icon(Icons.Rounded.NotificationsActive, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Enable Transfer Notifications", color = VeloxColors.CyanPrimary)
+                            Text("Enable Download Notifications", color = VeloxColors.CyanPrimary)
                         }
                         HorizontalDivider(color = VeloxColors.SubtleDivider)
                     }
-
+                    InfoRow("App", stringResource(R.string.app_name))
                     InfoRow("Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
                     InfoRow("Package", BuildConfig.APPLICATION_ID)
                     InfoRow("Architecture", Build.SUPPORTED_64_BIT_ABIS.firstOrNull() ?: "arm64-v8a")
-                    InfoRow("Android API", "${Build.VERSION.SDK_INT}")
+                    InfoRow("Android API", "${Build.VERSION.SDK_INT} (Android 15+)")
                 }
             }
         }
@@ -442,17 +443,9 @@ private fun SwitchPreferenceRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                color = VeloxColors.TextPrimary
-            )
+            Text(title, style = MaterialTheme.typography.titleMedium, color = VeloxColors.TextPrimary)
             Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = VeloxColors.TextSecondary
-            )
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = VeloxColors.TextSecondary)
         }
         Switch(
             checked = checked,
@@ -476,15 +469,7 @@ private fun InfoRow(label: String, value: String) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = VeloxColors.TextTertiary
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.labelMedium,
-            color = VeloxColors.TextPrimary
-        )
+        Text(label, style = MaterialTheme.typography.bodySmall, color = VeloxColors.TextTertiary)
+        Text(value, style = MaterialTheme.typography.labelMedium, color = VeloxColors.TextPrimary)
     }
 }

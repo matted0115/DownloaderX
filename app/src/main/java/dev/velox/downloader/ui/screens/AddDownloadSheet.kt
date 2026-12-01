@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Language
@@ -58,6 +59,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.velox.downloader.R
 import dev.velox.downloader.data.model.UserAgentPreset
@@ -73,9 +75,11 @@ fun AddDownloadSheet(
     initialUrl: String?,
     defaultSegments: Int,
     defaultUserAgent: UserAgentPreset,
+    availableStorageBytes: Long,
     probeState: ProbeUiState,
     onProbeUrl: (url: String, userAgent: String, referer: String, cookieHeader: String) -> Unit,
     onResetProbe: () -> Unit,
+    onImportTxtFile: () -> Unit,
     onOpenInBrowser: (url: String) -> Unit,
     onSubmit: (
         rawInput: String,
@@ -133,11 +137,20 @@ fun AddDownloadSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = stringResource(R.string.add_sheet_title),
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = VeloxColors.TextPrimary
-                )
+                Column {
+                    Text(
+                        text = stringResource(R.string.add_sheet_title),
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = VeloxColors.TextPrimary
+                    )
+                    if (availableStorageBytes > 0L) {
+                        Text(
+                            text = "${FormatUtils.formatBytes(availableStorageBytes)} free storage",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = VeloxColors.TextTertiary
+                        )
+                    }
+                }
                 if (parsedEntries.isNotEmpty()) {
                     Box(
                         modifier = Modifier
@@ -146,7 +159,7 @@ fun AddDownloadSheet(
                             .padding(horizontal = 10.dp, vertical = 4.dp)
                     ) {
                         Text(
-                            text = "${parsedEntries.size} link${if (parsedEntries.size == 1) "" else "s"}",
+                            text = "${parsedEntries.size} link${if (parsedEntries.size == 1) "" else "s"} extracted",
                             style = MaterialTheme.typography.labelSmall,
                             color = VeloxColors.CyanPrimary
                         )
@@ -186,7 +199,7 @@ fun AddDownloadSheet(
             Spacer(modifier = Modifier.height(10.dp))
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 OutlinedButton(
@@ -204,14 +217,23 @@ fun AddDownloadSheet(
                         .height(48.dp)
                         .testTag("add_paste_button")
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentPaste,
-                        contentDescription = null,
-                        tint = VeloxColors.TextPrimary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = VeloxColors.TextPrimary, modifier = Modifier.size(17.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
                     Text(stringResource(R.string.add_paste), color = VeloxColors.TextPrimary)
+                }
+
+                OutlinedButton(
+                    onClick = onImportTxtFile,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("add_import_txt_button")
+                ) {
+                    Icon(Icons.Rounded.Description, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(17.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(".txt", color = VeloxColors.TextPrimary)
                 }
 
                 OutlinedButton(
@@ -223,32 +245,56 @@ fun AddDownloadSheet(
                     shape = RoundedCornerShape(16.dp),
                     border = BorderStroke(1.dp, VeloxColors.CyanPrimary.copy(alpha = 0.5f)),
                     modifier = Modifier
-                        .weight(1f)
+                        .weight(1.1f)
                         .height(48.dp)
                         .testTag("add_inspect_button")
                 ) {
                     if (probeState is ProbeUiState.Loading) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(15.dp),
                             strokeWidth = 2.dp,
                             color = VeloxColors.CyanPrimary
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(stringResource(R.string.add_inspecting), color = VeloxColors.CyanPrimary)
                     } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Radar,
-                            contentDescription = null,
-                            tint = VeloxColors.CyanPrimary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.add_inspect), color = VeloxColors.CyanPrimary)
+                        Icon(Icons.Rounded.Radar, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Check", color = VeloxColors.CyanPrimary)
                     }
                 }
             }
 
-            // Probe Result or Smart Webpage Redirect Card
+            // Preview extracted links when multiple URLs were extracted from raw text
+            if (parsedEntries.size > 1) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(VeloxColors.ObsidianCard)
+                        .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(16.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    parsedEntries.take(3).forEachIndexed { idx, entry ->
+                        Text(
+                            text = "${idx + 1}. ${entry.url}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = VeloxColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (parsedEntries.size > 3) {
+                        Text(
+                            text = "+${parsedEntries.size - 3} more link${if (parsedEntries.size - 3 == 1) "" else "s"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = VeloxColors.CyanPrimary
+                        )
+                    }
+                }
+            }
+
+            // Probe Result or Webpage Redirect
             when (probeState) {
                 is ProbeUiState.Success -> {
                     val res = probeState.result
@@ -263,21 +309,14 @@ fun AddDownloadSheet(
                                 .padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text(
-                                text = stringResource(R.string.add_html_detected),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = VeloxColors.TextPrimary
-                            )
+                            Text(stringResource(R.string.add_html_detected), style = MaterialTheme.typography.bodySmall, color = VeloxColors.TextPrimary)
                             Button(
                                 onClick = {
                                     onResetProbe()
                                     onOpenInBrowser(res.finalUrl)
                                 },
                                 shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = VeloxColors.AmberPaused,
-                                    contentColor = VeloxColors.PitchBlack
-                                ),
+                                colors = ButtonDefaults.buttonColors(containerColor = VeloxColors.AmberPaused, contentColor = VeloxColors.PitchBlack),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(46.dp)
@@ -289,6 +328,7 @@ fun AddDownloadSheet(
                             }
                         }
                     } else {
+                        val lowSpace = availableStorageBytes > 0L && res.contentLength > 0L && res.contentLength > availableStorageBytes
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -296,7 +336,11 @@ fun AddDownloadSheet(
                                 .background(VeloxColors.ObsidianCard)
                                 .border(
                                     1.dp,
-                                    if (res.supportsRanges || res.isHlsStream) VeloxColors.EmeraldSuccess.copy(alpha = 0.4f) else VeloxColors.HairlineBorder,
+                                    when {
+                                        lowSpace -> VeloxColors.CoralError.copy(alpha = 0.6f)
+                                        res.supportsRanges || res.isHlsStream -> VeloxColors.EmeraldSuccess.copy(alpha = 0.4f)
+                                        else -> VeloxColors.HairlineBorder
+                                    },
                                     RoundedCornerShape(18.dp)
                                 )
                                 .padding(14.dp)
@@ -311,7 +355,7 @@ fun AddDownloadSheet(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = when {
-                                        res.isHlsStream -> "HLS stream ready (parallel segments)"
+                                        res.isHlsStream -> "HLS stream ready (parallel)"
                                         res.supportsRanges -> stringResource(R.string.add_range_ready)
                                         else -> stringResource(R.string.add_single_stream)
                                     },
@@ -326,16 +370,20 @@ fun AddDownloadSheet(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = VeloxColors.TextSecondary
                             )
+                            if (lowSpace) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Not enough free storage (${FormatUtils.formatBytes(availableStorageBytes)} left)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VeloxColors.CoralError
+                                )
+                            }
                         }
                     }
                 }
                 is ProbeUiState.Error -> {
                     Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = probeState.message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = VeloxColors.CoralError
-                    )
+                    Text(probeState.message, style = MaterialTheme.typography.bodySmall, color = VeloxColors.CoralError)
                 }
                 else -> Unit
             }
@@ -362,11 +410,7 @@ fun AddDownloadSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = stringResource(R.string.add_threads_label),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = VeloxColors.TextPrimary
-                )
+                Text(stringResource(R.string.add_threads_label), style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
                 Text(
                     text = "$segments connection${if (segments == 1) "" else "s"}",
                     style = MaterialTheme.typography.labelMedium,
@@ -388,7 +432,6 @@ fun AddDownloadSheet(
                 modifier = Modifier.testTag("add_threads_slider")
             )
 
-            // Advanced Headers, Cookies & Checksum
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -398,11 +441,7 @@ fun AddDownloadSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = stringResource(R.string.add_advanced_options),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = VeloxColors.TextSecondary
-                )
+                Text(stringResource(R.string.add_advanced_options), style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextSecondary)
                 Icon(
                     imageVector = if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                     contentDescription = null,
@@ -412,11 +451,7 @@ fun AddDownloadSheet(
 
             AnimatedVisibility(visible = showAdvanced) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = stringResource(R.string.add_user_agent_label),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = VeloxColors.TextTertiary
-                    )
+                    Text(stringResource(R.string.add_user_agent_label), style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -427,19 +462,11 @@ fun AddDownloadSheet(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(if (isSelected) VeloxColors.CyanContainer else VeloxColors.ObsidianCard)
-                                    .border(
-                                        1.dp,
-                                        if (isSelected) VeloxColors.CyanPrimary else VeloxColors.HairlineBorder,
-                                        RoundedCornerShape(14.dp)
-                                    )
+                                    .border(1.dp, if (isSelected) VeloxColors.CyanPrimary else VeloxColors.HairlineBorder, RoundedCornerShape(14.dp))
                                     .clickable { selectedUa = preset }
                                     .padding(horizontal = 12.dp, vertical = 8.dp)
                             ) {
-                                Text(
-                                    text = preset.label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (isSelected) VeloxColors.CyanPrimary else VeloxColors.TextSecondary
-                                )
+                                Text(preset.label, style = MaterialTheme.typography.labelSmall, color = if (isSelected) VeloxColors.CyanPrimary else VeloxColors.TextSecondary)
                             }
                         }
                     }
@@ -480,7 +507,6 @@ fun AddDownloadSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Secondary one-tap option to open entered link in Browser when direct link isn't available
             if (parsedEntries.size == 1 && probeState !is ProbeUiState.Success) {
                 OutlinedButton(
                     onClick = { onOpenInBrowser(parsedEntries.first().url) },
@@ -491,12 +517,7 @@ fun AddDownloadSheet(
                         .height(48.dp)
                         .testTag("add_open_browser_direct_button")
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Language,
-                        contentDescription = null,
-                        tint = VeloxColors.TextSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    Icon(Icons.Rounded.Language, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(stringResource(R.string.add_open_in_browser), color = VeloxColors.TextPrimary)
                 }
@@ -505,15 +526,7 @@ fun AddDownloadSheet(
 
             Button(
                 onClick = {
-                    onSubmit(
-                        urlText,
-                        fileNameText,
-                        segments,
-                        selectedUa.value,
-                        refererText,
-                        cookieText,
-                        checksumText
-                    )
+                    onSubmit(urlText, fileNameText, segments, selectedUa.value, refererText, cookieText, checksumText)
                 },
                 enabled = parsedEntries.isNotEmpty(),
                 shape = RoundedCornerShape(20.dp),
@@ -528,11 +541,7 @@ fun AddDownloadSheet(
                     .height(54.dp)
                     .testTag("add_start_download_button")
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Bolt,
-                    contentDescription = null,
-                    modifier = Modifier.size(20.dp)
-                )
+                Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = if (parsedEntries.size > 1) {

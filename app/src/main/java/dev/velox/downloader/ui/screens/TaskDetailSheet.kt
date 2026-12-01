@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,8 +21,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FileOpen
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -40,6 +41,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -79,6 +82,8 @@ fun TaskDetailSheet(
     onPause: () -> Unit,
     onResume: () -> Unit,
     onRetry: () -> Unit,
+    onUpdateUrl: (String) -> Unit,
+    onRename: (String) -> Unit,
     onVerifySha256: () -> Unit,
     onDelete: (deleteFileFromDisk: Boolean) -> Unit,
     onDismiss: () -> Unit
@@ -88,6 +93,8 @@ fun TaskDetailSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var deleteLocalFile by remember { mutableStateOf(true) }
+    var showRefreshUrlDialog by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
 
     val downloaded = liveMetrics?.downloadedBytes ?: task.downloadedBytes
     val total = liveMetrics?.totalBytes?.takeIf { it > 0L } ?: task.totalBytes
@@ -125,10 +132,7 @@ fun TaskDetailSheet(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             // Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 CategoryIconBadge(category = task.category)
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -140,13 +144,10 @@ fun TaskDetailSheet(
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         StatusPill(status = task.status)
                         Text(
-                            text = if (task.supportsRanges) "Multi-Segment" else "Single Stream",
+                            text = if (task.isHlsStream) "HLS Stream" else if (task.supportsRanges) "Multi-Segment" else "Single Stream",
                             style = MaterialTheme.typography.labelSmall,
                             color = VeloxColors.TextSecondary
                         )
@@ -154,89 +155,49 @@ fun TaskDetailSheet(
                 }
             }
 
-            // Live Throughput Chart
             if (speedHistory.isNotEmpty() || task.status == DownloadStatus.DOWNLOADING) {
-                SpeedSparklineChart(
-                    samples = speedHistory,
-                    modifier = Modifier.height(108.dp)
-                )
+                SpeedSparklineChart(samples = speedHistory, modifier = Modifier.height(104.dp))
             }
 
-            // 3-Column Metrics Strip
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            // 3-Column Metrics
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 MetricTile(
                     label = "Speed",
-                    value = if (task.status == DownloadStatus.DOWNLOADING) {
-                        FormatUtils.formatSpeed(speed)
-                    } else {
-                        "Peak ${FormatUtils.formatSpeed(task.peakSpeedBytesPerSec)}"
-                    },
+                    value = if (task.status == DownloadStatus.DOWNLOADING) FormatUtils.formatSpeed(speed)
+                    else "Peak ${FormatUtils.formatSpeed(task.peakSpeedBytesPerSec)}",
                     accent = task.status == DownloadStatus.DOWNLOADING,
                     modifier = Modifier.weight(1f)
                 )
                 MetricTile(
-                    label = "Transferred",
+                    label = "Downloaded",
                     value = FormatUtils.formatBytes(downloaded),
                     accent = false,
                     modifier = Modifier.weight(1f)
                 )
                 MetricTile(
-                    label = if (task.status == DownloadStatus.DOWNLOADING) "ETA" else "Total Size",
-                    value = if (task.status == DownloadStatus.DOWNLOADING) {
-                        FormatUtils.formatEta(eta)
-                    } else {
-                        FormatUtils.formatBytes(total)
-                    },
+                    label = if (task.status == DownloadStatus.DOWNLOADING) "ETA" else "Size",
+                    value = if (task.status == DownloadStatus.DOWNLOADING) FormatUtils.formatEta(eta) else FormatUtils.formatBytes(total),
                     accent = false,
                     modifier = Modifier.weight(1f)
                 )
             }
 
-            // Full Segment Progress Map
-            OneUiSurfaceCard(
-                containerColor = VeloxColors.ObsidianCard,
-                cornerRadius = 20.dp
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = stringResource(R.string.detail_segments_title),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = VeloxColors.TextPrimary
-                        )
+            // Segment Map
+            OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, cornerRadius = 20.dp) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(stringResource(R.string.detail_segments_title), style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
                         Text(
                             text = "${segments.size.coerceAtLeast(1)} range${if (segments.size <= 1) "" else "s"} • ${FormatUtils.formatPercent(downloaded, total)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = VeloxColors.CyanPrimary
                         )
                     }
-
-                    SegmentProgressStrip(
-                        totalBytes = total,
-                        downloadedBytes = downloaded,
-                        status = task.status,
-                        segments = segments,
-                        height = 10.dp
-                    )
-
+                    SegmentProgressStrip(totalBytes = total, downloadedBytes = downloaded, status = task.status, segments = segments, height = 10.dp)
                     if (segments.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            segments.take(12).forEach { seg ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            segments.take(10).forEach { seg ->
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text(
                                         text = "#${seg.segmentIndex + 1}  ${FormatUtils.formatBytes(seg.startByte)}–${FormatUtils.formatBytes(seg.endByte)}",
                                         style = MaterialTheme.typography.labelSmall,
@@ -254,28 +215,17 @@ fun TaskDetailSheet(
                 }
             }
 
-            // File Info & SHA-256 Verification
-            OneUiSurfaceCard(
-                containerColor = VeloxColors.ObsidianCard,
-                cornerRadius = 20.dp
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = stringResource(R.string.detail_file_info_title),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = VeloxColors.TextPrimary
-                    )
-
+            // File Info & SHA-256
+            OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, cornerRadius = 20.dp) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.detail_file_info_title), style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
                     InfoLine(label = "URL", value = task.url)
                     InfoLine(label = "MIME", value = task.mimeType)
                     if (task.mediaStoreUri.isNotBlank()) {
-                        InfoLine(label = "Exported", value = "Downloads/Velox/${task.fileName}")
+                        InfoLine(label = "Exported", value = "Downloads/DownloadText/${task.fileName}")
                     }
                     if (task.errorMessage.isNotBlank()) {
-                        InfoLine(label = "Last Error", value = task.errorMessage, isError = true)
+                        InfoLine(label = "Notice", value = task.errorMessage, isError = task.status == DownloadStatus.FAILED)
                     }
 
                     if (task.status == DownloadStatus.COMPLETED) {
@@ -284,7 +234,6 @@ fun TaskDetailSheet(
                             val expected = task.expectedChecksum.trim().lowercase()
                             val matched = expected.isNotEmpty() && expected == task.computedSha256.lowercase()
                             val mismatched = expected.isNotEmpty() && expected != task.computedSha256.lowercase()
-
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -320,12 +269,7 @@ fun TaskDetailSheet(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = VeloxColors.TextPrimary
                                     )
-                                    Text(
-                                        text = task.computedSha256,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = VeloxColors.TextSecondary,
-                                        maxLines = 2
-                                    )
+                                    Text(task.computedSha256, style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextSecondary, maxLines = 2)
                                 }
                             }
                         } else {
@@ -340,20 +284,11 @@ fun TaskDetailSheet(
                                     .testTag("detail_verify_sha256_button")
                             ) {
                                 if (isHashing) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = VeloxColors.CyanPrimary
-                                    )
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.CyanPrimary)
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(stringResource(R.string.detail_verifying_hash), color = VeloxColors.CyanPrimary)
                                 } else {
-                                    Icon(
-                                        imageVector = Icons.Rounded.VerifiedUser,
-                                        contentDescription = null,
-                                        tint = VeloxColors.CyanPrimary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                                    Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(stringResource(R.string.detail_verify_hash), color = VeloxColors.TextPrimary)
                                 }
@@ -363,24 +298,15 @@ fun TaskDetailSheet(
                 }
             }
 
-            // Primary Actions Row
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            // Primary Action Row
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 when (task.status) {
                     DownloadStatus.DOWNLOADING, DownloadStatus.PROBING, DownloadStatus.QUEUED -> {
                         Button(
                             onClick = onPause,
                             shape = RoundedCornerShape(18.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = VeloxColors.AmberPaused,
-                                contentColor = VeloxColors.PitchBlack
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(52.dp)
-                                .testTag("detail_pause_button")
+                            colors = ButtonDefaults.buttonColors(containerColor = VeloxColors.AmberPaused, contentColor = VeloxColors.PitchBlack),
+                            modifier = Modifier.weight(1f).height(52.dp).testTag("detail_pause_button")
                         ) {
                             Icon(Icons.Rounded.Pause, contentDescription = null)
                             Spacer(modifier = Modifier.width(6.dp))
@@ -391,14 +317,8 @@ fun TaskDetailSheet(
                         Button(
                             onClick = onResume,
                             shape = RoundedCornerShape(18.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = VeloxColors.CyanPrimary,
-                                contentColor = VeloxColors.PitchBlack
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(52.dp)
-                                .testTag("detail_resume_button")
+                            colors = ButtonDefaults.buttonColors(containerColor = VeloxColors.CyanPrimary, contentColor = VeloxColors.PitchBlack),
+                            modifier = Modifier.weight(1f).height(52.dp).testTag("detail_resume_button")
                         ) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                             Spacer(modifier = Modifier.width(6.dp))
@@ -409,14 +329,8 @@ fun TaskDetailSheet(
                         Button(
                             onClick = onRetry,
                             shape = RoundedCornerShape(18.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = VeloxColors.CyanPrimary,
-                                contentColor = VeloxColors.PitchBlack
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(52.dp)
-                                .testTag("detail_retry_button")
+                            colors = ButtonDefaults.buttonColors(containerColor = VeloxColors.CyanPrimary, contentColor = VeloxColors.PitchBlack),
+                            modifier = Modifier.weight(1f).height(52.dp).testTag("detail_retry_button")
                         ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = null)
                             Spacer(modifier = Modifier.width(6.dp))
@@ -427,14 +341,8 @@ fun TaskDetailSheet(
                         Button(
                             onClick = { FormatUtils.openDownloadedFile(context, task) },
                             shape = RoundedCornerShape(18.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = VeloxColors.EmeraldSuccess,
-                                contentColor = VeloxColors.PitchBlack
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(52.dp)
-                                .testTag("detail_open_file_button")
+                            colors = ButtonDefaults.buttonColors(containerColor = VeloxColors.EmeraldSuccess, contentColor = VeloxColors.PitchBlack),
+                            modifier = Modifier.weight(1f).height(52.dp).testTag("detail_open_file_button")
                         ) {
                             Icon(Icons.Rounded.FileOpen, contentDescription = null)
                             Spacer(modifier = Modifier.width(6.dp))
@@ -444,10 +352,7 @@ fun TaskDetailSheet(
                             onClick = { FormatUtils.shareDownloadedFile(context, task) },
                             shape = RoundedCornerShape(18.dp),
                             border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(52.dp)
-                                .testTag("detail_share_file_button")
+                            modifier = Modifier.weight(1f).height(52.dp).testTag("detail_share_file_button")
                         ) {
                             Icon(Icons.Rounded.Share, contentDescription = null, tint = VeloxColors.TextPrimary)
                             Spacer(modifier = Modifier.width(6.dp))
@@ -457,26 +362,43 @@ fun TaskDetailSheet(
                 }
             }
 
-            // Secondary Actions Row: Copy URL & Delete
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            // Utilities Row: Update Expired Link & Rename (when not actively running)
+            if (!task.status.isActive) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (task.status != DownloadStatus.COMPLETED) {
+                        OutlinedButton(
+                            onClick = { showRefreshUrlDialog = true },
+                            shape = RoundedCornerShape(18.dp),
+                            border = BorderStroke(1.dp, VeloxColors.CyanPrimary.copy(alpha = 0.45f)),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("detail_refresh_url_button")
+                        ) {
+                            Icon(Icons.Rounded.Link, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.detail_refresh_url), color = VeloxColors.CyanPrimary)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { showRenameDialog = true },
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                        modifier = Modifier.weight(1f).height(48.dp).testTag("detail_rename_button")
+                    ) {
+                        Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.detail_rename_file), color = VeloxColors.TextPrimary)
+                    }
+                }
+            }
+
+            // Copy URL & Delete
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(
                     onClick = { FormatUtils.copyToClipboard(context, "Download URL", task.url) },
                     shape = RoundedCornerShape(18.dp),
                     border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("detail_copy_url_button")
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("detail_copy_url_button")
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = null,
-                        tint = VeloxColors.TextSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(stringResource(R.string.detail_copy_url), color = VeloxColors.TextPrimary)
                 }
@@ -485,22 +407,100 @@ fun TaskDetailSheet(
                     onClick = { showDeleteConfirm = true },
                     shape = RoundedCornerShape(18.dp),
                     border = BorderStroke(1.dp, VeloxColors.CoralError.copy(alpha = 0.45f)),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("detail_delete_button")
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("detail_delete_button")
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Delete,
-                        contentDescription = null,
-                        tint = VeloxColors.CoralError,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    Icon(Icons.Rounded.Delete, contentDescription = null, tint = VeloxColors.CoralError, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(stringResource(R.string.detail_delete_task), color = VeloxColors.CoralError)
                 }
             }
         }
+    }
+
+    if (showRefreshUrlDialog) {
+        var newUrl by remember { mutableStateOf(task.url) }
+        AlertDialog(
+            onDismissRequest = { showRefreshUrlDialog = false },
+            containerColor = VeloxColors.ObsidianElevated,
+            title = { Text("Update Expired Link", color = VeloxColors.TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Paste a fresh link for the same file to resume right from the last saved byte.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = newUrl,
+                        onValueChange = { newUrl = it },
+                        singleLine = false,
+                        maxLines = 4,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = VeloxColors.CyanPrimary,
+                            unfocusedBorderColor = VeloxColors.HairlineBorder,
+                            focusedTextColor = VeloxColors.TextPrimary,
+                            unfocusedTextColor = VeloxColors.TextPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showRefreshUrlDialog = false
+                        onUpdateUrl(newUrl)
+                    }
+                ) {
+                    Text("Update & Resume", color = VeloxColors.CyanPrimary, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRefreshUrlDialog = false }) {
+                    Text("Cancel", color = VeloxColors.TextSecondary)
+                }
+            }
+        )
+    }
+
+    if (showRenameDialog) {
+        var newName by remember { mutableStateOf(task.fileName) }
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            containerColor = VeloxColors.ObsidianElevated,
+            title = { Text("Rename File", color = VeloxColors.TextPrimary) },
+            text = {
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = VeloxColors.CyanPrimary,
+                        unfocusedBorderColor = VeloxColors.HairlineBorder,
+                        focusedTextColor = VeloxColors.TextPrimary,
+                        unfocusedTextColor = VeloxColors.TextPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showRenameDialog = false
+                        onRename(newName)
+                    }
+                ) {
+                    Text("Rename", color = VeloxColors.CyanPrimary, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) {
+                    Text("Cancel", color = VeloxColors.TextSecondary)
+                }
+            }
+        )
     }
 
     if (showDeleteConfirm) {
@@ -512,7 +512,7 @@ fun TaskDetailSheet(
             title = { Text(stringResource(R.string.detail_delete_confirm_title)) },
             text = {
                 Column {
-                    Text("Remove \"${task.fileName}\" from Velox?")
+                    Text("Remove \"${task.fileName}\" from Download Text?")
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -525,17 +525,10 @@ fun TaskDetailSheet(
                         Checkbox(
                             checked = deleteLocalFile,
                             onCheckedChange = { deleteLocalFile = it },
-                            colors = CheckboxDefaults.colors(
-                                checkedColor = VeloxColors.CoralError,
-                                uncheckedColor = VeloxColors.TextSecondary
-                            )
+                            colors = CheckboxDefaults.colors(checkedColor = VeloxColors.CoralError, uncheckedColor = VeloxColors.TextSecondary)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = stringResource(R.string.detail_delete_also_file),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = VeloxColors.TextPrimary
-                        )
+                        Text(stringResource(R.string.detail_delete_also_file), style = MaterialTheme.typography.bodyMedium, color = VeloxColors.TextPrimary)
                     }
                 }
             },
@@ -560,12 +553,7 @@ fun TaskDetailSheet(
 }
 
 @Composable
-private fun MetricTile(
-    label: String,
-    value: String,
-    accent: Boolean,
-    modifier: Modifier = Modifier
-) {
+private fun MetricTile(label: String, value: String, accent: Boolean, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
@@ -573,11 +561,7 @@ private fun MetricTile(
             .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(18.dp))
             .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = VeloxColors.TextTertiary
-        )
+        Text(label, style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
         Spacer(modifier = Modifier.height(4.dp))
         Text(
             text = value,
@@ -590,17 +574,9 @@ private fun MetricTile(
 }
 
 @Composable
-private fun InfoLine(
-    label: String,
-    value: String,
-    isError: Boolean = false
-) {
+private fun InfoLine(label: String, value: String, isError: Boolean = false) {
     Column {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = VeloxColors.TextTertiary
-        )
+        Text(label, style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
         Text(
             text = value,
             style = MaterialTheme.typography.bodySmall,

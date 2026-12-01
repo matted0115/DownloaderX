@@ -3,26 +3,20 @@ package dev.velox.downloader.engine
 import android.util.Base64
 import dev.velox.downloader.data.model.CategoryClassifier
 import dev.velox.downloader.data.model.SniffedResource
+import java.net.URI
 
 /**
- * Inspects network URLs, pop-up redirects, and data: URIs inside the built-in Browser
- * to detect downloadable media, archives, APKs, documents, and streams of every format
- * while ignoring UI script/style/analytics noise.
+ * Sniffs downloadable media, streams, archives, APKs, and documents inside the built-in browser,
+ * decodes embedded data: URIs, and blocks common ad/tracker hostnames for faster browsing.
  */
 object WebDownloadSniffer {
 
     private val downloadableExtensions = setOf(
-        // Video & streams
         "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "3gp", "m3u8", "mpd", "ts", "m2ts", "ogv",
-        // Audio
         "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "wma", "alac", "aiff",
-        // Archives & disk images
         "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "iso", "img", "tgz", "tbz2", "cbz", "cbr", "obb",
-        // Apps & binaries
         "apk", "apks", "apkm", "xapk", "aab", "exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage", "jar", "bin", "ipa",
-        // Documents & books
         "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub", "mobi", "azw3", "djvu", "rtf", "csv", "txt",
-        // High-value assets
         "psd", "ai", "blend", "stl", "obj", "torrent"
     )
 
@@ -31,10 +25,44 @@ object WebDownloadSniffer {
         "ico", "svg", "html", "htm", "php", "asp", "aspx", "jsp", "json"
     )
 
+    private val blockedAdHosts = setOf(
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "adservice.google.com",
+        "pagead2.googlesyndication.com",
+        "ads.pubmatic.com",
+        "adnxs.com",
+        "criteo.com",
+        "outbrain.com",
+        "taboola.com",
+        "scorecardresearch.com",
+        "quantserve.com",
+        "popads.net",
+        "popcash.net",
+        "propellerads.com",
+        "exoclick.com",
+        "juicyads.com",
+        "trafficjunky.net",
+        "amazon-adsystem.com",
+        "moatads.com",
+        "rubiconproject.com",
+        "openx.net"
+    )
+
     private val noiseKeywords = listOf(
         "google-analytics", "doubleclick", "googletagmanager", "googlesyndication",
         "facebook.com/tr", "analytics.", "/pixel", "/beacon", "/ads/", "adservice."
     )
+
+    fun isAdOrTrackerRequest(url: String): Boolean {
+        val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
+        return blockedAdHosts.any { blocked ->
+            host == blocked || host.endsWith(".$blocked")
+        }
+    }
 
     fun sniffRequestUrl(
         url: String,
@@ -50,18 +78,17 @@ object WebDownloadSniffer {
         val ext = pathOnly.substringAfterLast('/', "").substringAfterLast('.', "")
         if (ext in ignoredExtensions) return null
 
-        val isHls = ext == "m3u8" || lower.contains(".m3u8?") || lower.contains("/hls/") && lower.contains("playlist")
+        val isHls = ext == "m3u8" || lower.contains(".m3u8?") || (lower.contains("/hls/") && lower.contains("playlist"))
         val isDash = ext == "mpd" || lower.contains(".mpd?")
         val hasDownloadHint = lower.contains("response-content-disposition=attachment") ||
             lower.contains("download=1") ||
             lower.contains("dl=1") ||
-            lower.contains("/download/") && ext.isNotEmpty()
+            (lower.contains("/download/") && ext.isNotEmpty())
 
         if (ext !in downloadableExtensions && !isHls && !isDash && !hasDownloadHint) {
             return null
         }
 
-        // Ignore tiny individual HLS .ts chunks when the .m3u8 playlist is what should be downloaded
         if (ext == "ts" && (lower.contains("seg") || lower.contains("chunk") || lower.contains("frag"))) {
             return null
         }
@@ -119,9 +146,6 @@ object WebDownloadSniffer {
         )
     }
 
-    /**
-     * Safely decodes a `data:<mime>;base64,<payload>` URI into bytes and a sanitized file name.
-     */
     fun decodeDataUri(dataUri: String, suggestedName: String? = null): Triple<String, String, ByteArray>? {
         if (!dataUri.startsWith("data:", ignoreCase = true)) return null
         val commaIdx = dataUri.indexOf(',')

@@ -1,18 +1,20 @@
-name: Build Velox APK (Android 15+ arm64-v8a)
+name: Build Download Text APK (Android 15+ arm64-v8a)
 
 on:
   push:
-    branches:
-      - main
-      - master
     tags:
       - "v*"
+    branches:
+      - "**"
   workflow_dispatch:
     inputs:
       version_name:
-        description: "Release version name (e.g. 1.0.2). Leave empty to auto-generate."
+        description: "Release version name (e.g. 2.0.1). Leave empty to auto-generate."
         required: false
         default: ""
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 permissions:
   contents: write
@@ -24,24 +26,32 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android 15/16 SDK Platform & Build Tools
+      - name: Configure Android 15/16 SDK Platform & Build Tools
+        shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Set up Gradle 9.3.1
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: "9.3.1"
 
@@ -52,7 +62,7 @@ jobs:
         run: |
           if [ -n "$CUSTOM_KEYSTORE_B64" ]; then
             echo "$CUSTOM_KEYSTORE_B64" | base64 --decode > debug.keystore
-            echo "Restored persistent release keystore from GitHub Secrets."
+            echo "Restored persistent signing keystore from GitHub Secrets."
           elif [ -f "debug.keystore.base64" ]; then
             base64 --decode debug.keystore.base64 > debug.keystore
             echo "Restored consistent repository keystore for seamless in-place updates."
@@ -67,19 +77,19 @@ jobs:
         env:
           INPUT_VERSION_NAME: ${{ github.event.inputs.version_name }}
         run: |
-          # Base 100 + github.run_number guarantees every build has a strictly higher versionCode
-          # so Android updates the installed APK in-place without requiring uninstall.
-          VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          # Base 200 + github.run_number guarantees every build has a strictly higher versionCode
+          # than any previous release so Android updates in-place without uninstalling.
+          VERSION_CODE=$((200 + GITHUB_RUN_NUMBER))
           if [ -n "$INPUT_VERSION_NAME" ]; then
             VERSION_NAME="$INPUT_VERSION_NAME"
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION_NAME="${GITHUB_REF#refs/tags/v}"
           else
-            VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
+            VERSION_NAME="2.0.${GITHUB_RUN_NUMBER}"
           fi
           echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Building Velox v${VERSION_NAME} (versionCode=${VERSION_CODE})"
+          echo "Building Download Text v${VERSION_NAME} (versionCode=${VERSION_CODE})"
 
       - name: Build signed Release APK (Android 15+, arm64-v8a, English-only)
         run: |
@@ -88,26 +98,33 @@ jobs:
             -PveloxVersionName=${{ steps.version.outputs.name }} \
             --no-daemon
 
-      - name: Prepare versioned APK output
+      - name: Prepare Download Text APK output
         id: apk
         shell: bash
         run: |
           SRC_APK="app/build/outputs/apk/release/app-release.apk"
-          OUT_NAME="Velox-v${{ steps.version.outputs.name }}-arm64-v8a-android15.apk"
+          OUT_NAME="download-text.apk"
           cp "$SRC_APK" "$OUT_NAME"
           echo "path=${OUT_NAME}" >> "$GITHUB_OUTPUT"
           ls -lh "$OUT_NAME"
 
-      - name: Upload APK as GitHub Actions Artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload Download Text APK as GitHub Actions Artifact
+        uses: actions/upload-artifact@v6
         with:
-          name: Velox-v${{ steps.version.outputs.name }}-arm64-v8a
+          name: download-text-v${{ steps.version.outputs.name }}-arm64-v8a-android15
           path: ${{ steps.apk.outputs.path }}
           retention-days: 90
 
       - name: Publish GitHub Release (on v* tag pushes)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: ${{ steps.apk.outputs.path }}
-          generate_release_notes: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${{ steps.apk.outputs.path }}" --clobber
+          else
+            gh release create "$TAG" "${{ steps.apk.outputs.path }}" \
+              --title "Download Text ${TAG}" \
+              --generate-notes
+          fi

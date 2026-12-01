@@ -4,15 +4,23 @@ import dev.velox.downloader.data.model.ParsedLinkEntry
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 
+/**
+ * Smart text & batch link extractor:
+ * - Extracts HTTP/HTTPS URLs from raw arbitrary text, chat messages, articles, or .txt files
+ * - Supports numeric range expansion (`https://host/file_[01-05].zip`)
+ * - Supports optional indented `out=` and `checksum=` directives after any URL line
+ */
 object UrlParser {
 
     private val rangePattern = Regex("""\[(\d+)-(\d+)]""")
+    private val inlineUrlPattern = Regex("""https?://[^\s<>"{}|\\^`']+""", RegexOption.IGNORE_CASE)
     private val filenameStarPattern = Regex("""filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)""")
     private val filenameQuotedPattern = Regex("""filename\s*=\s*"([^"]+)"""")
     private val filenameBarePattern = Regex("""filename\s*=\s*([^;\r\n]+)""")
 
     fun parseBatchInput(rawInput: String): List<ParsedLinkEntry> {
         val entries = mutableListOf<ParsedLinkEntry>()
+        val seenUrls = LinkedHashSet<String>()
         val lines = rawInput.lines()
         var currentIndex = -1
 
@@ -20,6 +28,7 @@ object UrlParser {
             val trimmed = rawLine.trim()
             if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
 
+            // Indented metadata directives (aria2-style `  out=name.zip` or `  checksum=sha-256=...`)
             if ((rawLine.startsWith(" ") || rawLine.startsWith("\t")) && currentIndex >= 0) {
                 val eqIndex = trimmed.indexOf('=')
                 if (eqIndex > 0) {
@@ -39,20 +48,58 @@ object UrlParser {
                 }
             }
 
-            if (isSupportedHttpUrl(trimmed)) {
-                val expanded = expandUrlRange(trimmed)
-                for (url in expanded) {
-                    entries.add(ParsedLinkEntry(url = url))
-                    currentIndex = entries.lastIndex
+            // Tab-separated export format support (`Name\tURL\tSize`)
+            if (trimmed.contains('\t')) {
+                val parts = trimmed.split('\t')
+                val urlPart = parts.firstOrNull { isSupportedHttpUrl(it.trim()) }?.trim()
+                if (urlPart != null) {
+                    val explicitName = parts.firstOrNull()?.trim().orEmpty().takeIf {
+                        it.isNotBlank() && !isSupportedHttpUrl(it) && !it.equals("Name", ignoreCase = true)
+                    }.orEmpty()
+                    for (expanded in expandUrlRange(urlPart)) {
+                        if (seenUrls.add(expanded)) {
+                            entries.add(
+                                ParsedLinkEntry(
+                                    url = expanded,
+                                    explicitFileName = if (explicitName.isNotBlank()) sanitizeFileName(explicitName) else ""
+                                )
+                            )
+                            currentIndex = entries.lastIndex
+                        }
+                    }
+                    continue
+                }
+            }
+
+            // Extract every HTTP/HTTPS URL embedded anywhere inside the line
+            val matches = inlineUrlPattern.findAll(trimmed)
+            for (match in matches) {
+                val cleaned = cleanExtractedUrl(match.value)
+                if (isSupportedHttpUrl(cleaned)) {
+                    for (expanded in expandUrlRange(cleaned)) {
+                        if (seenUrls.add(expanded)) {
+                            entries.add(ParsedLinkEntry(url = expanded))
+                            currentIndex = entries.lastIndex
+                        }
+                    }
                 }
             }
         }
         return entries
     }
 
+    fun extractFirstUrl(rawText: String?): String? {
+        if (rawText.isNullOrBlank()) return null
+        return parseBatchInput(rawText).firstOrNull()?.url
+    }
+
     fun isSupportedHttpUrl(candidate: String): Boolean {
-        val lower = candidate.trim().lowercase()
-        return (lower.startsWith("http://") || lower.startsWith("https://")) && candidate.length > 10
+        val trimmed = candidate.trim()
+        val lower = trimmed.lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+        val afterScheme = trimmed.substringAfter("://")
+        val host = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+        return host.length >= 3 && (host.contains('.') || host.startsWith("localhost"))
     }
 
     fun expandUrlRange(url: String, maxExpansion: Int = 100): List<String> {
@@ -116,7 +163,22 @@ object UrlParser {
             .replace(Regex("""[<>:"|?*\u0000-\u001F]"""), "_")
             .trim()
             .trim('.')
-        return if (cleaned.isEmpty()) "velox_file_${System.currentTimeMillis() % 100000}" else cleaned.take(180)
+        return if (cleaned.isEmpty()) "download_${System.currentTimeMillis() % 100000}" else cleaned.take(180)
+    }
+
+    private fun cleanExtractedUrl(raw: String): String {
+        var result = raw.trim()
+        while (result.isNotEmpty()) {
+            val last = result.last()
+            val shouldStrip = when (last) {
+                '.', ',', ';', ':', '!', '?' -> true
+                ')' -> result.count { it == ')' } > result.count { it == '(' }
+                ']' -> result.count { it == ']' } > result.count { it == '[' }
+                else -> false
+            }
+            if (shouldStrip) result = result.dropLast(1) else break
+        }
+        return result
     }
 
     private fun safeUrlDecode(input: String): String {

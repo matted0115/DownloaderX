@@ -80,6 +80,15 @@ object FormatUtils {
         return sb.toString()
     }
 
+    fun readTextFromUri(context: Context, uri: Uri, maxBytes: Int = 2 * 1024 * 1024): String? {
+        return runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val bytes = input.readNBytes(maxBytes)
+                String(bytes, Charsets.UTF_8)
+            }
+        }.getOrNull()
+    }
+
     fun copyToClipboard(context: Context, label: String, text: String) {
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
@@ -125,14 +134,14 @@ object FormatUtils {
         val exportText = buildExportText(tasks)
         return runCatching {
             val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-            val file = File(exportDir, "velox_links_${System.currentTimeMillis()}.txt")
+            val file = File(exportDir, "download_text_links_${System.currentTimeMillis()}.txt")
             file.writeText(exportText, Charsets.UTF_8)
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_TEXT, exportText)
-                putExtra(Intent.EXTRA_SUBJECT, "Velox Exported Links (${tasks.size})")
+                putExtra(Intent.EXTRA_SUBJECT, "Download Text Links (${tasks.size})")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(Intent.createChooser(intent, "Export Download Links"))

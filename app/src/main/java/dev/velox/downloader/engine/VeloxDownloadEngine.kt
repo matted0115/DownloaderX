@@ -1,14 +1,14 @@
 package dev.velox.downloader.engine
 
-import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
-import android.os.Environment
-import android.provider.MediaStore
+import android.os.BatteryManager
 import dev.velox.downloader.data.db.VeloxDao
 import dev.velox.downloader.data.model.CategoryClassifier
-import dev.velox.downloader.data.model.DownloadSegmentEntity
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.DownloadTaskEntity
 import dev.velox.downloader.data.model.ProbeResult
@@ -20,9 +20,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,30 +30,25 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
-import java.io.FileInputStream
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Intelligent Maximum-Throughput Multi-Segment Download Engine for Android 15 arm64-v8a:
- * - Adaptive segment planner (1..24 parallel connections scaled intelligently by file size)
- * - FastDnsCache with multi-IP CDN edge rotation across parallel workers
- * - 512 KB TCP receive window (HighThroughputSocketFactory) + HTTP/2 & keep-alive pool
- * - ETA-guided dynamic work-stealing (bisects slowest segment down to 128 KB tail)
- * - Automatic slow-socket stall rescue (recycles sockets stalled > 6s without losing a byte)
- * - Full Cookie, Referer, User-Agent propagation + HLS (.m3u8) parallel downloader + blob/data import
+ * Modular, battery-safe Multi-Segment Download Engine for Android 15+ arm64-v8a:
+ * - Zero-idle demand-driven telemetry loop (0 CPU wakeups & 0 UI recompositions when idle)
+ * - Live ConnectivityManager.NetworkCallback for Wi-Fi-only auto-pause & auto-resume
+ * - Low-battery guard (<15% unplugged) + StatFs free-space pre-flight validation
+ * - Instant OkHttp socket cancellation on Pause / Delete
+ * - Expired URL refresh without losing downloaded segments
  */
 class VeloxDownloadEngine(
     private val context: Context,
@@ -65,6 +57,9 @@ class VeloxDownloadEngine(
 ) {
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val schedulerMutex = Mutex()
+    private val telemetryMutex = Mutex()
+
+    private val storage = StorageHelper(context)
     private val limiter = TokenBucketLimiter()
     private val speedTracker = SpeedTracker(historyCapacity = 36)
     private val fastDns = FastDnsCache(ttlMs = 60_000L)
@@ -78,7 +73,7 @@ class VeloxDownloadEngine(
         )
         .dns(fastDns)
         .socketFactory(HighThroughputSocketFactory(receiveBufferBytes = 512 * 1024))
-        .connectionPool(ConnectionPool(48, 5, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(32, 3, TimeUnit.MINUTES))
         .connectTimeout(18, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
@@ -88,41 +83,31 @@ class VeloxDownloadEngine(
         .build()
 
     private val hlsDownloader = HlsDownloader(okHttpClient, limiter)
-
-    private class MutableSegmentRuntime(
-        val id: Long,
-        val index: Int,
-        val startByte: Long,
-        initialEndByte: Long,
-        initialCurrentByte: Long,
-        initialActive: Boolean
-    ) {
-        val endByte = AtomicLong(initialEndByte)
-        val currentByte = AtomicLong(initialCurrentByte)
-        val active = AtomicBoolean(initialActive)
-        val done = AtomicBoolean(false)
-        val lastProgressMs = AtomicLong(System.currentTimeMillis())
-        val recentBytesPerSec = AtomicLong(1L)
-
-        fun remainingBytes(): Long = (endByte.get() - currentByte.get() + 1L).coerceAtLeast(0L)
-        fun downloadedBytes(): Long = (currentByte.get() - startByte).coerceAtLeast(0L)
-
-        /** Higher score = slower / longer ETA -> prime target for work-stealing bisection */
-        fun estimatedRemainingMillis(): Long {
-            val rem = remainingBytes()
-            val spd = recentBytesPerSec.get().coerceAtLeast(16_384L)
-            return (rem * 1000L) / spd
-        }
-    }
+    private val segmentDownloader = SegmentDownloader(
+        dao = dao,
+        okHttpClient = okHttpClient,
+        limiter = limiter,
+        speedTracker = speedTracker,
+        settingsProvider = { currentSettings },
+        requestBuilder = ::buildRequest
+    )
 
     private class ActiveTaskHandle(
         val taskId: Long,
+        @Volatile var fileName: String,
         val job: Job,
         val totalBytes: AtomicLong,
         val downloadedBytes: AtomicLong,
         val segments: CopyOnWriteArrayList<MutableSegmentRuntime>,
-        val nextSegmentIndex: AtomicInteger
-    )
+        val nextSegmentIndex: AtomicInteger,
+        val activeCalls: CopyOnWriteArrayList<Call> = CopyOnWriteArrayList()
+    ) {
+        fun abortNow() {
+            activeCalls.forEach { runCatching { it.cancel() } }
+            activeCalls.clear()
+            job.cancel()
+        }
+    }
 
     private val activeHandles = ConcurrentHashMap<Long, ActiveTaskHandle>()
     private val _telemetry = MutableStateFlow(EngineTelemetry())
@@ -130,22 +115,52 @@ class VeloxDownloadEngine(
 
     @Volatile
     private var currentSettings: VeloxSettings = VeloxSettings()
+    private var telemetryJob: Job? = null
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (!currentSettings.wifiOnly) return
+            val unmetered = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            engineScope.launch {
+                if (!unmetered && activeHandles.isNotEmpty()) {
+                    pauseAllInternal(WIFI_WAIT_REASON)
+                } else if (unmetered) {
+                    resumeWifiWaitingTasks()
+                }
+            }
+        }
+
+        override fun onLost(network: Network) {
+            if (!currentSettings.wifiOnly) return
+            engineScope.launch {
+                if (!isOnUnmeteredWifi() && activeHandles.isNotEmpty()) {
+                    pauseAllInternal(WIFI_WAIT_REASON)
+                }
+            }
+        }
+    }
 
     init {
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.registerDefaultNetworkCallback(networkCallback)
+        }
+
         engineScope.launch {
             preferences.settingsFlow.collect { settings ->
                 currentSettings = settings
                 fastDns.rotateEdgeIps = settings.turboModeEnabled
                 limiter.setLimitKbps(settings.globalSpeedLimitKbps)
-                if (settings.wifiOnly && !isOnUnmeteredWifi()) {
-                    pauseAllInternal()
+                if (settings.wifiOnly && !isOnUnmeteredWifi() && activeHandles.isNotEmpty()) {
+                    pauseAllInternal(WIFI_WAIT_REASON)
                 } else {
                     scheduleQueuedTasks()
                 }
             }
         }
 
-        // Recover any tasks left running before a process termination
+        // Recover any tasks left mid-flight from a prior process exit
         engineScope.launch {
             val stale = dao.getRunningTasks()
             for (task in stale) {
@@ -153,100 +168,122 @@ class VeloxDownloadEngine(
             }
             scheduleQueuedTasks()
         }
+    }
 
-        // 250ms telemetry loop for fluid 120Hz UI updates & Room checkpointing
+    private fun ensureTelemetryLoopRunning() {
         engineScope.launch {
-            var lastSampleMs = System.currentTimeMillis()
-            var dbFlushCounter = 0
-            while (isActive) {
-                delay(250L)
-                val now = System.currentTimeMillis()
-                val elapsed = (now - lastSampleMs).coerceAtLeast(100L)
-                lastSampleMs = now
-
-                val activeIds = activeHandles.keys.toSet()
-                val (globalSpeed, perTaskSpeeds) = speedTracker.sampleInterval(elapsed, activeIds)
-
-                var totalActiveThreads = 0
-                val metricsMap = HashMap<Long, TaskLiveMetrics>(activeHandles.size)
-                dbFlushCounter++
-                val shouldFlushDb = dbFlushCounter >= 3 // ~750ms Room checkpoint cadence
-
-                for ((taskId, handle) in activeHandles) {
-                    val total = handle.totalBytes.get()
-                    val segments = handle.segments.toList()
-                    val downloaded = if (segments.isNotEmpty()) {
-                        segments.sumOf { it.downloadedBytes() }
-                    } else {
-                        handle.downloadedBytes.get()
-                    }
-                    handle.downloadedBytes.set(downloaded)
-
-                    val activeThreads = segments.count { it.active.get() }.coerceAtLeast(1)
-                    totalActiveThreads += activeThreads
-
-                    val (taskSpeed, history) = perTaskSpeeds[taskId] ?: (0L to emptyList())
-                    val etaSeconds = if (total > 0L && taskSpeed > 0L && downloaded < total) {
-                        ((total - downloaded) / taskSpeed).coerceAtLeast(1L)
-                    } else {
-                        -1L
-                    }
-
-                    val segSnapshots = segments
-                        .sortedBy { it.startByte }
-                        .map { seg ->
-                            LiveSegmentSnapshot(
-                                segmentId = seg.id,
-                                segmentIndex = seg.index,
-                                startByte = seg.startByte,
-                                endByte = seg.endByte.get(),
-                                currentByte = seg.currentByte.get(),
-                                active = seg.active.get()
-                            )
-                        }
-
-                    metricsMap[taskId] = TaskLiveMetrics(
-                        taskId = taskId,
-                        downloadedBytes = downloaded,
-                        totalBytes = total,
-                        speedBytesPerSec = taskSpeed,
-                        etaSeconds = etaSeconds,
-                        activeThreads = activeThreads,
-                        speedHistory = history,
-                        segments = segSnapshots
-                    )
-
-                    if (shouldFlushDb) {
-                        dao.updateTaskProgress(taskId, downloaded, taskSpeed)
-                        for (seg in segments) {
-                            val state = when {
-                                seg.done.get() -> SegmentState.DONE
-                                seg.active.get() -> SegmentState.ACTIVE
-                                else -> SegmentState.PENDING
-                            }
-                            dao.updateSegmentProgress(
-                                segmentId = seg.id,
-                                currentByte = seg.currentByte.get(),
-                                endByte = seg.endByte.get(),
-                                state = state
-                            )
-                        }
-                    }
+            telemetryMutex.withLock {
+                if (telemetryJob?.isActive == true) return@withLock
+                telemetryJob = engineScope.launch {
+                    runTelemetryLoop()
                 }
-
-                if (shouldFlushDb) dbFlushCounter = 0
-
-                _telemetry.value = EngineTelemetry(
-                    aggregateSpeedBytesPerSec = globalSpeed,
-                    activeTaskCount = activeHandles.size,
-                    activeThreadCount = totalActiveThreads,
-                    aggregateSpeedHistory = speedTracker.globalHistorySnapshot(),
-                    taskMetrics = metricsMap
-                )
-
-                syncForegroundService(activeHandles.size)
             }
         }
+    }
+
+    /**
+     * Runs strictly while active downloads exist; sleeps completely when queue is idle.
+     */
+    private suspend fun CoroutineScope.runTelemetryLoop() {
+        var lastSampleMs = System.currentTimeMillis()
+        var dbFlushCounter = 0
+
+        while (isActive && activeHandles.isNotEmpty()) {
+            delay(250L)
+            if (activeHandles.isEmpty()) break
+
+            val now = System.currentTimeMillis()
+            val elapsed = (now - lastSampleMs).coerceAtLeast(100L)
+            lastSampleMs = now
+
+            // Check low battery periodically (~3s cadence)
+            if (dbFlushCounter == 0 && currentSettings.pauseOnLowBattery && isBatteryCriticallyLow()) {
+                pauseAllInternal(LOW_BATTERY_REASON)
+                break
+            }
+
+            val activeIds = activeHandles.keys.toSet()
+            val (globalSpeed, perTaskSpeeds) = speedTracker.sampleInterval(elapsed, activeIds)
+
+            var totalActiveThreads = 0
+            val metricsMap = HashMap<Long, TaskLiveMetrics>(activeHandles.size)
+            dbFlushCounter++
+            val shouldFlushDb = dbFlushCounter >= 4 // ~1s Room checkpoint cadence
+
+            for ((taskId, handle) in activeHandles) {
+                val total = handle.totalBytes.get()
+                val segments = handle.segments.toList()
+                val downloaded = if (segments.isNotEmpty()) {
+                    segments.sumOf { it.downloadedBytes() }
+                } else {
+                    handle.downloadedBytes.get()
+                }
+                handle.downloadedBytes.set(downloaded)
+
+                val activeThreads = segments.count { it.active.get() }.coerceAtLeast(1)
+                totalActiveThreads += activeThreads
+
+                val (taskSpeed, history) = perTaskSpeeds[taskId] ?: (0L to emptyList())
+                val etaSeconds = if (total > 0L && taskSpeed > 0L && downloaded < total) {
+                    ((total - downloaded) / taskSpeed).coerceAtLeast(1L)
+                } else {
+                    -1L
+                }
+
+                val segSnapshots = segments
+                    .sortedBy { it.startByte }
+                    .map { seg ->
+                        LiveSegmentSnapshot(
+                            segmentId = seg.id,
+                            segmentIndex = seg.index,
+                            startByte = seg.startByte,
+                            endByte = seg.endByte.get(),
+                            currentByte = seg.currentByte.get(),
+                            active = seg.active.get()
+                        )
+                    }
+
+                metricsMap[taskId] = TaskLiveMetrics(
+                    taskId = taskId,
+                    fileName = handle.fileName,
+                    downloadedBytes = downloaded,
+                    totalBytes = total,
+                    speedBytesPerSec = taskSpeed,
+                    etaSeconds = etaSeconds,
+                    activeThreads = activeThreads,
+                    speedHistory = history,
+                    segments = segSnapshots
+                )
+
+                if (shouldFlushDb) {
+                    dao.updateTaskProgress(taskId, downloaded, taskSpeed)
+                    for (seg in segments) {
+                        val state = when {
+                            seg.done.get() -> SegmentState.DONE
+                            seg.active.get() -> SegmentState.ACTIVE
+                            else -> SegmentState.PENDING
+                        }
+                        dao.updateSegmentProgress(seg.id, seg.currentByte.get(), seg.endByte.get(), state)
+                    }
+                }
+            }
+
+            if (shouldFlushDb) dbFlushCounter = 0
+
+            _telemetry.value = EngineTelemetry(
+                aggregateSpeedBytesPerSec = globalSpeed,
+                activeTaskCount = activeHandles.size,
+                activeThreadCount = totalActiveThreads,
+                aggregateSpeedHistory = speedTracker.globalHistorySnapshot(),
+                taskMetrics = metricsMap
+            )
+            syncForegroundService(activeHandles.size)
+        }
+
+        // Clean idle reset -> zero further emissions until next active download
+        speedTracker.resetGlobal()
+        _telemetry.value = EngineTelemetry()
+        syncForegroundService(0)
     }
 
     suspend fun probeUrl(
@@ -263,8 +300,8 @@ class VeloxDownloadEngine(
             var contentDisposition: String? = null
             var contentType: String? = null
             var etag = ""
-
             var headSucceeded = false
+
             runCatching {
                 okHttpClient.newCall(headRequest).execute().use { resp ->
                     if (resp.isSuccessful) {
@@ -279,7 +316,6 @@ class VeloxDownloadEngine(
                 }
             }
 
-            // Fallback to Range: bytes=0-0 GET when server rejects HEAD or hides Content-Range
             if (!headSucceeded || !supportsRanges || contentLength <= 0L) {
                 val rangeReq = buildRequest(finalUrl, userAgent, referer, cookieHeader)
                     .get()
@@ -307,9 +343,7 @@ class VeloxDownloadEngine(
 
             val cleanMime = contentType?.substringBefore(';')?.trim().orEmpty().ifBlank { "application/octet-stream" }
             val isHls = CategoryClassifier.isHlsUrlOrMime(finalUrl, cleanMime)
-            val isHtml = cleanMime.equals("text/html", ignoreCase = true) &&
-                contentDisposition.isNullOrBlank() &&
-                !isHls
+            val isHtml = cleanMime.equals("text/html", ignoreCase = true) && contentDisposition.isNullOrBlank() && !isHls
 
             var suggestedName = UrlParser.extractFileName(finalUrl, contentDisposition, cleanMime)
             if (isHls && !suggestedName.endsWith(".mp4", ignoreCase = true) && !suggestedName.endsWith(".ts", ignoreCase = true)) {
@@ -351,8 +385,8 @@ class VeloxDownloadEngine(
             UrlParser.sanitizeFileName(rawName)
         }
 
-        val uniqueName = resolveUniqueFileName(normalizedName)
-        val targetFile = confinedTargetFile(uniqueName)
+        val uniqueName = storage.resolveUniqueFileName(normalizedName)
+        val targetFile = storage.confinedTargetFile(uniqueName)
 
         val entity = DownloadTaskEntity(
             url = url.trim(),
@@ -379,10 +413,6 @@ class VeloxDownloadEngine(
         return id
     }
 
-    /**
-     * Imports a JavaScript `blob:` or `data:` download captured from the built-in Browser
-     * straight into Velox's downloads directory and MediaStore.
-     */
     suspend fun importBlobBytes(
         fileName: String,
         mimeType: String,
@@ -390,17 +420,15 @@ class VeloxDownloadEngine(
         bytes: ByteArray
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
-            val safeName = resolveUniqueFileName(UrlParser.sanitizeFileName(fileName))
-            val targetFile = confinedTargetFile(safeName)
+            val safeName = storage.resolveUniqueFileName(UrlParser.sanitizeFileName(fileName))
+            val targetFile = storage.confinedTargetFile(safeName)
             targetFile.writeBytes(bytes)
             val cleanMime = mimeType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
             val mediaUri = if (currentSettings.exportToPublicDownloads) {
-                exportToMediaStoreDownloads(targetFile, safeName, cleanMime).orEmpty()
-            } else {
-                ""
-            }
+                storage.exportToMediaStoreDownloads(targetFile, safeName, cleanMime).orEmpty()
+            } else ""
             val now = System.currentTimeMillis()
-            dao.insertTask(
+            val id = dao.insertTask(
                 DownloadTaskEntity(
                     url = sourceUrl,
                     finalUrl = sourceUrl,
@@ -418,12 +446,14 @@ class VeloxDownloadEngine(
                     completedAt = now
                 )
             )
+            VeloxDownloadService.notifyCompleted(context, id, safeName, bytes.size.toLong())
+            id
         }
     }
 
     suspend fun pauseTask(taskId: Long) {
         val handle = activeHandles.remove(taskId)
-        handle?.job?.cancel()
+        handle?.abortNow()
         speedTracker.clearTask(taskId)
         dao.updateTaskStatus(taskId, DownloadStatus.PAUSED, "")
         scheduleQueuedTasks()
@@ -433,7 +463,11 @@ class VeloxDownloadEngine(
         val task = dao.getTaskById(taskId) ?: return
         if (task.status == DownloadStatus.COMPLETED) return
         if (currentSettings.wifiOnly && !isOnUnmeteredWifi()) {
-            dao.updateTaskStatus(taskId, DownloadStatus.PAUSED, "Waiting for Wi-Fi connection")
+            dao.updateTaskStatus(taskId, DownloadStatus.PAUSED, WIFI_WAIT_REASON)
+            return
+        }
+        if (currentSettings.pauseOnLowBattery && isBatteryCriticallyLow()) {
+            dao.updateTaskStatus(taskId, DownloadStatus.PAUSED, LOW_BATTERY_REASON)
             return
         }
         dao.updateTaskStatus(taskId, DownloadStatus.QUEUED, "")
@@ -443,7 +477,7 @@ class VeloxDownloadEngine(
     suspend fun retryTask(taskId: Long) {
         val task = dao.getTaskById(taskId) ?: return
         pauseTask(taskId)
-        partFileFor(task.savePath).delete()
+        storage.partFileFor(task.savePath).delete()
         dao.deleteSegmentsForTask(taskId)
         dao.updateTask(
             task.copy(
@@ -456,27 +490,91 @@ class VeloxDownloadEngine(
         scheduleQueuedTasks()
     }
 
+    /**
+     * Replaces an expired CDN/temporary download URL while preserving existing .part data and segments.
+     */
+    suspend fun updateTaskUrl(taskId: Long, newUrl: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clean = UrlParser.extractFirstUrl(newUrl)
+                ?: throw IllegalArgumentException("Enter a valid HTTP or HTTPS link")
+            pauseTask(taskId)
+            dao.updateTaskUrl(taskId, clean)
+            resumeTask(taskId)
+        }
+    }
+
+    /**
+     * Renames a download task and its backing file cleanly on disk.
+     */
+    suspend fun renameTask(taskId: Long, newFileName: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val task = dao.getTaskById(taskId) ?: error("Download not found")
+            if (task.status.isActive) error("Pause the download before renaming")
+
+            val sanitized = UrlParser.sanitizeFileName(newFileName)
+            if (sanitized == task.fileName) return@runCatching
+            val unique = storage.resolveUniqueFileName(sanitized)
+            val newTarget = storage.confinedTargetFile(unique)
+
+            if (task.savePath.isNotBlank()) {
+                val oldFile = File(task.savePath)
+                if (oldFile.exists() && storage.isInsideDownloadsDir(oldFile)) {
+                    if (!oldFile.renameTo(newTarget)) {
+                        oldFile.copyTo(newTarget, overwrite = true)
+                        oldFile.delete()
+                    }
+                }
+                val oldPart = storage.partFileFor(task.savePath)
+                if (oldPart.exists() && storage.isInsideDownloadsDir(oldPart)) {
+                    val newPart = storage.partFileFor(newTarget.absolutePath)
+                    oldPart.renameTo(newPart)
+                }
+            }
+
+            dao.updateTaskFileName(
+                taskId = taskId,
+                fileName = unique,
+                savePath = newTarget.absolutePath,
+                category = CategoryClassifier.classify(unique, task.mimeType)
+            )
+        }
+    }
+
     suspend fun deleteTask(taskId: Long, deleteFileFromDisk: Boolean) {
         val handle = activeHandles.remove(taskId)
-        handle?.job?.cancel()
+        handle?.abortNow()
         speedTracker.clearTask(taskId)
         val task = dao.getTaskById(taskId)
         if (task != null) {
-            partFileFor(task.savePath).delete()
+            storage.partFileFor(task.savePath).delete()
             if (deleteFileFromDisk && task.savePath.isNotBlank()) {
                 val f = File(task.savePath)
-                if (isInsideDownloadsDir(f)) {
-                    f.delete()
-                }
+                if (storage.isInsideDownloadsDir(f)) f.delete()
             }
         }
         dao.deleteTaskById(taskId)
         scheduleQueuedTasks()
     }
 
-    suspend fun pauseAll() {
-        pauseAllInternal()
+    suspend fun deleteTasks(taskIds: Collection<Long>, deleteFilesFromDisk: Boolean) {
+        for (id in taskIds) {
+            val handle = activeHandles.remove(id)
+            handle?.abortNow()
+            speedTracker.clearTask(id)
+            val task = dao.getTaskById(id)
+            if (task != null) {
+                storage.partFileFor(task.savePath).delete()
+                if (deleteFilesFromDisk && task.savePath.isNotBlank()) {
+                    val f = File(task.savePath)
+                    if (storage.isInsideDownloadsDir(f)) f.delete()
+                }
+            }
+            dao.deleteTaskById(id)
+        }
+        scheduleQueuedTasks()
     }
+
+    suspend fun pauseAll(reason: String = "") = pauseAllInternal(reason)
 
     suspend fun resumeAll() {
         val paused = dao.getTasksByStatus(DownloadStatus.PAUSED) + dao.getTasksByStatus(DownloadStatus.FAILED)
@@ -486,70 +584,50 @@ class VeloxDownloadEngine(
         scheduleQueuedTasks()
     }
 
-    suspend fun clearCompleted() {
-        dao.deleteCompletedTasks()
-    }
+    suspend fun clearCompleted() = dao.deleteCompletedTasks()
 
     suspend fun clearTempPartFiles(): Int = withContext(Dispatchers.IO) {
-        val dir = getDownloadsDirectory()
-        val activePaths = activeHandles.keys.mapNotNull { id ->
-            dao.getTaskById(id)?.savePath?.let { partFileFor(it).absolutePath }
+        val activePartPaths = activeHandles.keys.mapNotNull { id ->
+            dao.getTaskById(id)?.savePath?.let { storage.partFileFor(it).absolutePath }
         }.toSet()
-
-        var deletedCount = 0
-        dir.listFiles()?.forEach { file ->
-            if ((file.name.endsWith(".veloxpart") || file.name.startsWith(".hls_")) &&
-                file.absolutePath !in activePaths
-            ) {
-                val deleted = if (file.isDirectory) file.deleteRecursively() else file.delete()
-                if (deleted) deletedCount++
-            }
-        }
-        deletedCount
+        storage.clearOrphanedTempFiles(activePartPaths)
     }
 
     suspend fun computeFileSha256(taskId: Long): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val task = dao.getTaskById(taskId) ?: error("Transfer not found")
+            val task = dao.getTaskById(taskId) ?: error("Download not found")
             val file = File(task.savePath)
             if (!file.exists()) error("Local file does not exist")
-
-            val digest = MessageDigest.getInstance("SHA-256")
-            val buffer = ByteArray(128 * 1024)
-            FileInputStream(file).use { input ->
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    digest.update(buffer, 0, read)
-                }
-            }
-            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+            val hex = storage.computeSha256(file)
             dao.updateComputedSha256(taskId, hex)
             hex
         }
     }
 
-    fun getDownloadsDirectory(): File {
-        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-            ?: File(context.filesDir, "downloads")
-        if (!base.exists()) base.mkdirs()
-        return base
-    }
+    fun calculateLocalStorageBytes(): Long = storage.calculateLocalStorageBytes()
+    fun calculateAvailableStorageBytes(): Long = storage.calculateAvailableStorageBytes()
 
-    fun calculateLocalStorageBytes(): Long {
-        val dir = getDownloadsDirectory()
-        return dir.listFiles()?.sumOf { if (it.isFile) it.length() else 0L } ?: 0L
-    }
-
-    private suspend fun pauseAllInternal() {
+    private suspend fun pauseAllInternal(reason: String = "") {
         val handles = activeHandles.values.toList()
         activeHandles.clear()
         handles.forEach {
-            it.job.cancel()
+            it.abortNow()
             speedTracker.clearTask(it.taskId)
         }
-        dao.pauseAllActiveTasksInDb()
+        dao.pauseAllActiveTasksInDb(reason)
         syncForegroundService(0)
+    }
+
+    private suspend fun resumeWifiWaitingTasks() {
+        val paused = dao.getTasksByStatus(DownloadStatus.PAUSED)
+        var resumedAny = false
+        for (task in paused) {
+            if (task.errorMessage == WIFI_WAIT_REASON) {
+                dao.updateTaskStatus(task.id, DownloadStatus.QUEUED, "")
+                resumedAny = true
+            }
+        }
+        if (resumedAny) scheduleQueuedTasks()
     }
 
     private suspend fun scheduleQueuedTasks() {
@@ -557,6 +635,7 @@ class VeloxDownloadEngine(
             val settings = preferences.settingsFlow.first()
             currentSettings = settings
             if (settings.wifiOnly && !isOnUnmeteredWifi()) return
+            if (settings.pauseOnLowBattery && isBatteryCriticallyLow()) return
 
             val slotsAvailable = settings.maxConcurrentTasks - activeHandles.size
             if (slotsAvailable <= 0) return
@@ -564,17 +643,23 @@ class VeloxDownloadEngine(
             val queued = dao.getTasksByStatus(DownloadStatus.QUEUED)
             for (task in queued.take(slotsAvailable)) {
                 if (activeHandles.containsKey(task.id)) continue
-                launchTaskWorker(task.id)
+                launchTaskWorker(task.id, task.fileName)
+            }
+            if (activeHandles.isNotEmpty()) {
+                ensureTelemetryLoopRunning()
+                syncForegroundService(activeHandles.size)
             }
         }
     }
 
-    private fun launchTaskWorker(taskId: Long) {
+    private fun launchTaskWorker(taskId: Long, initialFileName: String) {
         val segmentsList = CopyOnWriteArrayList<MutableSegmentRuntime>()
         val totalBytesAtomic = AtomicLong(-1L)
         val downloadedAtomic = AtomicLong(0L)
         val nextSegIdx = AtomicInteger(0)
+        val activeCalls = CopyOnWriteArrayList<Call>()
 
+        lateinit var handle: ActiveTaskHandle
         val job = engineScope.launch {
             try {
                 executeTask(
@@ -582,7 +667,10 @@ class VeloxDownloadEngine(
                     totalBytesAtomic = totalBytesAtomic,
                     downloadedAtomic = downloadedAtomic,
                     segmentsList = segmentsList,
-                    nextSegIdx = nextSegIdx
+                    nextSegIdx = nextSegIdx,
+                    onFileNameResolved = { handle.fileName = it },
+                    registerCall = { activeCalls.add(it) },
+                    unregisterCall = { activeCalls.remove(it) }
                 )
             } catch (ce: CancellationException) {
                 throw ce
@@ -596,14 +684,17 @@ class VeloxDownloadEngine(
             }
         }
 
-        activeHandles[taskId] = ActiveTaskHandle(
+        handle = ActiveTaskHandle(
             taskId = taskId,
+            fileName = initialFileName,
             job = job,
             totalBytes = totalBytesAtomic,
             downloadedBytes = downloadedAtomic,
             segments = segmentsList,
-            nextSegmentIndex = nextSegIdx
+            nextSegmentIndex = nextSegIdx,
+            activeCalls = activeCalls
         )
+        activeHandles[taskId] = handle
     }
 
     private suspend fun executeTask(
@@ -611,12 +702,14 @@ class VeloxDownloadEngine(
         totalBytesAtomic: AtomicLong,
         downloadedAtomic: AtomicLong,
         segmentsList: CopyOnWriteArrayList<MutableSegmentRuntime>,
-        nextSegIdx: AtomicInteger
+        nextSegIdx: AtomicInteger,
+        onFileNameResolved: (String) -> Unit,
+        registerCall: (Call) -> Unit,
+        unregisterCall: (Call) -> Unit
     ) {
         var task = dao.getTaskById(taskId) ?: return
         val settings = currentSettings
 
-        // Step 1: Probe URL if metadata isn't fully discovered yet
         if (!task.isHlsStream && (task.totalBytes <= 0L || !task.supportsRanges)) {
             dao.updateTaskStatus(taskId, DownloadStatus.PROBING, "")
             val probe = probeUrl(task.url, task.userAgent, task.referer, task.cookieHeader).getOrNull()
@@ -625,12 +718,12 @@ class VeloxDownloadEngine(
                     task.fileName.endsWith(".bin") ||
                     (probe.isHlsStream && !task.fileName.endsWith(".mp4", ignoreCase = true))
                 val updatedName = if (shouldAdoptProbeName) {
-                    resolveUniqueFileName(probe.suggestedFileName)
+                    storage.resolveUniqueFileName(probe.suggestedFileName)
                 } else {
                     task.fileName
                 }
                 val updatedPath = if (updatedName != task.fileName || task.savePath.isBlank()) {
-                    confinedTargetFile(updatedName).absolutePath
+                    storage.confinedTargetFile(updatedName).absolutePath
                 } else {
                     task.savePath
                 }
@@ -645,21 +738,21 @@ class VeloxDownloadEngine(
                     savePath = updatedPath,
                     isHlsStream = probe.isHlsStream
                 )
+                onFileNameResolved(updatedName)
                 dao.updateTask(task)
             }
+        }
+
+        if (task.totalBytes > 0L && !storage.hasSufficientSpace(task.totalBytes)) {
+            throw IllegalStateException("Not enough free device storage for this file")
         }
 
         totalBytesAtomic.set(task.totalBytes)
         dao.updateTaskStatus(taskId, DownloadStatus.DOWNLOADING, "")
 
-        val finalFile = if (task.savePath.isNotBlank()) {
-            File(task.savePath)
-        } else {
-            confinedTargetFile(task.fileName)
-        }
+        val finalFile = if (task.savePath.isNotBlank()) File(task.savePath) else storage.confinedTargetFile(task.fileName)
         finalFile.parentFile?.mkdirs()
-        val partFile = partFileFor(finalFile.absolutePath)
-
+        val partFile = storage.partFileFor(finalFile.absolutePath)
         val bufferSizeBytes = settings.bufferSizeKb * 1024
 
         if (task.isHlsStream || CategoryClassifier.isHlsUrlOrMime(task.finalUrl, task.mimeType)) {
@@ -669,8 +762,10 @@ class VeloxDownloadEngine(
                 userAgent = task.userAgent,
                 referer = task.referer,
                 cookieHeader = task.cookieHeader,
-                maxParallelWorkers = task.segmentCount.coerceIn(4, 16),
+                maxParallelWorkers = task.segmentCount.coerceIn(4, 12),
                 autoRetry = settings.autoRetry,
+                registerCall = registerCall,
+                unregisterCall = unregisterCall,
                 onBytesDelta = { delta -> speedTracker.recordBytes(task.id, delta) },
                 onProgressEstimate = { doneBytes, estTotal ->
                     downloadedAtomic.set(doneBytes)
@@ -678,34 +773,41 @@ class VeloxDownloadEngine(
                 }
             )
         } else {
-            val optimalSegments = computeOptimalSegments(
+            val optimalSegments = segmentDownloader.computeOptimalSegments(
                 totalBytes = task.totalBytes,
                 requestedMax = task.segmentCount,
                 turboEnabled = settings.turboModeEnabled
             )
-            val canMultiSegment = task.supportsRanges && task.totalBytes >= MIN_MULTI_SEGMENT_BYTES && optimalSegments > 1
+            val canMultiSegment = task.supportsRanges &&
+                task.totalBytes >= SegmentDownloader.MIN_MULTI_SEGMENT_BYTES &&
+                optimalSegments > 1
 
             if (canMultiSegment) {
-                runMultiSegmentDownload(
+                segmentDownloader.downloadMultiSegmentOrFallback(
                     task = task,
                     workerCount = optimalSegments,
                     partFile = partFile,
+                    totalBytesAtomic = totalBytesAtomic,
+                    downloadedAtomic = downloadedAtomic,
                     segmentsList = segmentsList,
                     nextSegIdx = nextSegIdx,
-                    bufferSizeBytes = bufferSizeBytes
+                    bufferSizeBytes = bufferSizeBytes,
+                    registerCall = registerCall,
+                    unregisterCall = unregisterCall
                 )
             } else {
-                runSingleStreamDownload(
+                segmentDownloader.runSingleStreamDownload(
                     task = task,
                     partFile = partFile,
                     totalBytesAtomic = totalBytesAtomic,
                     downloadedAtomic = downloadedAtomic,
-                    bufferSizeBytes = bufferSizeBytes
+                    bufferSizeBytes = bufferSizeBytes,
+                    registerCall = registerCall,
+                    unregisterCall = unregisterCall
                 )
             }
         }
 
-        // Atomic move .veloxpart -> finalFile
         if (finalFile.exists()) finalFile.delete()
         if (!partFile.renameTo(finalFile)) {
             partFile.copyTo(finalFile, overwrite = true)
@@ -714,10 +816,8 @@ class VeloxDownloadEngine(
 
         val finalSize = finalFile.length()
         val mediaUri = if (currentSettings.exportToPublicDownloads) {
-            exportToMediaStoreDownloads(finalFile, task.fileName, task.mimeType).orEmpty()
-        } else {
-            ""
-        }
+            storage.exportToMediaStoreDownloads(finalFile, task.fileName, task.mimeType).orEmpty()
+        } else ""
 
         dao.markTaskCompleted(
             taskId = taskId,
@@ -726,356 +826,7 @@ class VeloxDownloadEngine(
             mediaStoreUri = mediaUri,
             completedAt = System.currentTimeMillis()
         )
-    }
-
-    /**
-     * Intelligent Adaptive Segment Planner:
-     * Balances TCP handshake latency against multi-stream bandwidth saturation.
-     */
-    private fun computeOptimalSegments(
-        totalBytes: Long,
-        requestedMax: Int,
-        turboEnabled: Boolean
-    ): Int {
-        val cap = requestedMax.coerceIn(1, 24)
-        if (!turboEnabled) return cap
-        if (totalBytes <= 0L) return 1
-        val mb = totalBytes / (1024L * 1024L)
-        val recommended = when {
-            totalBytes < MIN_MULTI_SEGMENT_BYTES -> 1
-            mb < 2L -> 4
-            mb < 16L -> 8
-            mb < 100L -> 16
-            else -> 24
-        }
-        return minOf(cap, recommended).coerceAtLeast(1)
-    }
-
-    private suspend fun runMultiSegmentDownload(
-        task: DownloadTaskEntity,
-        workerCount: Int,
-        partFile: File,
-        segmentsList: CopyOnWriteArrayList<MutableSegmentRuntime>,
-        nextSegIdx: AtomicInteger,
-        bufferSizeBytes: Int
-    ) {
-        val totalBytes = task.totalBytes
-        var persistedSegments = dao.getSegmentsForTask(task.id)
-
-        if (persistedSegments.isEmpty() || !partFile.exists() || partFile.length() != totalBytes) {
-            dao.deleteSegmentsForTask(task.id)
-            RandomAccessFile(partFile, "rw").use { raf ->
-                raf.setLength(totalBytes)
-            }
-            val chunkSize = totalBytes / workerCount
-            val initialSegments = (0 until workerCount).map { idx ->
-                val start = idx * chunkSize
-                val end = if (idx == workerCount - 1) totalBytes - 1L else ((idx + 1) * chunkSize) - 1L
-                DownloadSegmentEntity(
-                    taskId = task.id,
-                    segmentIndex = idx,
-                    startByte = start,
-                    endByte = end,
-                    currentByte = start,
-                    state = SegmentState.PENDING
-                )
-            }
-            dao.insertSegments(initialSegments)
-            persistedSegments = dao.getSegmentsForTask(task.id)
-        }
-
-        segmentsList.clear()
-        val runtimeSegments = persistedSegments.map { entity ->
-            val isDone = entity.currentByte > entity.endByte
-            MutableSegmentRuntime(
-                id = entity.id,
-                index = entity.segmentIndex,
-                startByte = entity.startByte,
-                initialEndByte = entity.endByte,
-                initialCurrentByte = entity.currentByte,
-                initialActive = false
-            ).apply {
-                done.set(isDone)
-            }
-        }
-        segmentsList.addAll(runtimeSegments)
-        nextSegIdx.set((persistedSegments.maxOfOrNull { it.segmentIndex } ?: 0) + 1)
-
-        val stealMutex = Mutex()
-        val initialPendingQueue = ArrayDeque(runtimeSegments.filter { !it.done.get() })
-
-        coroutineScope {
-            val workers = (0 until workerCount).map {
-                async(Dispatchers.IO) {
-                    while (isActive) {
-                        val segment: MutableSegmentRuntime = stealMutex.withLock {
-                            if (initialPendingQueue.isNotEmpty()) {
-                                initialPendingQueue.removeFirst()
-                            } else if (currentSettings.workStealingEnabled) {
-                                tryStealSlowestSegment(task.id, segmentsList, nextSegIdx)
-                            } else {
-                                null
-                            }
-                        } ?: break
-
-                        downloadSegmentRange(
-                            task = task,
-                            partFile = partFile,
-                            segment = segment,
-                            bufferSizeBytes = bufferSizeBytes
-                        )
-                    }
-                }
-            }
-            workers.awaitAll()
-        }
-
-        if (segmentsList.any { !it.done.get() }) {
-            throw IllegalStateException("One or more segments failed to complete")
-        }
-    }
-
-    /**
-     * ETA-Guided Dynamic Work-Stealing:
-     * Picks the active segment with the longest predicted remaining time (remainingBytes / workerSpeed)
-     * and bisects its remaining range down to a 128 KB minimum tail threshold.
-     */
-    private suspend fun tryStealSlowestSegment(
-        taskId: Long,
-        segmentsList: CopyOnWriteArrayList<MutableSegmentRuntime>,
-        nextSegIdx: AtomicInteger
-    ): MutableSegmentRuntime? {
-        val candidate = segmentsList
-            .filter { it.active.get() && !it.done.get() && it.remainingBytes() >= MIN_STEAL_SPLIT_BYTES }
-            .maxByOrNull { it.estimatedRemainingMillis() }
-            ?: return null
-
-        val current = candidate.currentByte.get()
-        val oldEnd = candidate.endByte.get()
-        val remaining = oldEnd - current + 1L
-        if (remaining < MIN_STEAL_SPLIT_BYTES) return null
-
-        val mid = current + (remaining / 2L)
-        val newCandidateEnd = mid - 1L
-        if (!candidate.endByte.compareAndSet(oldEnd, newCandidateEnd)) return null
-
-        val newIndex = nextSegIdx.getAndIncrement()
-        val newEntity = DownloadSegmentEntity(
-            taskId = taskId,
-            segmentIndex = newIndex,
-            startByte = mid,
-            endByte = oldEnd,
-            currentByte = mid,
-            state = SegmentState.ACTIVE
-        )
-        val newId = dao.insertSegment(newEntity)
-        val stolenRuntime = MutableSegmentRuntime(
-            id = newId,
-            index = newIndex,
-            startByte = mid,
-            initialEndByte = oldEnd,
-            initialCurrentByte = mid,
-            initialActive = true
-        )
-        segmentsList.add(stolenRuntime)
-        return stolenRuntime
-    }
-
-    private suspend fun downloadSegmentRange(
-        task: DownloadTaskEntity,
-        partFile: File,
-        segment: MutableSegmentRuntime,
-        bufferSizeBytes: Int
-    ) {
-        segment.active.set(true)
-        val maxRetries = if (currentSettings.autoRetry) 4 else 0
-        var attempt = 0
-
-        try {
-            while (true) {
-                val startOffset = segment.currentByte.get()
-                val targetEnd = segment.endByte.get()
-                if (startOffset > targetEnd) {
-                    segment.done.set(true)
-                    return
-                }
-
-                try {
-                    val req = buildRequest(task.finalUrl, task.userAgent, task.referer, task.cookieHeader)
-                        .get()
-                        .header("Range", "bytes=$startOffset-$targetEnd")
-                        .build()
-
-                    val call = okHttpClient.newCall(req)
-                    // Stall watchdog coroutine: recycles a hung socket after 7s of zero progress in Turbo mode
-                    val watchdog = if (currentSettings.turboModeEnabled) {
-                        engineScope.launch {
-                            while (isActive) {
-                                delay(2500L)
-                                val idleMs = System.currentTimeMillis() - segment.lastProgressMs.get()
-                                if (idleMs > 7_000L && !segment.done.get()) {
-                                    call.cancel()
-                                    break
-                                }
-                            }
-                        }
-                    } else null
-
-                    try {
-                        call.execute().use { response ->
-                            if (response.code != 206 && !(response.code == 200 && startOffset == 0L)) {
-                                throw IllegalStateException("HTTP ${response.code} on segment #${segment.index}")
-                            }
-                            val body = response.body ?: throw IllegalStateException("Empty body on segment #${segment.index}")
-                            val input = body.byteStream()
-                            val rawBuf = ByteArray(bufferSizeBytes)
-
-                            RandomAccessFile(partFile, "rw").use { raf ->
-                                val channel = raf.channel
-                                var position = startOffset
-                                var windowStartMs = System.currentTimeMillis()
-                                var windowBytes = 0L
-                                segment.lastProgressMs.set(windowStartMs)
-
-                                while (true) {
-                                    val currentEnd = segment.endByte.get()
-                                    if (position > currentEnd) break
-
-                                    val remainingToRead = (currentEnd - position + 1L)
-                                    val toRead = minOf(rawBuf.size.toLong(), remainingToRead).toInt()
-                                    val bytesRead = input.read(rawBuf, 0, toRead)
-                                    if (bytesRead <= 0) break
-
-                                    limiter.acquire(bytesRead)
-
-                                    val byteBuffer = ByteBuffer.wrap(rawBuf, 0, bytesRead)
-                                    var writePos = position
-                                    while (byteBuffer.hasRemaining()) {
-                                        writePos += channel.write(byteBuffer, writePos)
-                                    }
-
-                                    position += bytesRead
-                                    segment.currentByte.set(position)
-                                    speedTracker.recordBytes(task.id, bytesRead.toLong())
-
-                                    val now = System.currentTimeMillis()
-                                    segment.lastProgressMs.set(now)
-                                    windowBytes += bytesRead
-                                    val dt = now - windowStartMs
-                                    if (dt >= 500L) {
-                                        segment.recentBytesPerSec.set((windowBytes * 1000L) / dt)
-                                        windowStartMs = now
-                                        windowBytes = 0L
-                                    }
-                                }
-                            }
-                        }
-                    } finally {
-                        watchdog?.cancel()
-                    }
-
-                    if (segment.currentByte.get() > segment.endByte.get()) {
-                        segment.done.set(true)
-                        dao.updateSegmentProgress(
-                            segmentId = segment.id,
-                            currentByte = segment.currentByte.get(),
-                            endByte = segment.endByte.get(),
-                            state = SegmentState.DONE
-                        )
-                        return
-                    } else {
-                        throw IllegalStateException("Socket closed early on segment #${segment.index}")
-                    }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (e: Throwable) {
-                    if (attempt >= maxRetries) {
-                        dao.updateSegmentProgress(
-                            segmentId = segment.id,
-                            currentByte = segment.currentByte.get(),
-                            endByte = segment.endByte.get(),
-                            state = SegmentState.ERROR
-                        )
-                        throw e
-                    }
-                    attempt++
-                    delay(800L * attempt)
-                }
-            }
-        } finally {
-            segment.active.set(false)
-        }
-    }
-
-    private suspend fun runSingleStreamDownload(
-        task: DownloadTaskEntity,
-        partFile: File,
-        totalBytesAtomic: AtomicLong,
-        downloadedAtomic: AtomicLong,
-        bufferSizeBytes: Int
-    ) {
-        val existingLen = if (partFile.exists() && task.supportsRanges) partFile.length() else 0L
-        val reqBuilder = buildRequest(task.finalUrl, task.userAgent, task.referer, task.cookieHeader).get()
-        if (existingLen > 0L) {
-            reqBuilder.header("Range", "bytes=$existingLen-")
-        }
-
-        okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
-            if (!response.isSuccessful && response.code != 206) {
-                throw IllegalStateException("HTTP ${response.code} ${response.message}")
-            }
-            val body = response.body ?: throw IllegalStateException("Empty response body")
-            val append = response.code == 206 && existingLen > 0L
-            val contentLen = body.contentLength()
-            if (contentLen > 0L) {
-                val total = if (append) existingLen + contentLen else contentLen
-                totalBytesAtomic.set(total)
-            }
-
-            var written = if (append) existingLen else 0L
-            downloadedAtomic.set(written)
-
-            val rawBuf = ByteArray(bufferSizeBytes)
-            RandomAccessFile(partFile, "rw").use { raf ->
-                if (append) {
-                    raf.seek(existingLen)
-                } else {
-                    raf.setLength(0L)
-                }
-                val input = body.byteStream()
-                while (true) {
-                    val read = input.read(rawBuf)
-                    if (read <= 0) break
-                    limiter.acquire(read)
-                    raf.write(rawBuf, 0, read)
-                    written += read
-                    downloadedAtomic.set(written)
-                    speedTracker.recordBytes(task.id, read.toLong())
-                }
-            }
-        }
-    }
-
-    private fun exportToMediaStoreDownloads(sourceFile: File, displayName: String, mimeType: String): String? {
-        return runCatching {
-            val resolver = context.contentResolver
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, displayName)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Velox")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
-            resolver.openOutputStream(uri)?.use { out ->
-                FileInputStream(sourceFile).use { input ->
-                    input.copyTo(out, bufferSize = 128 * 1024)
-                }
-            }
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            uri.toString()
-        }.getOrNull()
+        VeloxDownloadService.notifyCompleted(context, taskId, task.fileName, finalSize)
     }
 
     private fun buildRequest(
@@ -1096,49 +847,24 @@ class VeloxDownloadEngine(
             }
     }
 
-    private fun confinedTargetFile(fileName: String): File {
-        val dir = getDownloadsDirectory()
-        val safeName = UrlParser.sanitizeFileName(fileName)
-        val candidate = File(dir, safeName)
-        val basePrefix = dir.canonicalPath + File.separator
-        require(candidate.canonicalPath.startsWith(basePrefix)) {
-            "Invalid destination filename"
-        }
-        return candidate
-    }
-
-    private fun isInsideDownloadsDir(file: File): Boolean {
-        val basePrefix = getDownloadsDirectory().canonicalPath + File.separator
-        return runCatching { file.canonicalPath.startsWith(basePrefix) }.getOrDefault(false)
-    }
-
-    private fun resolveUniqueFileName(desired: String): String {
-        val dir = getDownloadsDirectory()
-        val safe = UrlParser.sanitizeFileName(desired)
-        val candidate = File(dir, safe)
-        if (!candidate.exists() && !partFileFor(candidate.absolutePath).exists()) return safe
-
-        val dotIdx = safe.lastIndexOf('.')
-        val stem = if (dotIdx > 0) safe.substring(0, dotIdx) else safe
-        val ext = if (dotIdx > 0) safe.substring(dotIdx) else ""
-        var counter = 1
-        while (counter < 1000) {
-            val next = "${stem}_($counter)$ext"
-            val f = File(dir, next)
-            if (!f.exists() && !partFileFor(f.absolutePath).exists()) return next
-            counter++
-        }
-        return "${stem}_${System.currentTimeMillis()}$ext"
-    }
-
-    private fun partFileFor(savePath: String): File = File("$savePath.veloxpart")
-
     private fun isOnUnmeteredWifi(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
         val network = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(network) ?: return false
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
+    private fun isBatteryCriticallyLow(): Boolean {
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return false
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        if (isCharging) return false
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        if (level < 0 || scale <= 0) return false
+        val pct = (level * 100) / scale
+        return pct < 15
     }
 
     private fun syncForegroundService(activeCount: Int) {
@@ -1150,7 +876,7 @@ class VeloxDownloadEngine(
     }
 
     companion object {
-        private const val MIN_MULTI_SEGMENT_BYTES = 256L * 1024L // 256 KB
-        private const val MIN_STEAL_SPLIT_BYTES = 128L * 1024L // 128 KB tail bisection
+        private const val WIFI_WAIT_REASON = "Waiting for Wi-Fi connection"
+        private const val LOW_BATTERY_REASON = "Paused — low battery (<15%)"
     }
 }

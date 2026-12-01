@@ -1,27 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Velox</string>
+    <string name="app_name">Download Text</string>
 
     <!-- Navigation -->
-    <string name="nav_transfers">Transfers</string>
+    <string name="nav_downloads">Downloads</string>
     <string name="nav_browser">Browser</string>
-    <string name="nav_speed">Speed</string>
     <string name="nav_settings">Settings</string>
 
-    <!-- Transfers Screen -->
-    <string name="transfers_title">Transfers</string>
-    <string name="transfers_search_hint">Search files or domains</string>
-    <string name="transfers_add">Add Link</string>
-    <string name="transfers_pause_all">Pause All</string>
-    <string name="transfers_resume_all">Resume All</string>
-    <string name="transfers_export_txt">Export Links (.txt)</string>
-    <string name="transfers_empty_title">No downloads yet</string>
-    <string name="transfers_empty_body">Paste a direct link or open any site in the built-in Browser to catch embedded files, pop-up downloads, and streams.</string>
-    <string name="transfers_open_browser">Open Browser</string>
-    <string name="transfers_paste_link">Paste Link</string>
+    <!-- Downloads Screen -->
+    <string name="downloads_title">Download Text</string>
+    <string name="downloads_search_hint">Search files, links, or domains</string>
+    <string name="downloads_add">Add</string>
+    <string name="downloads_pause_all">Pause All</string>
+    <string name="downloads_resume_all">Resume All</string>
+    <string name="downloads_import_txt">Import Links (.txt)</string>
+    <string name="downloads_export_txt">Export Links (.txt)</string>
+    <string name="downloads_clear_completed">Clear Completed</string>
+    <string name="downloads_empty_title">Ready to download</string>
+    <string name="downloads_empty_body">Paste any link or raw text containing URLs, import a .txt list, or open a site in Browser to catch embedded files and streams.</string>
+    <string name="downloads_open_browser">Open Browser</string>
+    <string name="downloads_paste_text">Paste Text / Link</string>
+    <string name="downloads_clipboard_prompt">Link detected in clipboard</string>
 
     <!-- Browser Screen -->
-    <string name="browser_url_hint">Search or enter website URL</string>
+    <string name="browser_url_hint">Search or enter URL</string>
     <string name="browser_detected_single">1 file detected</string>
     <string name="browser_detected_plural">%1$d files detected</string>
     <string name="browser_detected_sheet_title">Detected Files &amp; Streams</string>
@@ -30,9 +32,9 @@
     <string name="browser_desktop_mode">Desktop site</string>
 
     <!-- Add Download Sheet -->
-    <string name="add_sheet_title">New Transfer</string>
-    <string name="add_url_label">URL, Batch List, or [01-05] Range</string>
-    <string name="add_url_placeholder">https://example.com/file.zip</string>
+    <string name="add_sheet_title">Add Download</string>
+    <string name="add_url_label">Link, Raw Text, or [01-05] Range</string>
+    <string name="add_url_placeholder">Paste any URL or text containing links…</string>
     <string name="add_paste">Paste</string>
     <string name="add_inspect">Check Link</string>
     <string name="add_inspecting">Checking…</string>
@@ -44,15 +46,15 @@
     <string name="add_checksum_label">Expected SHA-256 (Optional)</string>
     <string name="add_user_agent_label">User-Agent</string>
     <string name="add_start_button">Start Download</string>
-    <string name="add_start_batch_button">Start %1$d Downloads</string>
+    <string name="add_start_batch_button">Download %1$d Links</string>
     <string name="add_open_in_browser">Open in Browser to Capture</string>
     <string name="add_range_ready">Multi-connection supported</string>
     <string name="add_single_stream">Single stream</string>
-    <string name="add_html_detected">This link is a webpage. Open it in Velox Browser to capture embedded or pop-up downloads.</string>
+    <string name="add_html_detected">This link is a webpage. Open it in Browser to capture embedded or pop-up downloads.</string>
 
     <!-- Task Detail Sheet -->
-    <string name="detail_segments_title">Active Segments</string>
-    <string name="detail_file_info_title">File Information</string>
+    <string name="detail_segments_title">Segments</string>
+    <string name="detail_file_info_title">File Details</string>
     <string name="detail_verify_hash">Verify SHA-256</string>
     <string name="detail_verifying_hash">Calculating hash…</string>
     <string name="detail_hash_match">Checksum verified</string>
@@ -60,56 +62,66 @@
     <string name="detail_open_file">Open</string>
     <string name="detail_share_file">Share</string>
     <string name="detail_copy_url">Copy URL</string>
+    <string name="detail_refresh_url">Update Link</string>
+    <string name="detail_rename_file">Rename</string>
     <string name="detail_delete_task">Delete</string>
-    <string name="detail_delete_confirm_title">Remove transfer?</string>
-    <string name="detail_delete_also_file">Also delete downloaded file from storage</string>
+    <string name="detail_delete_confirm_title">Remove download?</string>
+    <string name="detail_delete_also_file">Also delete file from storage</string>
 
-    <!-- Speed Screen -->
-    <string name="speed_title">Speed</string>
+    <!-- Speed & Bandwidth Sheet -->
+    <string name="speed_sheet_title">Speed &amp; Bandwidth</string>
     <string name="speed_limit_title">Bandwidth Cap</string>
     <string name="speed_unlimited">Unlimited</string>
-    <string name="speed_queue_title">Queue Control</string>
-    <string name="speed_clear_completed">Clear Completed</string>
 
     <!-- Settings Screen -->
     <string name="settings_title">Settings</string>
-    <string name="settings_section_speed">Speed &amp; Acceleration</string>
-    <string name="settings_section_network">Network</string>
-    <string name="settings_section_browser">Built-in Browser</string>
-    <string name="settings_section_storage">Storage</string>
+    <string name="settings_section_speed">Speed &amp; Engine</string>
+    <string name="settings_section_network">Network &amp; Battery</string>
+    <string name="settings_section_browser">Browser &amp; Privacy</string>
+    <string name="settings_section_storage">Storage &amp; Links</string>
     <string name="settings_section_about">App Info</string>
-    <string name="settings_turbo_mode">Intelligent Turbo Scaling</string>
-    <string name="settings_turbo_mode_desc">Auto-scale parallel connections, rotate CDN edge IPs, and rescue stalled sockets</string>
-    <string name="settings_default_segments">Max Connections per File</string>
+    <string name="settings_turbo_mode">Adaptive Turbo Scaling</string>
+    <string name="settings_turbo_mode_desc">Auto-scale parallel connections, rotate CDN edge IPs, and recover stalled sockets</string>
+    <string name="settings_default_segments">Connections per File</string>
     <string name="settings_max_concurrent">Concurrent Downloads</string>
-    <string name="settings_work_stealing">Dynamic Work Stealing</string>
-    <string name="settings_work_stealing_desc">Finished threads split remaining slow segments automatically</string>
+    <string name="settings_work_stealing">Dynamic Work-Stealing</string>
+    <string name="settings_work_stealing_desc">Finished threads split slow trailing segments automatically</string>
     <string name="settings_buffer_size">Write Buffer Size</string>
     <string name="settings_wifi_only">Wi-Fi Only</string>
-    <string name="settings_wifi_only_desc">Pause queue automatically on cellular connections</string>
+    <string name="settings_wifi_only_desc">Pause automatically on cellular and resume when Wi-Fi returns</string>
+    <string name="settings_low_battery">Pause on Low Battery</string>
+    <string name="settings_low_battery_desc">Pause active downloads below 15% when not charging</string>
     <string name="settings_auto_retry">Auto-Retry Drops</string>
-    <string name="settings_auto_retry_desc">Reconnect interrupted segments from last saved byte</string>
+    <string name="settings_auto_retry_desc">Reconnect interrupted segments from the last saved byte</string>
+    <string name="settings_clipboard_detect">Clipboard Link Banner</string>
+    <string name="settings_clipboard_detect_desc">Offer one-tap download when a URL is copied</string>
+    <string name="settings_ad_block">Block Ads &amp; Trackers</string>
+    <string name="settings_ad_block_desc">Filter common ad and analytics domains inside the built-in browser</string>
     <string name="settings_desktop_browser">Request Desktop Sites</string>
-    <string name="settings_desktop_browser_desc">Use desktop user-agent inside the built-in browser</string>
-    <string name="settings_public_export">Save to Downloads/Velox</string>
+    <string name="settings_desktop_browser_desc">Use desktop Chrome user-agent inside the built-in browser</string>
+    <string name="settings_clear_browser_data">Clear Browser Cookies &amp; Cache</string>
+    <string name="settings_public_export">Save to Downloads/DownloadText</string>
     <string name="settings_public_export_desc">Export completed files to public Downloads via MediaStore</string>
     <string name="settings_clear_temp">Clear Incomplete Temp Files</string>
 
-    <!-- Notification -->
+    <!-- Notifications -->
     <string name="notification_channel_name">Active Downloads</string>
     <string name="notification_channel_desc">Live transfer speed, progress, and pause controls</string>
+    <string name="notification_complete_channel_name">Completed Downloads</string>
+    <string name="notification_complete_channel_desc">Alerts when a download finishes</string>
     <string name="notification_action_pause_all">Pause All</string>
 
     <!-- Content Descriptions -->
-    <string name="cd_search">Search transfers</string>
+    <string name="cd_search">Search downloads</string>
     <string name="cd_close">Close</string>
     <string name="cd_pause">Pause</string>
     <string name="cd_resume">Resume</string>
     <string name="cd_retry">Retry</string>
     <string name="cd_open_file">Open file</string>
     <string name="cd_add_download">Add download</string>
-    <string name="cd_export">Export links</string>
+    <string name="cd_more_options">More options</string>
     <string name="cd_back">Back</string>
     <string name="cd_forward">Forward</string>
     <string name="cd_reload">Reload</string>
+    <string name="cd_bookmark">Toggle bookmark</string>
 </resources>

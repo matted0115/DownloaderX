@@ -1,5 +1,6 @@
 package dev.velox.downloader.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -29,18 +30,28 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SwapVert
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -51,6 +62,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -75,6 +87,7 @@ import dev.velox.downloader.data.model.TaskFilter
 import dev.velox.downloader.data.model.TaskWithSegments
 import dev.velox.downloader.engine.LiveSegmentSnapshot
 import dev.velox.downloader.engine.TaskLiveMetrics
+import dev.velox.downloader.engine.UrlParser
 import dev.velox.downloader.ui.VeloxUiState
 import dev.velox.downloader.ui.components.CategoryIconBadge
 import dev.velox.downloader.ui.components.FormatUtils
@@ -86,26 +99,42 @@ import dev.velox.downloader.ui.theme.VeloxColors
 @Composable
 fun DownloadsScreen(
     uiState: VeloxUiState,
+    clipboardUrl: String?,
+    onDismissClipboard: () -> Unit,
     onFilterSelected: (TaskFilter) -> Unit,
     onSortSelected: (SortMode) -> Unit,
     onSearchQueryChanged: (String) -> Unit,
     onOpenAddSheet: (String?) -> Unit,
+    onOpenSpeedSheet: () -> Unit,
     onOpenBrowser: () -> Unit,
+    onImportTxtFile: () -> Unit,
     onOpenTaskDetail: (Long) -> Unit,
     onPauseTask: (Long) -> Unit,
     onResumeTask: (Long) -> Unit,
     onRetryTask: (Long) -> Unit,
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit,
+    onClearCompleted: () -> Unit,
+    onBatchPause: (Set<Long>) -> Unit,
+    onBatchResume: (Set<Long>) -> Unit,
+    onBatchDelete: (Set<Long>, Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var searchExpanded by remember { mutableStateOf(false) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
+    var moreMenuExpanded by remember { mutableStateOf(false) }
 
+    var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    var deleteFilesOnBatch by remember { mutableStateOf(true) }
+
+    val inSelectionMode = selectedIds.isNotEmpty()
     val hasActive = uiState.telemetry.activeTaskCount > 0
-    val hasPausedOrFailed = uiState.allTasks.any {
-        it.task.status == DownloadStatus.PAUSED || it.task.status == DownloadStatus.FAILED
+    val completedCount = uiState.allTasks.count { it.task.status == DownloadStatus.COMPLETED }
+
+    BackHandler(enabled = inSelectionMode) {
+        selectedIds = emptySet()
     }
 
     Box(
@@ -115,163 +144,114 @@ fun DownloadsScreen(
             .statusBarsPadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Crisp One UI 7 Header
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            // Header or Multi-Select Action Bar
+            if (inSelectionMode) {
+                MultiSelectHeader(
+                    selectedCount = selectedIds.size,
+                    onClear = { selectedIds = emptySet() },
+                    onSelectAll = { selectedIds = uiState.filteredTasks.map { it.task.id }.toSet() },
+                    onPauseSelected = {
+                        onBatchPause(selectedIds)
+                        selectedIds = emptySet()
+                    },
+                    onResumeSelected = {
+                        onBatchResume(selectedIds)
+                        selectedIds = emptySet()
+                    },
+                    onExportSelected = {
+                        val chosen = uiState.allTasks.filter { it.task.id in selectedIds }.map { it.task }
+                        FormatUtils.shareExportedLinks(context, chosen)
+                        selectedIds = emptySet()
+                    },
+                    onDeleteSelected = { showBatchDeleteConfirm = true }
+                )
+            } else {
+                DownloadsHeader(
+                    uiState = uiState,
+                    hasActive = hasActive,
+                    completedCount = completedCount,
+                    searchExpanded = searchExpanded,
+                    sortMenuExpanded = sortMenuExpanded,
+                    moreMenuExpanded = moreMenuExpanded,
+                    onToggleSearch = {
+                        searchExpanded = !searchExpanded
+                        if (!searchExpanded) onSearchQueryChanged("")
+                    },
+                    onSearchQueryChanged = onSearchQueryChanged,
+                    onOpenSpeedSheet = onOpenSpeedSheet,
+                    onSortMenuToggle = { sortMenuExpanded = it },
+                    onSortSelected = onSortSelected,
+                    onMoreMenuToggle = { moreMenuExpanded = it },
+                    onPauseAll = onPauseAll,
+                    onResumeAll = onResumeAll,
+                    onImportTxtFile = onImportTxtFile,
+                    onExportTxt = { FormatUtils.shareExportedLinks(context, uiState.allTasks.map { it.task }) },
+                    onClearCompleted = onClearCompleted
+                )
+            }
+
+            // One-Tap Smart Clipboard Link Banner
+            AnimatedVisibility(
+                visible = !clipboardUrl.isNullOrBlank() && !inSelectionMode,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text(
-                            text = stringResource(R.string.transfers_title),
-                            style = MaterialTheme.typography.headlineLarge,
-                            color = VeloxColors.TextPrimary
-                        )
-                        if (hasActive) {
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "${FormatUtils.formatSpeed(uiState.telemetry.aggregateSpeedBytesPerSec)}  •  ${uiState.telemetry.activeThreadCount} threads",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = VeloxColors.CyanPrimary
-                            )
-                        } else if (uiState.allTasks.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = "${uiState.allTasks.size} item${if (uiState.allTasks.size == 1) "" else "s"}  •  ${FormatUtils.formatBytes(uiState.localStorageBytes)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = VeloxColors.TextSecondary
-                            )
-                        }
-                    }
-
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (hasActive) {
-                            IconButton(
-                                onClick = onPauseAll,
-                                modifier = Modifier.testTag("pause_all_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Pause,
-                                    contentDescription = stringResource(R.string.transfers_pause_all),
-                                    tint = VeloxColors.AmberPaused
-                                )
-                            }
-                        } else if (hasPausedOrFailed) {
-                            IconButton(
-                                onClick = onResumeAll,
-                                modifier = Modifier.testTag("resume_all_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = stringResource(R.string.transfers_resume_all),
-                                    tint = VeloxColors.CyanPrimary
-                                )
-                            }
-                        }
-
-                        IconButton(
-                            onClick = {
-                                searchExpanded = !searchExpanded
-                                if (!searchExpanded) onSearchQueryChanged("")
-                            },
-                            modifier = Modifier.testTag("downloads_search_toggle")
-                        ) {
-                            Icon(
-                                imageVector = if (searchExpanded) Icons.Rounded.Close else Icons.Rounded.Search,
-                                contentDescription = stringResource(R.string.cd_search),
-                                tint = if (searchExpanded) VeloxColors.CyanPrimary else VeloxColors.TextPrimary
-                            )
-                        }
-
-                        Box {
-                            IconButton(
-                                onClick = { sortMenuExpanded = true },
-                                modifier = Modifier.testTag("downloads_sort_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.SwapVert,
-                                    contentDescription = "Sort transfers",
-                                    tint = VeloxColors.TextPrimary
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = sortMenuExpanded,
-                                onDismissRequest = { sortMenuExpanded = false },
-                                containerColor = VeloxColors.ObsidianElevated
-                            ) {
-                                SortMode.entries.forEach { mode ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = mode.label,
-                                                color = if (mode == uiState.sortMode) VeloxColors.CyanPrimary else VeloxColors.TextPrimary,
-                                                fontWeight = if (mode == uiState.sortMode) FontWeight.SemiBold else FontWeight.Normal
-                                            )
-                                        },
-                                        onClick = {
-                                            onSortSelected(mode)
-                                            sortMenuExpanded = false
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        if (uiState.allTasks.isNotEmpty()) {
-                            IconButton(
-                                onClick = {
-                                    FormatUtils.shareExportedLinks(context, uiState.allTasks.map { it.task })
-                                },
-                                modifier = Modifier.testTag("downloads_export_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.IosShare,
-                                    contentDescription = stringResource(R.string.cd_export),
-                                    tint = VeloxColors.TextPrimary
-                                )
-                            }
-                        }
-                    }
-                }
-
-                AnimatedVisibility(
-                    visible = searchExpanded,
-                    enter = expandVertically() + fadeIn(),
-                    exit = shrinkVertically() + fadeOut()
-                ) {
-                    OutlinedTextField(
-                        value = uiState.searchQuery,
-                        onValueChange = onSearchQueryChanged,
-                        placeholder = {
-                            Text(
-                                text = stringResource(R.string.transfers_search_hint),
-                                color = VeloxColors.TextTertiary
-                            )
+                clipboardUrl?.let { raw ->
+                    val displayUrl = UrlParser.extractFirstUrl(raw) ?: raw
+                    OneUiSurfaceCard(
+                        containerColor = VeloxColors.CyanContainer,
+                        borderColor = VeloxColors.CyanPrimary.copy(alpha = 0.4f),
+                        cornerRadius = 20.dp,
+                        onClick = {
+                            onDismissClipboard()
+                            onOpenAddSheet(raw)
                         },
-                        singleLine = true,
-                        shape = RoundedCornerShape(18.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = VeloxColors.CyanPrimary,
-                            unfocusedBorderColor = VeloxColors.HairlineBorder,
-                            focusedContainerColor = VeloxColors.ObsidianCard,
-                            unfocusedContainerColor = VeloxColors.ObsidianCard,
-                            focusedTextColor = VeloxColors.TextPrimary,
-                            unfocusedTextColor = VeloxColors.TextPrimary,
-                            cursorColor = VeloxColors.CyanPrimary
-                        ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 10.dp)
-                            .testTag("downloads_search_input")
-                    )
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .testTag("clipboard_quick_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentPaste,
+                                contentDescription = null,
+                                tint = VeloxColors.CyanPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.downloads_clipboard_prompt),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = VeloxColors.CyanPrimary
+                                )
+                                Text(
+                                    text = displayUrl,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = VeloxColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = onDismissClipboard,
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = stringResource(R.string.cd_close),
+                                    tint = VeloxColors.TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
                 }
             }
 
@@ -319,10 +299,10 @@ fun DownloadsScreen(
                         }
                     }
                 }
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
             }
 
-            // Transfer List or Clean Empty State
+            // List or Clean Empty State
             if (uiState.filteredTasks.isEmpty()) {
                 EmptyTransfersState(
                     hasAnyTasks = uiState.allTasks.isNotEmpty(),
@@ -330,6 +310,7 @@ fun DownloadsScreen(
                         val clip = FormatUtils.readClipboardText(context)
                         onOpenAddSheet(clip)
                     },
+                    onImportTxtFile = onImportTxtFile,
                     onOpenBrowser = onOpenBrowser,
                     onClearFilter = {
                         onFilterSelected(TaskFilter.ALL)
@@ -342,15 +323,23 @@ fun DownloadsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(
-                        items = uiState.filteredTasks,
-                        key = { it.task.id }
-                    ) { item ->
-                        val liveMetrics = uiState.telemetry.taskMetrics[item.task.id]
+                    items(items = uiState.filteredTasks, key = { it.task.id }) { item ->
+                        val isSelected = item.task.id in selectedIds
                         TransferCard(
                             item = item,
-                            liveMetrics = liveMetrics,
-                            onClick = { onOpenTaskDetail(item.task.id) },
+                            liveMetrics = uiState.telemetry.taskMetrics[item.task.id],
+                            isSelected = isSelected,
+                            selectionMode = inSelectionMode,
+                            onClick = {
+                                if (inSelectionMode) {
+                                    selectedIds = if (isSelected) selectedIds - item.task.id else selectedIds + item.task.id
+                                } else {
+                                    onOpenTaskDetail(item.task.id)
+                                }
+                            },
+                            onLongClick = {
+                                selectedIds = if (isSelected) selectedIds - item.task.id else selectedIds + item.task.id
+                            },
                             onPause = { onPauseTask(item.task.id) },
                             onResume = { onResumeTask(item.task.id) },
                             onRetry = { onRetryTask(item.task.id) },
@@ -361,29 +350,345 @@ fun DownloadsScreen(
             }
         }
 
-        // Thumb-Reachable Floating Action Pill
-        ExtendedFloatingActionButton(
-            onClick = { onOpenAddSheet(null) },
-            containerColor = VeloxColors.CyanPrimary,
-            contentColor = VeloxColors.PitchBlack,
-            shape = RoundedCornerShape(22.dp),
-            icon = {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = stringResource(R.string.cd_add_download)
-                )
-            },
+        if (!inSelectionMode) {
+            ExtendedFloatingActionButton(
+                onClick = { onOpenAddSheet(null) },
+                containerColor = VeloxColors.CyanPrimary,
+                contentColor = VeloxColors.PitchBlack,
+                shape = RoundedCornerShape(22.dp),
+                icon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = stringResource(R.string.cd_add_download)
+                    )
+                },
+                text = {
+                    Text(
+                        text = stringResource(R.string.downloads_add),
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 16.dp)
+                    .testTag("downloads_add_fab")
+            )
+        }
+    }
+
+    if (showBatchDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirm = false },
+            containerColor = VeloxColors.ObsidianElevated,
+            titleContentColor = VeloxColors.TextPrimary,
+            textContentColor = VeloxColors.TextSecondary,
+            title = { Text("Remove ${selectedIds.size} download${if (selectedIds.size == 1) "" else "s"}?") },
             text = {
-                Text(
-                    text = stringResource(R.string.transfers_add),
-                    fontWeight = FontWeight.Bold
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { deleteFilesOnBatch = !deleteFilesOnBatch }
+                        .padding(vertical = 4.dp)
+                ) {
+                    Checkbox(
+                        checked = deleteFilesOnBatch,
+                        onCheckedChange = { deleteFilesOnBatch = it },
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = VeloxColors.CoralError,
+                            uncheckedColor = VeloxColors.TextSecondary
+                        )
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.detail_delete_also_file),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = VeloxColors.TextPrimary
+                    )
+                }
             },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 16.dp, bottom = 16.dp)
-                .testTag("transfers_add_fab")
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showBatchDeleteConfirm = false
+                        onBatchDelete(selectedIds, deleteFilesOnBatch)
+                        selectedIds = emptySet()
+                    },
+                    modifier = Modifier.testTag("confirm_batch_delete_button")
+                ) {
+                    Text("Delete", color = VeloxColors.CoralError, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDeleteConfirm = false }) {
+                    Text("Cancel", color = VeloxColors.TextSecondary)
+                }
+            }
         )
+    }
+}
+
+@Composable
+private fun DownloadsHeader(
+    uiState: VeloxUiState,
+    hasActive: Boolean,
+    completedCount: Int,
+    searchExpanded: Boolean,
+    sortMenuExpanded: Boolean,
+    moreMenuExpanded: Boolean,
+    onToggleSearch: () -> Unit,
+    onSearchQueryChanged: (String) -> Unit,
+    onOpenSpeedSheet: () -> Unit,
+    onSortMenuToggle: (Boolean) -> Unit,
+    onSortSelected: (SortMode) -> Unit,
+    onMoreMenuToggle: (Boolean) -> Unit,
+    onPauseAll: () -> Unit,
+    onResumeAll: () -> Unit,
+    onImportTxtFile: () -> Unit,
+    onExportTxt: () -> Unit,
+    onClearCompleted: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.downloads_title),
+                    style = MaterialTheme.typography.headlineLarge,
+                    color = VeloxColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    // Interactive Speed & Bandwidth Pill
+                    val limitActive = uiState.settings.globalSpeedLimitKbps > 0L
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(if (hasActive || limitActive) VeloxColors.CyanContainer else VeloxColors.ObsidianCard)
+                            .border(
+                                1.dp,
+                                if (hasActive || limitActive) VeloxColors.CyanPrimary.copy(alpha = 0.35f) else VeloxColors.HairlineBorder,
+                                RoundedCornerShape(percent = 50)
+                            )
+                            .clickable(onClick = onOpenSpeedSheet)
+                            .testTag("header_speed_pill")
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Speed,
+                            contentDescription = "Speed & bandwidth limit",
+                            tint = if (hasActive || limitActive) VeloxColors.CyanPrimary else VeloxColors.TextSecondary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = when {
+                                hasActive -> "${FormatUtils.formatSpeed(uiState.telemetry.aggregateSpeedBytesPerSec)} • ${uiState.telemetry.activeThreadCount}x"
+                                limitActive -> "Cap ${FormatUtils.formatSpeedLimit(uiState.settings.globalSpeedLimitKbps)}"
+                                else -> "Speed"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (hasActive || limitActive) VeloxColors.CyanPrimary else VeloxColors.TextSecondary
+                        )
+                    }
+                    if (!hasActive && uiState.allTasks.isNotEmpty()) {
+                        Text(
+                            text = "${uiState.allTasks.size} • ${FormatUtils.formatBytes(uiState.localStorageBytes)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VeloxColors.TextTertiary
+                        )
+                    }
+                }
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = onToggleSearch,
+                    modifier = Modifier.testTag("downloads_search_toggle")
+                ) {
+                    Icon(
+                        imageVector = if (searchExpanded) Icons.Rounded.Close else Icons.Rounded.Search,
+                        contentDescription = stringResource(R.string.cd_search),
+                        tint = if (searchExpanded) VeloxColors.CyanPrimary else VeloxColors.TextPrimary
+                    )
+                }
+
+                Box {
+                    IconButton(
+                        onClick = { onSortMenuToggle(true) },
+                        modifier = Modifier.testTag("downloads_sort_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SwapVert,
+                            contentDescription = "Sort downloads",
+                            tint = VeloxColors.TextPrimary
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = sortMenuExpanded,
+                        onDismissRequest = { onSortMenuToggle(false) },
+                        containerColor = VeloxColors.ObsidianElevated
+                    ) {
+                        SortMode.entries.forEach { mode ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = mode.label,
+                                        color = if (mode == uiState.sortMode) VeloxColors.CyanPrimary else VeloxColors.TextPrimary,
+                                        fontWeight = if (mode == uiState.sortMode) FontWeight.SemiBold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    onSortSelected(mode)
+                                    onSortMenuToggle(false)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                Box {
+                    IconButton(
+                        onClick = { onMoreMenuToggle(true) },
+                        modifier = Modifier.testTag("downloads_more_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MoreVert,
+                            contentDescription = stringResource(R.string.cd_more_options),
+                            tint = VeloxColors.TextPrimary
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = moreMenuExpanded,
+                        onDismissRequest = { onMoreMenuToggle(false) },
+                        containerColor = VeloxColors.ObsidianElevated
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.downloads_import_txt), color = VeloxColors.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Rounded.Description, null, tint = VeloxColors.CyanPrimary) },
+                            onClick = { onMoreMenuToggle(false); onImportTxtFile() }
+                        )
+                        if (uiState.allTasks.isNotEmpty()) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.downloads_export_txt), color = VeloxColors.TextPrimary) },
+                                leadingIcon = { Icon(Icons.Rounded.IosShare, null, tint = VeloxColors.TextSecondary) },
+                                onClick = { onMoreMenuToggle(false); onExportTxt() }
+                            )
+                        }
+                        if (hasActive) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.downloads_pause_all), color = VeloxColors.AmberPaused) },
+                                leadingIcon = { Icon(Icons.Rounded.Pause, null, tint = VeloxColors.AmberPaused) },
+                                onClick = { onMoreMenuToggle(false); onPauseAll() }
+                            )
+                        } else if (uiState.allTasks.any { it.task.status == DownloadStatus.PAUSED || it.task.status == DownloadStatus.FAILED }) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.downloads_resume_all), color = VeloxColors.CyanPrimary) },
+                                leadingIcon = { Icon(Icons.Rounded.PlayArrow, null, tint = VeloxColors.CyanPrimary) },
+                                onClick = { onMoreMenuToggle(false); onResumeAll() }
+                            )
+                        }
+                        if (completedCount > 0) {
+                            DropdownMenuItem(
+                                text = { Text("${stringResource(R.string.downloads_clear_completed)} ($completedCount)", color = VeloxColors.TextPrimary) },
+                                leadingIcon = { Icon(Icons.Rounded.DeleteSweep, null, tint = VeloxColors.TextSecondary) },
+                                onClick = { onMoreMenuToggle(false); onClearCompleted() }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = searchExpanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            OutlinedTextField(
+                value = uiState.searchQuery,
+                onValueChange = onSearchQueryChanged,
+                placeholder = {
+                    Text(stringResource(R.string.downloads_search_hint), color = VeloxColors.TextTertiary)
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(18.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = VeloxColors.CyanPrimary,
+                    unfocusedBorderColor = VeloxColors.HairlineBorder,
+                    focusedContainerColor = VeloxColors.ObsidianCard,
+                    unfocusedContainerColor = VeloxColors.ObsidianCard,
+                    focusedTextColor = VeloxColors.TextPrimary,
+                    unfocusedTextColor = VeloxColors.TextPrimary,
+                    cursorColor = VeloxColors.CyanPrimary
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp)
+                    .testTag("downloads_search_input")
+            )
+        }
+    }
+}
+
+@Composable
+private fun MultiSelectHeader(
+    selectedCount: Int,
+    onClear: () -> Unit,
+    onSelectAll: () -> Unit,
+    onPauseSelected: () -> Unit,
+    onResumeSelected: () -> Unit,
+    onExportSelected: () -> Unit,
+    onDeleteSelected: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(VeloxColors.ObsidianElevated)
+            .border(1.dp, VeloxColors.CyanPrimary.copy(alpha = 0.35f), RoundedCornerShape(20.dp))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = onClear) {
+            Icon(Icons.Rounded.Close, contentDescription = "Cancel selection", tint = VeloxColors.TextPrimary)
+        }
+        Text(
+            text = "$selectedCount selected",
+            style = MaterialTheme.typography.titleMedium,
+            color = VeloxColors.CyanPrimary,
+            modifier = Modifier.weight(1f)
+        )
+        IconButton(onClick = onSelectAll) {
+            Icon(Icons.Rounded.SelectAll, contentDescription = "Select all", tint = VeloxColors.TextPrimary)
+        }
+        IconButton(onClick = onResumeSelected) {
+            Icon(Icons.Rounded.PlayArrow, contentDescription = "Resume selected", tint = VeloxColors.CyanPrimary)
+        }
+        IconButton(onClick = onPauseSelected) {
+            Icon(Icons.Rounded.Pause, contentDescription = "Pause selected", tint = VeloxColors.AmberPaused)
+        }
+        IconButton(onClick = onExportSelected) {
+            Icon(Icons.Rounded.IosShare, contentDescription = "Export selected", tint = VeloxColors.TextSecondary)
+        }
+        IconButton(onClick = onDeleteSelected) {
+            Icon(Icons.Rounded.Delete, contentDescription = "Delete selected", tint = VeloxColors.CoralError)
+        }
     }
 }
 
@@ -391,7 +696,10 @@ fun DownloadsScreen(
 private fun TransferCard(
     item: TaskWithSegments,
     liveMetrics: TaskLiveMetrics?,
+    isSelected: Boolean,
+    selectionMode: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onRetry: () -> Unit,
@@ -417,15 +725,19 @@ private fun TransferCard(
             )
         }
 
+    val cardBg = if (isSelected) VeloxColors.CyanContainer else VeloxColors.ObsidianCard
+    val cardBorder = when {
+        isSelected -> VeloxColors.CyanPrimary
+        task.status == DownloadStatus.DOWNLOADING -> VeloxColors.CyanPrimary.copy(alpha = 0.35f)
+        else -> VeloxColors.HairlineBorder
+    }
+
     OneUiSurfaceCard(
-        containerColor = VeloxColors.ObsidianCard,
-        borderColor = if (task.status == DownloadStatus.DOWNLOADING) {
-            VeloxColors.CyanPrimary.copy(alpha = 0.35f)
-        } else {
-            VeloxColors.HairlineBorder
-        },
+        containerColor = cardBg,
+        borderColor = cardBorder,
         cornerRadius = 22.dp,
         onClick = onClick,
+        onLongClick = onLongClick,
         modifier = Modifier
             .fillMaxWidth()
             .testTag("download_task_card_${task.id}")
@@ -435,7 +747,25 @@ private fun TransferCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                CategoryIconBadge(category = task.category)
+                if (selectionMode) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (isSelected) VeloxColors.CyanPrimary else VeloxColors.ObsidianElevated),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = if (isSelected) "Selected" else "Not selected",
+                            tint = if (isSelected) VeloxColors.PitchBlack else VeloxColors.TextTertiary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                } else {
+                    CategoryIconBadge(category = task.category)
+                }
+
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -460,58 +790,36 @@ private fun TransferCard(
                         )
                     }
                 }
-                Spacer(modifier = Modifier.width(8.dp))
 
-                val action = when (task.status) {
-                    DownloadStatus.DOWNLOADING, DownloadStatus.PROBING, DownloadStatus.QUEUED ->
-                        CardAction(
-                            Icons.Rounded.Pause,
-                            stringResource(R.string.cd_pause),
-                            VeloxColors.CyanContainer,
-                            VeloxColors.CyanPrimary,
-                            onPause
-                        )
-                    DownloadStatus.PAUSED ->
-                        CardAction(
-                            Icons.Rounded.PlayArrow,
-                            stringResource(R.string.cd_resume),
-                            VeloxColors.ObsidianElevated,
-                            VeloxColors.TextPrimary,
-                            onResume
-                        )
-                    DownloadStatus.FAILED ->
-                        CardAction(
-                            Icons.Rounded.Refresh,
-                            stringResource(R.string.cd_retry),
-                            VeloxColors.CoralContainer,
-                            VeloxColors.CoralError,
-                            onRetry
-                        )
-                    DownloadStatus.COMPLETED ->
-                        CardAction(
-                            Icons.Rounded.FileOpen,
-                            stringResource(R.string.cd_open_file),
-                            VeloxColors.EmeraldContainer,
-                            VeloxColors.EmeraldSuccess,
-                            onOpenFile
-                        )
-                }
+                if (!selectionMode) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    val action = when (task.status) {
+                        DownloadStatus.DOWNLOADING, DownloadStatus.PROBING, DownloadStatus.QUEUED ->
+                            CardAction(Icons.Rounded.Pause, stringResource(R.string.cd_pause), VeloxColors.CyanContainer, VeloxColors.CyanPrimary, onPause)
+                        DownloadStatus.PAUSED ->
+                            CardAction(Icons.Rounded.PlayArrow, stringResource(R.string.cd_resume), VeloxColors.ObsidianElevated, VeloxColors.TextPrimary, onResume)
+                        DownloadStatus.FAILED ->
+                            CardAction(Icons.Rounded.Refresh, stringResource(R.string.cd_retry), VeloxColors.CoralContainer, VeloxColors.CoralError, onRetry)
+                        DownloadStatus.COMPLETED ->
+                            CardAction(Icons.Rounded.FileOpen, stringResource(R.string.cd_open_file), VeloxColors.EmeraldContainer, VeloxColors.EmeraldSuccess, onOpenFile)
+                    }
 
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(action.bg)
-                        .clickable(onClick = action.onClick)
-                        .testTag("task_action_button_${task.id}"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = action.icon,
-                        contentDescription = action.desc,
-                        tint = action.tint,
-                        modifier = Modifier.size(22.dp)
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(action.bg)
+                            .clickable(onClick = action.onClick)
+                            .testTag("task_action_button_${task.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = action.icon,
+                            contentDescription = action.desc,
+                            tint = action.tint,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                 }
             }
 
@@ -549,11 +857,7 @@ private fun TransferCard(
                 ) {
                     if (task.status == DownloadStatus.DOWNLOADING) {
                         if (activeThreads > 1) {
-                            Text(
-                                text = "${activeThreads}x",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = VeloxColors.SkyGlow
-                            )
+                            Text("${activeThreads}x", style = MaterialTheme.typography.labelSmall, color = VeloxColors.SkyGlow)
                         }
                         Text(
                             text = FormatUtils.formatSpeed(speed),
@@ -562,17 +866,13 @@ private fun TransferCard(
                             fontWeight = FontWeight.SemiBold
                         )
                         if (eta > 0L) {
-                            Text(
-                                text = FormatUtils.formatEta(eta),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = VeloxColors.TextTertiary
-                            )
+                            Text(FormatUtils.formatEta(eta), style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
                         }
-                    } else if (task.status == DownloadStatus.FAILED && task.errorMessage.isNotBlank()) {
+                    } else if ((task.status == DownloadStatus.FAILED || task.status == DownloadStatus.PAUSED) && task.errorMessage.isNotBlank()) {
                         Text(
                             text = task.errorMessage,
                             style = MaterialTheme.typography.labelSmall,
-                            color = VeloxColors.CoralError,
+                            color = if (task.status == DownloadStatus.FAILED) VeloxColors.CoralError else VeloxColors.AmberPaused,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -580,11 +880,7 @@ private fun TransferCard(
                         Text(
                             text = FormatUtils.formatPercent(downloaded, total),
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (task.status == DownloadStatus.COMPLETED) {
-                                VeloxColors.EmeraldSuccess
-                            } else {
-                                VeloxColors.TextTertiary
-                            }
+                            color = if (task.status == DownloadStatus.COMPLETED) VeloxColors.EmeraldSuccess else VeloxColors.TextTertiary
                         )
                     }
                 }
@@ -605,6 +901,7 @@ private data class CardAction(
 private fun EmptyTransfersState(
     hasAnyTasks: Boolean,
     onPasteClipboard: () -> Unit,
+    onImportTxtFile: () -> Unit,
     onOpenBrowser: () -> Unit,
     onClearFilter: () -> Unit
 ) {
@@ -616,7 +913,7 @@ private fun EmptyTransfersState(
         verticalArrangement = Arrangement.Center
     ) {
         Text(
-            text = if (hasAnyTasks) "No matching transfers" else stringResource(R.string.transfers_empty_title),
+            text = if (hasAnyTasks) "No matching downloads" else stringResource(R.string.downloads_empty_title),
             style = MaterialTheme.typography.headlineMedium,
             color = VeloxColors.TextPrimary
         )
@@ -625,9 +922,9 @@ private fun EmptyTransfersState(
 
         Text(
             text = if (hasAnyTasks) {
-                "Clear your search or switch back to All to see your transfers."
+                "Clear your search or switch back to All to see your downloads."
             } else {
-                stringResource(R.string.transfers_empty_body)
+                stringResource(R.string.downloads_empty_body)
             },
             style = MaterialTheme.typography.bodyMedium,
             color = VeloxColors.TextSecondary,
@@ -648,49 +945,55 @@ private fun EmptyTransfersState(
                 Text("Show All", color = VeloxColors.CyanPrimary)
             }
         } else {
+            Button(
+                onClick = onPasteClipboard,
+                shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.CyanPrimary,
+                    contentColor = VeloxColors.PitchBlack
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .testTag("empty_paste_clipboard_button")
+            ) {
+                Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(stringResource(R.string.downloads_paste_text), fontWeight = FontWeight.Bold)
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
             Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 OutlinedButton(
-                    onClick = onPasteClipboard,
+                    onClick = onImportTxtFile,
                     shape = RoundedCornerShape(18.dp),
                     border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
                     modifier = Modifier
                         .weight(1f)
-                        .height(52.dp)
-                        .testTag("empty_paste_clipboard_button")
+                        .height(50.dp)
+                        .testTag("empty_import_txt_button")
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentPaste,
-                        contentDescription = null,
-                        tint = VeloxColors.TextPrimary,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    Icon(Icons.Rounded.Description, contentDescription = null, tint = VeloxColors.TextPrimary, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.transfers_paste_link), color = VeloxColors.TextPrimary)
+                    Text("Import .txt", color = VeloxColors.TextPrimary)
                 }
 
-                Button(
+                OutlinedButton(
                     onClick = onOpenBrowser,
                     shape = RoundedCornerShape(18.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = VeloxColors.ObsidianElevated,
-                        contentColor = VeloxColors.TextPrimary
-                    ),
+                    border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
                     modifier = Modifier
                         .weight(1f)
-                        .height(52.dp)
+                        .height(50.dp)
                         .testTag("empty_open_browser_button")
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Language,
-                        contentDescription = null,
-                        tint = VeloxColors.CyanPrimary,
-                        modifier = Modifier.size(18.dp)
-                    )
+                    Icon(Icons.Rounded.Language, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.transfers_open_browser), fontWeight = FontWeight.SemiBold)
+                    Text(stringResource(R.string.downloads_open_browser), color = VeloxColors.TextPrimary)
                 }
             }
         }

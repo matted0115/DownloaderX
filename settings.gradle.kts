@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Velox"
+rootProject.name = "Download Text"
 include(":app")

@@ -1,16 +1,17 @@
-# Velox
+# Download Text
 
-High-speed AMOLED pitch-black download manager and embedded web sniffer built exclusively for **Android 15+ (API 35+)** and **64-bit `arm64-v8a`**, tuned for **Samsung One UI 7** at **480 DPI**.
+AMOLED pitch-black multi-segment download manager and text link extractor engineered exclusively for **Android 15+ (API 35+)** and **64-bit `arm64-v8a`**, tuned for **Samsung One UI 7** at **480 DPI**.
 
-## Capabilities
+## Features
 
-- **Intelligent Multi-Segment Turbo Engine**: Dynamically scales up to 24 parallel HTTP/HTTPS byte-range connections, rotates multi-IP CDN edges via `FastDnsCache`, configures 512 KB TCP receive windows, performs ETA-guided slow-segment work-stealing down to 128 KB tails, and automatically recycles stalled sockets.
-- **Built-in Smart Download Browser**: Captures embedded website downloads, `window.open` / `target="_blank"` pop-up downloads, countdown redirects, authenticated session cookies/referer headers, HLS (`.m3u8`) streams with AES-128 support, and JavaScript `blob:` / `data:` downloads across all file formats.
-- **Pure AMOLED Dark-Only Interface**: True `#000000` canvas, Samsung One UI 7 squircle cards, bottom-reachable actions, real-time multi-segment progress visualization, and tabular throughput charts.
-- **English-Only `arm64-v8a` Packaging**: Strictly English (`en`) resources and `arm64-v8a` native ABI filtering, with zero-permission `MediaStore.Downloads` export to `Downloads/Velox`.
+- **Text & Link Extractor**: Paste any raw text, chat message, `.txt` file, or highlight text in any app (`Download Text` action) to automatically extract and batch-queue every HTTP/HTTPS link or `[01-10]` range.
+- **High-Throughput Multi-Segment Engine**: Scales up to 24 parallel byte-range connections with multi-IP CDN rotation, 512 KB TCP receive windows, ETA-guided dynamic work-stealing, automatic stall recovery, instant socket cancellation, and expired-link URL refresh without losing progress.
+- **Zero-Idle Battery Efficiency**: Demand-driven telemetry loop sleeps completely when no downloads are active, live Wi-Fi-only `NetworkCallback` enforcement, low-battery auto-pause (<15%), and Android 15 `dataSync` foreground service timeout handling.
+- **Built-in AMOLED Smart Browser**: Captures embedded downloads, pop-up redirects, authenticated cookies/referer headers, HLS (`.m3u8`) streams with AES-128 decryption, and `blob:`/`data:` files, complete with bookmarks and ad/tracker domain blocking.
+- **Pure AMOLED Pitch-Black UI**: True `#000000` canvas, Samsung One UI 7 rounded cards, thumb-zone actions, multi-select batch controls, and zero-permission `MediaStore.Downloads` export to `Downloads/DownloadText`.
 
-## GitHub Actions APK Builds & Seamless In-Place Updates
+## Automatic GitHub Actions APK Builds & Seamless Updates
 
-Pushing to `main`/`master`, tagging `v*`, or manually running **Build Velox APK** in the **Actions** tab automatically compiles and uploads a signed `Velox-v<version>-arm64-v8a-android15.apk`.
+Every push to GitHub automatically compiles and uploads **`download-text.apk`** using Node.js 24 (`actions/checkout@v6`, `actions/setup-java@v5`, `gradle/actions/setup-gradle@v5`, `actions/upload-artifact@v6`).
 
-- **No uninstall required on updates**: Every workflow run uses the exact same persistent signing keystore (`debug.keystore.base64` by default, or your optional `VELOX_KEYSTORE_BASE64` repository secret) and automatically increments `versionCode` (`100 + github.run_number`), while preserving your local Room database via non-destructive migrations.
+- **In-place updates without uninstalling**: Builds preserve the exact same `applicationId` (`dev.velox.downloader`) and persistent signing keystore (`debug.keystore.base64` or `VELOX_KEYSTORE_BASE64` secret), while monotonically incrementing `versionCode` (`200 + github.run_number`) and keeping local database migrations intact.

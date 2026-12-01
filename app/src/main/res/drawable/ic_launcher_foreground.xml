@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/velox_icon_foreground"
+        android:drawable="@drawable/download_text_icon_fg_1796150204462"
         android:gravity="center" />
 </layer-list>

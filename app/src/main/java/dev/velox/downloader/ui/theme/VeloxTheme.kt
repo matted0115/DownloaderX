@@ -16,35 +16,36 @@ import androidx.compose.ui.unit.sp
 import dev.velox.downloader.R
 
 /**
- * Pure AMOLED Pitch-Black dark-only palette tuned for Samsung One UI 7 (480 DPI).
+ * Pure AMOLED Pitch-Black dark-only design system engineered for Android 15+,
+ * Samsung One UI 7, and 480 DPI OLED panels.
  */
 object VeloxColors {
     val PitchBlack = Color(0xFF000000)
-    val ObsidianSurface = Color(0xFF080A0E)
-    val ObsidianCard = Color(0xFF0F1218)
-    val ObsidianElevated = Color(0xFF171C24)
-    val HairlineBorder = Color(0xFF1F2633)
-    val SubtleDivider = Color(0xFF161B24)
+    val ObsidianSurface = Color(0xFF07090D)
+    val ObsidianCard = Color(0xFF0D1117)
+    val ObsidianElevated = Color(0xFF151B24)
+    val HairlineBorder = Color(0xFF1E2634)
+    val SubtleDivider = Color(0xFF151B24)
 
-    val CyanPrimary = Color(0xFF00D2FF)
+    val CyanPrimary = Color(0xFF00D8FF)
     val CyanMuted = Color(0xFF00A8CC)
-    val CyanContainer = Color(0xFF05242E)
+    val CyanContainer = Color(0xFF042530)
     val SkyGlow = Color(0xFF38BDF8)
 
-    val EmeraldSuccess = Color(0xFF10B981)
-    val EmeraldContainer = Color(0xFF06261C)
+    val EmeraldSuccess = Color(0xFF10D98A)
+    val EmeraldContainer = Color(0xFF05271B)
 
-    val AmberPaused = Color(0xFFFF9F0A)
-    val AmberContainer = Color(0xFF2B1C04)
+    val AmberPaused = Color(0xFFFFAB2E)
+    val AmberContainer = Color(0xFF2B1C05)
 
-    val CoralError = Color(0xFFFF453A)
-    val CoralContainer = Color(0xFF2E0B0D)
+    val CoralError = Color(0xFFFF4D5E)
+    val CoralContainer = Color(0xFF2E0B10)
 
     val VioletAccent = Color(0xFFA78BFA)
 
     val TextPrimary = Color(0xFFFFFFFF)
-    val TextSecondary = Color(0xFF8E98A8)
-    val TextTertiary = Color(0xFF5D6778)
+    val TextSecondary = Color(0xFF94A0B2)
+    val TextTertiary = Color(0xFF606C80)
 }
 
 private val VeloxAmoledColorScheme = darkColorScheme(
@@ -70,7 +71,7 @@ private val VeloxAmoledColorScheme = darkColorScheme(
     surfaceContainerLow = VeloxColors.ObsidianSurface,
     surfaceContainer = VeloxColors.ObsidianCard,
     surfaceContainerHigh = VeloxColors.ObsidianElevated,
-    surfaceContainerHighest = Color(0xFF202734),
+    surfaceContainerHighest = Color(0xFF1E2634),
     outline = VeloxColors.HairlineBorder,
     outlineVariant = VeloxColors.SubtleDivider,
     error = VeloxColors.CoralError,
@@ -103,23 +104,23 @@ val VeloxTypography = Typography(
     displaySmall = TextStyle(
         fontFamily = SpaceGroteskFont,
         fontWeight = FontWeight.Bold,
-        fontSize = 32.sp,
-        lineHeight = 38.sp,
-        letterSpacing = (-0.8).sp,
+        fontSize = 30.sp,
+        lineHeight = 36.sp,
+        letterSpacing = (-0.7).sp,
         fontFeatureSettings = "tnum"
     ),
     headlineLarge = TextStyle(
         fontFamily = SpaceGroteskFont,
         fontWeight = FontWeight.Bold,
-        fontSize = 28.sp,
-        lineHeight = 34.sp,
+        fontSize = 26.sp,
+        lineHeight = 32.sp,
         letterSpacing = (-0.5).sp
     ),
     headlineMedium = TextStyle(
         fontFamily = SpaceGroteskFont,
         fontWeight = FontWeight.SemiBold,
-        fontSize = 21.sp,
-        lineHeight = 27.sp,
+        fontSize = 20.sp,
+        lineHeight = 26.sp,
         letterSpacing = (-0.3).sp
     ),
     titleLarge = TextStyle(
