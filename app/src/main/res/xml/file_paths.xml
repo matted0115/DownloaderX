@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="velox_downloads" path="downloads/" />
+    <external-files-path name="velox_external_downloads" path="Downloads/" />
+    <cache-path name="velox_exports" path="exports/" />
+</paths>

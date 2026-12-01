@@ -1,0 +1,38 @@
+package dev.velox.downloader
+
+import android.app.Application
+import dev.velox.downloader.data.db.VeloxDatabase
+import dev.velox.downloader.data.prefs.VeloxPreferences
+import dev.velox.downloader.data.repository.DownloadRepository
+import dev.velox.downloader.engine.VeloxDownloadEngine
+
+class VeloxApplication : Application() {
+
+    lateinit var database: VeloxDatabase
+        private set
+
+    lateinit var preferences: VeloxPreferences
+        private set
+
+    lateinit var downloadEngine: VeloxDownloadEngine
+        private set
+
+    lateinit var repository: DownloadRepository
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        database = VeloxDatabase.getInstance(this)
+        preferences = VeloxPreferences(this)
+        downloadEngine = VeloxDownloadEngine(
+            context = this,
+            dao = database.veloxDao(),
+            preferences = preferences
+        )
+        repository = DownloadRepository(
+            dao = database.veloxDao(),
+            preferences = preferences,
+            engine = downloadEngine
+        )
+    }
+}

@@ -1,0 +1,306 @@
+package dev.velox.downloader.ui.navigation
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import dev.velox.downloader.ui.VeloxViewModel
+import dev.velox.downloader.ui.components.VeloxBottomNavBar
+import dev.velox.downloader.ui.components.VeloxTab
+import dev.velox.downloader.ui.screens.AddDownloadSheet
+import dev.velox.downloader.ui.screens.BrowserScreen
+import dev.velox.downloader.ui.screens.DownloadsScreen
+import dev.velox.downloader.ui.screens.EngineMonitorScreen
+import dev.velox.downloader.ui.screens.SettingsScreen
+import dev.velox.downloader.ui.screens.TaskDetailSheet
+import dev.velox.downloader.ui.theme.VeloxColors
+import kotlinx.serialization.Serializable
+
+@Serializable
+data object TransfersRoute
+
+@Serializable
+data object BrowserRoute
+
+@Serializable
+data object SpeedRoute
+
+@Serializable
+data object SettingsRoute
+
+@Composable
+fun VeloxApp(
+    viewModel: VeloxViewModel
+) {
+    val context = LocalContext.current
+    val navController = rememberNavController()
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val probeState by viewModel.probeState.collectAsStateWithLifecycle()
+    val hashingTaskIds by viewModel.hashingTaskIds.collectAsStateWithLifecycle()
+    val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
+    val pendingIncomingUrl by viewModel.pendingIncomingUrl.collectAsStateWithLifecycle()
+    val browserLaunchUrl by viewModel.browserLaunchUrl.collectAsStateWithLifecycle()
+
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    var showAddSheet by remember { mutableStateOf(false) }
+    var addSheetInitialUrl by remember { mutableStateOf<String?>(null) }
+    var selectedTaskId by remember { mutableStateOf<Long?>(null) }
+    var activeBrowserUrl by remember { mutableStateOf<String?>(null) }
+
+    var notificationsGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        notificationsGranted = granted
+    }
+
+    fun navigateToTab(tab: VeloxTab) {
+        val targetRoute: Any = when (tab) {
+            VeloxTab.TRANSFERS -> TransfersRoute
+            VeloxTab.BROWSER -> BrowserRoute
+            VeloxTab.SPEED -> SpeedRoute
+            VeloxTab.SETTINGS -> SettingsRoute
+        }
+        navController.navigate(targetRoute) {
+            popUpTo(navController.graph.startDestinationId) {
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (!notificationsGranted) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    LaunchedEffect(pendingIncomingUrl) {
+        if (!pendingIncomingUrl.isNullOrBlank()) {
+            addSheetInitialUrl = viewModel.consumeIncomingUrl()
+            showAddSheet = true
+        }
+    }
+
+    LaunchedEffect(browserLaunchUrl) {
+        val url = viewModel.consumeBrowserLaunchUrl()
+        if (!url.isNullOrBlank()) {
+            activeBrowserUrl = url
+            navigateToTab(VeloxTab.BROWSER)
+        }
+    }
+
+    LaunchedEffect(statusBanner) {
+        statusBanner?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearBanner()
+        }
+    }
+
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentDest = navBackStackEntry?.destination
+    val currentTab = when {
+        currentDest?.hasRoute<BrowserRoute>() == true -> VeloxTab.BROWSER
+        currentDest?.hasRoute<SpeedRoute>() == true -> VeloxTab.SPEED
+        currentDest?.hasRoute<SettingsRoute>() == true -> VeloxTab.SETTINGS
+        else -> VeloxTab.TRANSFERS
+    }
+
+    Scaffold(
+        containerColor = VeloxColors.PitchBlack,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = {
+            SnackbarHost(hostState = snackbarHostState) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    containerColor = VeloxColors.ObsidianElevated,
+                    contentColor = VeloxColors.TextPrimary,
+                    actionColor = VeloxColors.CyanPrimary,
+                    shape = RoundedCornerShape(16.dp)
+                )
+            }
+        },
+        bottomBar = {
+            VeloxBottomNavBar(
+                selectedTab = currentTab,
+                activeCount = uiState.telemetry.activeTaskCount,
+                onSelectTab = ::navigateToTab
+            )
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(VeloxColors.PitchBlack)
+                .padding(bottom = innerPadding.calculateBottomPadding())
+        ) {
+            NavHost(
+                navController = navController,
+                startDestination = TransfersRoute,
+                enterTransition = { EnterTransition.None },
+                exitTransition = { ExitTransition.None }
+            ) {
+                composable<TransfersRoute> {
+                    DownloadsScreen(
+                        uiState = uiState,
+                        onFilterSelected = viewModel::setFilter,
+                        onSortSelected = viewModel::setSortMode,
+                        onSearchQueryChanged = viewModel::setSearchQuery,
+                        onOpenAddSheet = { initial ->
+                            addSheetInitialUrl = initial
+                            showAddSheet = true
+                        },
+                        onOpenBrowser = { navigateToTab(VeloxTab.BROWSER) },
+                        onOpenTaskDetail = { taskId -> selectedTaskId = taskId },
+                        onPauseTask = viewModel::pauseTask,
+                        onResumeTask = viewModel::resumeTask,
+                        onRetryTask = viewModel::retryTask,
+                        onPauseAll = viewModel::pauseAll,
+                        onResumeAll = viewModel::resumeAll
+                    )
+                }
+
+                composable<BrowserRoute> {
+                    BrowserScreen(
+                        initialUrl = activeBrowserUrl,
+                        defaultSegments = uiState.settings.defaultSegments,
+                        desktopMode = uiState.settings.desktopModeBrowser,
+                        onToggleDesktopMode = viewModel::setDesktopModeBrowser,
+                        onDownloadCaptured = { resource, fileName, segments ->
+                            viewModel.enqueueCapturedResource(resource, fileName, segments)
+                        },
+                        onBlobDownloaded = { fileName, mimeType, sourceUrl, bytes ->
+                            viewModel.importBlobDownload(fileName, mimeType, sourceUrl, bytes)
+                        },
+                        onBannerMessage = viewModel::showBanner
+                    )
+                }
+
+                composable<SpeedRoute> {
+                    EngineMonitorScreen(
+                        uiState = uiState,
+                        onSetSpeedLimitKbps = viewModel::setGlobalSpeedLimitKbps,
+                        onPauseAll = viewModel::pauseAll,
+                        onResumeAll = viewModel::resumeAll,
+                        onClearCompleted = viewModel::clearCompleted
+                    )
+                }
+
+                composable<SettingsRoute> {
+                    SettingsScreen(
+                        uiState = uiState,
+                        notificationsGranted = notificationsGranted,
+                        onRequestNotifications = {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        },
+                        onSetTurboMode = viewModel::setTurboModeEnabled,
+                        onSetDefaultSegments = viewModel::setDefaultSegments,
+                        onSetMaxConcurrent = viewModel::setMaxConcurrentTasks,
+                        onSetWorkStealing = viewModel::setWorkStealingEnabled,
+                        onSetBufferSizeKb = viewModel::setBufferSizeKb,
+                        onSetWifiOnly = viewModel::setWifiOnly,
+                        onSetAutoRetry = viewModel::setAutoRetry,
+                        onSetDesktopBrowser = viewModel::setDesktopModeBrowser,
+                        onSetPublicExport = viewModel::setExportToPublicDownloads,
+                        onSetDefaultUserAgent = viewModel::setDefaultUserAgentPreset,
+                        onClearTempFiles = viewModel::clearTempFiles
+                    )
+                }
+            }
+        }
+    }
+
+    if (showAddSheet) {
+        AddDownloadSheet(
+            initialUrl = addSheetInitialUrl,
+            defaultSegments = uiState.settings.defaultSegments,
+            defaultUserAgent = uiState.settings.defaultUserAgentPreset,
+            probeState = probeState,
+            onProbeUrl = viewModel::probeUrl,
+            onResetProbe = viewModel::resetProbe,
+            onOpenInBrowser = { targetUrl ->
+                showAddSheet = false
+                addSheetInitialUrl = null
+                viewModel.requestOpenInBrowser(targetUrl)
+            },
+            onSubmit = { rawInput, fileName, segments, userAgent, referer, cookieHeader, checksum ->
+                val count = viewModel.enqueueFromInput(
+                    rawUrlInput = rawInput,
+                    explicitFileName = fileName,
+                    segmentCount = segments,
+                    userAgent = userAgent,
+                    referer = referer,
+                    cookieHeader = cookieHeader,
+                    expectedChecksum = checksum
+                )
+                if (count > 0) {
+                    showAddSheet = false
+                    addSheetInitialUrl = null
+                }
+            },
+            onDismiss = {
+                showAddSheet = false
+                addSheetInitialUrl = null
+            }
+        )
+    }
+
+    val detailItem = selectedTaskId?.let { id ->
+        uiState.allTasks.firstOrNull { it.task.id == id }
+    }
+    if (detailItem != null) {
+        TaskDetailSheet(
+            item = detailItem,
+            liveMetrics = uiState.telemetry.taskMetrics[detailItem.task.id],
+            isHashing = detailItem.task.id in hashingTaskIds,
+            onPause = { viewModel.pauseTask(detailItem.task.id) },
+            onResume = { viewModel.resumeTask(detailItem.task.id) },
+            onRetry = { viewModel.retryTask(detailItem.task.id) },
+            onVerifySha256 = { viewModel.verifySha256(detailItem.task.id) },
+            onDelete = { deleteFile ->
+                val id = detailItem.task.id
+                selectedTaskId = null
+                viewModel.deleteTask(id, deleteFile)
+            },
+            onDismiss = { selectedTaskId = null }
+        )
+    }
+}

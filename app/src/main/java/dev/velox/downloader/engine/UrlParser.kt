@@ -1,0 +1,147 @@
+package dev.velox.downloader.engine
+
+import dev.velox.downloader.data.model.ParsedLinkEntry
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
+
+object UrlParser {
+
+    private val rangePattern = Regex("""\[(\d+)-(\d+)]""")
+    private val filenameStarPattern = Regex("""filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)""")
+    private val filenameQuotedPattern = Regex("""filename\s*=\s*"([^"]+)"""")
+    private val filenameBarePattern = Regex("""filename\s*=\s*([^;\r\n]+)""")
+
+    fun parseBatchInput(rawInput: String): List<ParsedLinkEntry> {
+        val entries = mutableListOf<ParsedLinkEntry>()
+        val lines = rawInput.lines()
+        var currentIndex = -1
+
+        for (rawLine in lines) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+
+            if ((rawLine.startsWith(" ") || rawLine.startsWith("\t")) && currentIndex >= 0) {
+                val eqIndex = trimmed.indexOf('=')
+                if (eqIndex > 0) {
+                    val key = trimmed.substring(0, eqIndex).trim().lowercase()
+                    val value = trimmed.substring(eqIndex + 1).trim()
+                    when (key) {
+                        "out" -> if (value.isNotEmpty()) {
+                            entries[currentIndex] = entries[currentIndex].copy(explicitFileName = sanitizeFileName(value))
+                        }
+                        "checksum" -> if (value.isNotEmpty()) {
+                            entries[currentIndex] = entries[currentIndex].copy(
+                                expectedChecksum = value.removePrefix("sha-256=").removePrefix("sha256=").trim()
+                            )
+                        }
+                    }
+                    continue
+                }
+            }
+
+            if (isSupportedHttpUrl(trimmed)) {
+                val expanded = expandUrlRange(trimmed)
+                for (url in expanded) {
+                    entries.add(ParsedLinkEntry(url = url))
+                    currentIndex = entries.lastIndex
+                }
+            }
+        }
+        return entries
+    }
+
+    fun isSupportedHttpUrl(candidate: String): Boolean {
+        val lower = candidate.trim().lowercase()
+        return (lower.startsWith("http://") || lower.startsWith("https://")) && candidate.length > 10
+    }
+
+    fun expandUrlRange(url: String, maxExpansion: Int = 100): List<String> {
+        val match = rangePattern.find(url) ?: return listOf(url)
+        val startStr = match.groupValues[1]
+        val endStr = match.groupValues[2]
+        val start = startStr.toIntOrNull() ?: return listOf(url)
+        val end = endStr.toIntOrNull() ?: return listOf(url)
+        if (end < start || (end - start + 1) > maxExpansion) return listOf(url)
+
+        val padWidth = if (startStr.startsWith("0") && startStr.length > 1) startStr.length else 0
+        return (start..end).map { num ->
+            val formatted = if (padWidth > 0) num.toString().padStart(padWidth, '0') else num.toString()
+            url.replaceRange(match.range, formatted)
+        }
+    }
+
+    fun extractFileName(
+        url: String,
+        contentDisposition: String? = null,
+        mimeType: String? = null
+    ): String {
+        if (!contentDisposition.isNullOrBlank()) {
+            filenameStarPattern.find(contentDisposition)?.groupValues?.getOrNull(1)?.let { encoded ->
+                val decoded = safeUrlDecode(encoded.trim())
+                if (decoded.isNotBlank()) return sanitizeFileName(decoded)
+            }
+            filenameQuotedPattern.find(contentDisposition)?.groupValues?.getOrNull(1)?.let { quoted ->
+                if (quoted.isNotBlank()) return sanitizeFileName(quoted.trim())
+            }
+            filenameBarePattern.find(contentDisposition)?.groupValues?.getOrNull(1)?.let { bare ->
+                if (bare.isNotBlank()) return sanitizeFileName(bare.trim())
+            }
+        }
+
+        val withoutQuery = url.substringBefore('?').substringBefore('#')
+        val schemeIdx = withoutQuery.indexOf("://")
+        val pathPart = if (schemeIdx >= 0) {
+            val afterScheme = withoutQuery.substring(schemeIdx + 3)
+            val slashIdx = afterScheme.indexOf('/')
+            if (slashIdx >= 0) afterScheme.substring(slashIdx + 1) else ""
+        } else {
+            ""
+        }
+
+        val lastSegment = pathPart.trimEnd('/').substringAfterLast('/', "")
+        if (lastSegment.isNotBlank()) {
+            val decoded = safeUrlDecode(lastSegment)
+            if (decoded.isNotBlank()) return sanitizeFileName(decoded)
+        }
+
+        val ext = guessExtensionFromMime(mimeType)
+        val host = url.substringAfter("://", "file").substringBefore('/').substringBefore(':').ifBlank { "download" }
+        return sanitizeFileName("${host}_${System.currentTimeMillis() % 100000}$ext")
+    }
+
+    fun sanitizeFileName(raw: String): String {
+        val cleaned = raw
+            .replace('\\', '_')
+            .replace('/', '_')
+            .replace(Regex("""[<>:"|?*\u0000-\u001F]"""), "_")
+            .trim()
+            .trim('.')
+        return if (cleaned.isEmpty()) "velox_file_${System.currentTimeMillis() % 100000}" else cleaned.take(180)
+    }
+
+    private fun safeUrlDecode(input: String): String {
+        return runCatching {
+            URLDecoder.decode(input.replace("+", "%2B"), StandardCharsets.UTF_8.name())
+        }.getOrDefault(input)
+    }
+
+    private fun guessExtensionFromMime(mimeType: String?): String {
+        val clean = mimeType?.substringBefore(';')?.trim()?.lowercase() ?: return ".bin"
+        return when (clean) {
+            "video/mp4" -> ".mp4"
+            "video/x-matroska" -> ".mkv"
+            "video/webm" -> ".webm"
+            "audio/mpeg" -> ".mp3"
+            "audio/flac" -> ".flac"
+            "application/zip" -> ".zip"
+            "application/gzip" -> ".gz"
+            "application/pdf" -> ".pdf"
+            "application/vnd.android.package-archive" -> ".apk"
+            "image/png" -> ".png"
+            "image/jpeg" -> ".jpg"
+            "image/webp" -> ".webp"
+            "text/plain" -> ".txt"
+            else -> ".bin"
+        }
+    }
+}

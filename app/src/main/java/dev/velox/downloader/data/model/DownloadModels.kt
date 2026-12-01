@@ -1,0 +1,272 @@
+package dev.velox.downloader.data.model
+
+import androidx.compose.runtime.Immutable
+import androidx.room.Embedded
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+import androidx.room.PrimaryKey
+import androidx.room.Relation
+
+enum class DownloadStatus {
+    QUEUED,
+    PROBING,
+    DOWNLOADING,
+    PAUSED,
+    COMPLETED,
+    FAILED;
+
+    val isActive: Boolean
+        get() = this == QUEUED || this == PROBING || this == DOWNLOADING
+}
+
+enum class SegmentState {
+    PENDING,
+    ACTIVE,
+    DONE,
+    ERROR
+}
+
+enum class DownloadCategory(val label: String) {
+    VIDEO("Video"),
+    AUDIO("Audio"),
+    ARCHIVE("Archives"),
+    DOCUMENT("Docs"),
+    APP("Apps"),
+    IMAGE("Images"),
+    OTHER("Other")
+}
+
+enum class TaskFilter(val label: String) {
+    ALL("All"),
+    ACTIVE("Active"),
+    COMPLETED("Done"),
+    VIDEO("Video"),
+    ARCHIVE("Archives"),
+    APP("Apps"),
+    DOCUMENT("Docs"),
+    AUDIO("Audio"),
+    IMAGE("Images"),
+    OTHER("Other")
+}
+
+enum class SortMode(val label: String) {
+    NEWEST("Newest"),
+    NAME("Name"),
+    SIZE("Size"),
+    PROGRESS("Progress")
+}
+
+enum class UserAgentPreset(val label: String, val value: String) {
+    CHROME_ANDROID_15(
+        "Chrome 134 (Android 15)",
+        "Mozilla/5.0 (Linux; Android 15; SM-S938B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+    ),
+    SAMSUNG_INTERNET(
+        "Samsung Internet 27",
+        "Mozilla/5.0 (Linux; Android 15; SAMSUNG SM-S938B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/27.0 Chrome/130.0.0.0 Mobile Safari/537.36"
+    ),
+    DESKTOP_CHROME(
+        "Chrome Desktop",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    ),
+    VELOX_NATIVE(
+        "Velox/1.0 (Android 15)",
+        "Velox/1.0 (Linux; Android 15; arm64-v8a)"
+    )
+}
+
+object CategoryClassifier {
+    private val videoExts = setOf(
+        "mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "m2ts", "flv", "wmv", "3gp",
+        "m3u8", "mpd", "m4s", "ogv", "mpg", "mpeg", "vob"
+    )
+    private val audioExts = setOf(
+        "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "wma", "alac", "aiff", "mid", "midi", "amr"
+    )
+    private val archiveExts = setOf(
+        "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "iso", "tgz", "tbz2", "lz4",
+        "img", "cab", "ar", "cbz", "cbr", "obb"
+    )
+    private val documentExts = setOf(
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "epub", "mobi",
+        "azw3", "djvu", "rtf", "odt", "ods", "odp", "csv", "json", "xml", "yaml", "yml",
+        "srt", "ass", "vtt", "log", "sql", "db"
+    )
+    private val appExts = setOf(
+        "apk", "apks", "apkm", "xapk", "aab", "exe", "msi", "dmg", "pkg", "deb", "rpm",
+        "appimage", "flatpak", "snap", "jar", "bin", "run", "sh", "ipa", "wasm"
+    )
+    private val imageExts = setOf(
+        "jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "heic", "heif", "avif",
+        "tiff", "tif", "raw", "dng", "cr2", "nef", "ico", "psd", "ai", "eps"
+    )
+
+    fun classify(fileName: String, contentType: String? = null): DownloadCategory {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return when {
+            ext in videoExts -> DownloadCategory.VIDEO
+            ext in audioExts -> DownloadCategory.AUDIO
+            ext in archiveExts -> DownloadCategory.ARCHIVE
+            ext in documentExts -> DownloadCategory.DOCUMENT
+            ext in appExts -> DownloadCategory.APP
+            ext in imageExts -> DownloadCategory.IMAGE
+            contentType != null -> classifyByMime(contentType)
+            else -> DownloadCategory.OTHER
+        }
+    }
+
+    fun isHlsUrlOrMime(url: String, mimeType: String? = null): Boolean {
+        val cleanUrl = url.substringBefore('?').substringBefore('#').lowercase()
+        val mime = mimeType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        return cleanUrl.endsWith(".m3u8") ||
+            mime == "application/vnd.apple.mpegurl" ||
+            mime == "application/x-mpegurl" ||
+            mime == "audio/mpegurl"
+    }
+
+    private fun classifyByMime(contentType: String): DownloadCategory {
+        val mime = contentType.substringBefore(';').trim().lowercase()
+        return when {
+            mime.startsWith("video/") || mime.contains("mpegurl") || mime == "application/dash+xml" -> DownloadCategory.VIDEO
+            mime.startsWith("audio/") -> DownloadCategory.AUDIO
+            mime.startsWith("image/") -> DownloadCategory.IMAGE
+            mime == "application/vnd.android.package-archive" ||
+                mime == "application/x-msdownload" ||
+                mime == "application/x-apple-diskimage" -> DownloadCategory.APP
+            mime in setOf(
+                "application/zip",
+                "application/x-7z-compressed",
+                "application/x-rar-compressed",
+                "application/vnd.rar",
+                "application/gzip",
+                "application/x-gzip",
+                "application/x-tar",
+                "application/x-xz",
+                "application/zstd",
+                "application/x-bzip2",
+                "application/x-iso9660-image"
+            ) -> DownloadCategory.ARCHIVE
+            mime == "application/pdf" ||
+                mime == "application/epub+zip" ||
+                mime.startsWith("text/") ||
+                mime.contains("word") ||
+                mime.contains("spreadsheet") ||
+                mime.contains("presentation") -> DownloadCategory.DOCUMENT
+            else -> DownloadCategory.OTHER
+        }
+    }
+}
+
+@Immutable
+@Entity(
+    tableName = "download_tasks",
+    indices = [Index(value = ["status"]), Index(value = ["createdAt"])]
+)
+data class DownloadTaskEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val url: String,
+    val finalUrl: String = url,
+    val fileName: String,
+    val category: DownloadCategory = DownloadCategory.OTHER,
+    val status: DownloadStatus = DownloadStatus.QUEUED,
+    val totalBytes: Long = -1L,
+    val downloadedBytes: Long = 0L,
+    val segmentCount: Int = 12,
+    val supportsRanges: Boolean = false,
+    val etag: String = "",
+    val mimeType: String = "application/octet-stream",
+    val savePath: String = "",
+    val mediaStoreUri: String = "",
+    val userAgent: String = UserAgentPreset.CHROME_ANDROID_15.value,
+    val referer: String = "",
+    val cookieHeader: String = "",
+    val isHlsStream: Boolean = false,
+    val expectedChecksum: String = "",
+    val computedSha256: String = "",
+    val errorMessage: String = "",
+    val peakSpeedBytesPerSec: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis(),
+    val completedAt: Long = 0L
+)
+
+@Immutable
+@Entity(
+    tableName = "download_segments",
+    foreignKeys = [
+        ForeignKey(
+            entity = DownloadTaskEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["taskId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index(value = ["taskId"])]
+)
+data class DownloadSegmentEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val taskId: Long,
+    val segmentIndex: Int,
+    val startByte: Long,
+    val endByte: Long,
+    val currentByte: Long,
+    val state: SegmentState = SegmentState.PENDING
+) {
+    val totalBytes: Long
+        get() = if (endByte >= startByte) (endByte - startByte + 1L) else 0L
+
+    val downloadedBytes: Long
+        get() = (currentByte - startByte).coerceAtLeast(0L)
+
+    val progressFraction: Float
+        get() {
+            val total = totalBytes
+            return if (total <= 0L) 0f else (downloadedBytes.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+        }
+}
+
+@Immutable
+data class TaskWithSegments(
+    @Embedded val task: DownloadTaskEntity,
+    @Relation(
+        parentColumn = "id",
+        entityColumn = "taskId"
+    )
+    val segments: List<DownloadSegmentEntity>
+)
+
+@Immutable
+data class ProbeResult(
+    val originalUrl: String,
+    val finalUrl: String,
+    val suggestedFileName: String,
+    val contentLength: Long,
+    val supportsRanges: Boolean,
+    val mimeType: String,
+    val etag: String,
+    val category: DownloadCategory,
+    val isHtmlPage: Boolean = false,
+    val isHlsStream: Boolean = false
+)
+
+@Immutable
+data class ParsedLinkEntry(
+    val url: String,
+    val explicitFileName: String = "",
+    val expectedChecksum: String = ""
+)
+
+@Immutable
+data class SniffedResource(
+    val url: String,
+    val fileName: String,
+    val mimeType: String,
+    val contentLength: Long = -1L,
+    val category: DownloadCategory,
+    val referer: String = "",
+    val cookies: String = "",
+    val userAgent: String = "",
+    val isStream: Boolean = false,
+    val isPopupCapture: Boolean = false,
+    val detectedAt: Long = System.currentTimeMillis()
+)

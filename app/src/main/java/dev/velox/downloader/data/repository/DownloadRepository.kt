@@ -1,0 +1,79 @@
+package dev.velox.downloader.data.repository
+
+import dev.velox.downloader.data.db.VeloxDao
+import dev.velox.downloader.data.model.ProbeResult
+import dev.velox.downloader.data.model.TaskWithSegments
+import dev.velox.downloader.data.model.UserAgentPreset
+import dev.velox.downloader.data.prefs.VeloxPreferences
+import dev.velox.downloader.data.prefs.VeloxSettings
+import dev.velox.downloader.engine.EngineTelemetry
+import dev.velox.downloader.engine.VeloxDownloadEngine
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+
+class DownloadRepository(
+    private val dao: VeloxDao,
+    private val preferences: VeloxPreferences,
+    private val engine: VeloxDownloadEngine
+) {
+    val allTasks: Flow<List<TaskWithSegments>> = dao.observeAllTasksWithSegments()
+    val settings: Flow<VeloxSettings> = preferences.settingsFlow
+    val telemetry: StateFlow<EngineTelemetry> = engine.telemetry
+
+    suspend fun probeUrl(
+        url: String,
+        userAgent: String,
+        referer: String,
+        cookieHeader: String = ""
+    ): Result<ProbeResult> = engine.probeUrl(url, userAgent, referer, cookieHeader)
+
+    suspend fun enqueueDownload(
+        url: String,
+        explicitFileName: String,
+        segmentCount: Int,
+        userAgent: String,
+        referer: String,
+        cookieHeader: String = "",
+        expectedChecksum: String = "",
+        preProbed: ProbeResult? = null
+    ): Long = engine.enqueueDownload(
+        url = url,
+        explicitFileName = explicitFileName,
+        segmentCount = segmentCount,
+        userAgent = userAgent,
+        referer = referer,
+        cookieHeader = cookieHeader,
+        expectedChecksum = expectedChecksum,
+        preProbed = preProbed
+    )
+
+    suspend fun importBlobBytes(
+        fileName: String,
+        mimeType: String,
+        sourceUrl: String,
+        bytes: ByteArray
+    ): Result<Long> = engine.importBlobBytes(fileName, mimeType, sourceUrl, bytes)
+
+    suspend fun pauseTask(taskId: Long) = engine.pauseTask(taskId)
+    suspend fun resumeTask(taskId: Long) = engine.resumeTask(taskId)
+    suspend fun retryTask(taskId: Long) = engine.retryTask(taskId)
+    suspend fun deleteTask(taskId: Long, deleteFileFromDisk: Boolean) = engine.deleteTask(taskId, deleteFileFromDisk)
+    suspend fun pauseAll() = engine.pauseAll()
+    suspend fun resumeAll() = engine.resumeAll()
+    suspend fun clearCompleted() = engine.clearCompleted()
+    suspend fun clearTempPartFiles(): Int = engine.clearTempPartFiles()
+    suspend fun computeFileSha256(taskId: Long): Result<String> = engine.computeFileSha256(taskId)
+    fun localStorageBytes(): Long = engine.calculateLocalStorageBytes()
+
+    suspend fun setTurboModeEnabled(enabled: Boolean) = preferences.setTurboModeEnabled(enabled)
+    suspend fun setDefaultSegments(value: Int) = preferences.setDefaultSegments(value)
+    suspend fun setMaxConcurrentTasks(value: Int) = preferences.setMaxConcurrentTasks(value)
+    suspend fun setGlobalSpeedLimitKbps(value: Long) = preferences.setGlobalSpeedLimitKbps(value)
+    suspend fun setWifiOnly(enabled: Boolean) = preferences.setWifiOnly(enabled)
+    suspend fun setAutoRetry(enabled: Boolean) = preferences.setAutoRetry(enabled)
+    suspend fun setWorkStealingEnabled(enabled: Boolean) = preferences.setWorkStealingEnabled(enabled)
+    suspend fun setExportToPublicDownloads(enabled: Boolean) = preferences.setExportToPublicDownloads(enabled)
+    suspend fun setBufferSizeKb(value: Int) = preferences.setBufferSizeKb(value)
+    suspend fun setDesktopModeBrowser(enabled: Boolean) = preferences.setDesktopModeBrowser(enabled)
+    suspend fun setDefaultUserAgentPreset(preset: UserAgentPreset) = preferences.setDefaultUserAgentPreset(preset)
+}

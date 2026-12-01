@@ -1,0 +1,8 @@
+{
+  "name": "Velox",
+  "description": "AMOLED pitch-black multi-segment download manager engineered exclusively for Android 15+ arm64-v8a and One UI 7.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
