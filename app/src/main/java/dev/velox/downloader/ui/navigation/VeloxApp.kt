@@ -198,6 +198,12 @@ fun VeloxApp(
         else -> VeloxTab.DOWNLOADS
     }
 
+    LaunchedEffect(currentTab) {
+        if (currentTab == VeloxTab.SETTINGS || currentTab == VeloxTab.BROWSER) {
+            viewModel.refreshStorageUsage()
+        }
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -302,6 +308,8 @@ fun VeloxApp(
                                 defaultSegments = uiState.settings.defaultSegments,
                                 desktopMode = uiState.settings.desktopModeBrowser,
                                 adBlockEnabled = uiState.settings.adBlockEnabled,
+                                ephemeralMode = uiState.settings.ephemeralBrowserMode,
+                                browserDataBytes = uiState.storageBreakdown.browserDataBytes,
                                 availableStorageBytes = uiState.availableStorageBytes,
                                 bookmarks = uiState.settings.bookmarks,
                                 browserHistory = browserHistory,
@@ -309,6 +317,7 @@ fun VeloxApp(
                                 onRecordHistory = viewModel::recordBrowserVisit,
                                 onDeleteHistoryEntry = viewModel::deleteBrowserHistoryEntry,
                                 onClearHistory = viewModel::clearBrowserHistory,
+                                onShredBrowserData = viewModel::purgeBrowserData,
                                 onToggleDesktopMode = viewModel::setDesktopModeBrowser,
                                 onToggleBookmark = viewModel::toggleBookmark,
                                 onProbeResourceSize = viewModel::probeSniffedResourceSize,
@@ -358,13 +367,14 @@ fun VeloxApp(
                                 onSetAutoRetry = viewModel::setAutoRetry,
                                 onSetClipboardAutoDetect = viewModel::setClipboardAutoDetect,
                                 onSetAdBlock = viewModel::setAdBlockEnabled,
+                                onSetEphemeralBrowser = viewModel::setEphemeralBrowserMode,
                                 onSetDesktopBrowser = viewModel::setDesktopModeBrowser,
                                 onSetPublicExport = viewModel::setExportToPublicDownloads,
                                 onSetDefaultUserAgent = viewModel::setDefaultUserAgentPreset,
                                 onImportTxtFile = { importFileLauncher.launch(arrayOf("text/plain", "text/html", "application/xhtml+xml", "text/*")) },
                                 onClearTempFiles = viewModel::clearTempFiles,
-                                onClearHistory = viewModel::clearBrowserHistory,
-                                onShowBanner = viewModel::showBanner
+                                onPurgeBrowserData = { viewModel.purgeBrowserData(silent = false) },
+                                onClearHistory = viewModel::clearBrowserHistory
                             )
                         }
                     }
@@ -500,6 +510,7 @@ fun VeloxApp(
             onPrioritize = { viewModel.prioritizeTask(detailItem.task.id) },
             onExtractAudio = { fmt -> viewModel.extractAudioFromTask(detailItem.task.id, fmt) },
             onRemuxToMp4 = { viewModel.remuxTaskToMp4(detailItem.task.id) },
+            onMuteVideo = { viewModel.muteVideoTask(detailItem.task.id) },
             onInspectArchive = viewModel::inspectArchiveTask,
             onExtractArchive = { viewModel.extractArchiveTask(detailItem.task.id) },
             onUpdateUrl = { newUrl -> viewModel.updateTaskUrl(detailItem.task.id, newUrl) },

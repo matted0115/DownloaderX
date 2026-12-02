@@ -7,6 +7,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
+import android.os.PowerManager
 import dev.velox.downloader.data.db.SegmentCheckpoint
 import dev.velox.downloader.data.db.VeloxDao
 import dev.velox.downloader.data.model.ArticleExportFormat
@@ -71,7 +72,8 @@ import java.util.concurrent.atomic.AtomicLong
 class VeloxDownloadEngine(
     private val context: Context,
     private val dao: VeloxDao,
-    private val preferences: VeloxPreferences
+    private val preferences: VeloxPreferences,
+    private val onCheckpointDatabase: () -> Unit = {}
 ) {
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val schedulerMutex = Mutex()
@@ -238,6 +240,16 @@ class VeloxDownloadEngine(
             }
             scheduleQueuedTasks()
         }
+
+        // Non-blocking startup storage hygiene: deduplicate legacy exported private copies,
+        // reap orphaned temp files, and wipe ephemeral browser cache without slowing cold launch
+        engineScope.launch {
+            delay(1_200L)
+            runCatching {
+                val settings = preferences.settingsFlow.first()
+                reclaimAppStorage(purgeBrowserData = settings.ephemeralBrowserMode)
+            }
+        }
     }
 
     private fun ensureTelemetryLoopRunning() {
@@ -262,7 +274,12 @@ class VeloxDownloadEngine(
         var lastBatteryCheckMs = 0L
 
         while (isActive && activeHandles.isNotEmpty()) {
-            val tickMs = if (appInForeground.get()) FOREGROUND_TELEMETRY_MS else BACKGROUND_TELEMETRY_MS
+            val powerSave = isPowerSaveOrThermallyThrottled()
+            val tickMs = when {
+                !appInForeground.get() -> BACKGROUND_TELEMETRY_MS
+                powerSave -> POWER_SAVE_TELEMETRY_MS
+                else -> FOREGROUND_TELEMETRY_MS
+            }
             delay(tickMs)
             if (activeHandles.isEmpty()) break
 
@@ -359,10 +376,14 @@ class VeloxDownloadEngine(
             )
         }
 
-        // Clean idle reset -> zero further emissions until next active download
+        // Clean idle reset -> evict idle TCP pools immediately so modem drops to low-power RRC IDLE
         speedTracker.resetGlobal()
         _telemetry.value = EngineTelemetry()
         syncForegroundService(0)
+        runCatching {
+            okHttpClient.connectionPool.evictAll()
+            turboRangeClient.connectionPool.evictAll()
+        }
     }
 
     suspend fun probeUrl(
@@ -462,7 +483,7 @@ class VeloxDownloadEngine(
                         }
                     }
                 }
-                if (hardHttpFailure != null) throw hardHttpFailure!!
+                hardHttpFailure?.let { throw it }
 
                 // Fallback header-only GET peek for servers that reject both HEAD and Range headers
                 if (!headSucceeded && !rangeSucceeded) {
@@ -729,7 +750,8 @@ class VeloxDownloadEngine(
     }
 
     /**
-     * Losslessly extracts an audio track (M4A / Opus / MP3) from any completed local video via FFmpeg.
+     * Extracts high-quality audio (M4A / FLAC Lossless / Opus / WAV) from any completed video via FFmpeg.
+     * Works seamlessly for both private and zero-duplication public MediaStore downloads.
      */
     suspend fun extractAudioFromTask(
         taskId: Long,
@@ -737,24 +759,32 @@ class VeloxDownloadEngine(
     ): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
         runCatching {
             val sourceTask = dao.getTaskById(taskId) ?: error("Download not found")
-            val sourceFile = File(sourceTask.savePath)
-            require(sourceFile.exists() && storage.isInsideDownloadsDir(sourceFile)) {
-                "Local media file is missing"
-            }
-            val cleanExt = format.lowercase().removePrefix(".").takeIf { it in setOf("m4a", "opus", "mp3") } ?: "m4a"
+            val cleanExt = format.lowercase().removePrefix(".")
+                .takeIf { it in setOf("m4a", "flac", "opus", "wav") } ?: "m4a"
             val stem = sourceTask.fileName.substringBeforeLast('.').ifBlank { "audio_track" }
             val uniqueName = storage.resolveUniqueFileName("${stem}_audio.$cleanExt")
             val targetFile = storage.confinedTargetFile(uniqueName)
 
-            val outBytes = muxer.extractAudio(sourceFile, targetFile, cleanExt)
+            val outBytes = try {
+                storage.withReadableLocalFile(sourceTask.savePath, sourceTask.mediaStoreUri, sourceTask.fileName) { srcFile ->
+                    muxer.extractAudio(srcFile, targetFile, cleanExt)
+                }
+            } catch (t: Throwable) {
+                runCatching { targetFile.delete() }
+                throw t
+            }
             val mime = when (cleanExt) {
+                "flac" -> "audio/flac"
                 "opus" -> "audio/ogg"
-                "mp3" -> "audio/mpeg"
+                "wav" -> "audio/wav"
                 else -> "audio/mp4"
             }
-            val mediaUri = if (currentSettings.exportToPublicDownloads) {
-                storage.exportToMediaStoreDownloads(targetFile, uniqueName, mime).orEmpty()
-            } else ""
+            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
+                privateFile = targetFile,
+                displayName = uniqueName,
+                mimeType = mime,
+                exportToPublicDownloads = currentSettings.exportToPublicDownloads
+            )
 
             val now = System.currentTimeMillis()
             val entity = DownloadTaskEntity(
@@ -768,7 +798,7 @@ class VeloxDownloadEngine(
                 segmentCount = 1,
                 supportsRanges = false,
                 mimeType = mime,
-                savePath = targetFile.absolutePath,
+                savePath = finalSavePath,
                 mediaStoreUri = mediaUri,
                 createdAt = now,
                 completedAt = now
@@ -786,18 +816,24 @@ class VeloxDownloadEngine(
     suspend fun remuxTaskToMp4(taskId: Long): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
         runCatching {
             val sourceTask = dao.getTaskById(taskId) ?: error("Download not found")
-            val sourceFile = File(sourceTask.savePath)
-            require(sourceFile.exists() && storage.isInsideDownloadsDir(sourceFile)) {
-                "Local video file is missing"
-            }
             val stem = sourceTask.fileName.substringBeforeLast('.').ifBlank { "remuxed_video" }
             val uniqueName = storage.resolveUniqueFileName("${stem}.mp4")
             val targetFile = storage.confinedTargetFile(uniqueName)
 
-            val outBytes = muxer.remuxToContainer(sourceFile, targetFile, "mp4")
-            val mediaUri = if (currentSettings.exportToPublicDownloads) {
-                storage.exportToMediaStoreDownloads(targetFile, uniqueName, "video/mp4").orEmpty()
-            } else ""
+            val outBytes = try {
+                storage.withReadableLocalFile(sourceTask.savePath, sourceTask.mediaStoreUri, sourceTask.fileName) { srcFile ->
+                    muxer.remuxToContainer(srcFile, targetFile, "mp4")
+                }
+            } catch (t: Throwable) {
+                runCatching { targetFile.delete() }
+                throw t
+            }
+            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
+                privateFile = targetFile,
+                displayName = uniqueName,
+                mimeType = "video/mp4",
+                exportToPublicDownloads = currentSettings.exportToPublicDownloads
+            )
 
             val now = System.currentTimeMillis()
             val entity = DownloadTaskEntity(
@@ -811,7 +847,55 @@ class VeloxDownloadEngine(
                 segmentCount = 1,
                 supportsRanges = false,
                 mimeType = "video/mp4",
-                savePath = targetFile.absolutePath,
+                savePath = finalSavePath,
+                mediaStoreUri = mediaUri,
+                createdAt = now,
+                completedAt = now
+            )
+            val id = dao.insertTask(entity)
+            VeloxDownloadService.notifyCompleted(context, id, uniqueName, outBytes)
+            entity.copy(id = id)
+        }
+    }
+
+    /**
+     * Losslessly strips the audio track from any completed video (-an -c:v copy -movflags +faststart).
+     */
+    suspend fun muteVideoTask(taskId: Long): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val sourceTask = dao.getTaskById(taskId) ?: error("Download not found")
+            val stem = sourceTask.fileName.substringBeforeLast('.').ifBlank { "muted_video" }
+            val uniqueName = storage.resolveUniqueFileName("${stem}_muted.mp4")
+            val targetFile = storage.confinedTargetFile(uniqueName)
+
+            val outBytes = try {
+                storage.withReadableLocalFile(sourceTask.savePath, sourceTask.mediaStoreUri, sourceTask.fileName) { srcFile ->
+                    muxer.stripAudioFromVideo(srcFile, targetFile)
+                }
+            } catch (t: Throwable) {
+                runCatching { targetFile.delete() }
+                throw t
+            }
+            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
+                privateFile = targetFile,
+                displayName = uniqueName,
+                mimeType = "video/mp4",
+                exportToPublicDownloads = currentSettings.exportToPublicDownloads
+            )
+
+            val now = System.currentTimeMillis()
+            val entity = DownloadTaskEntity(
+                url = sourceTask.url,
+                finalUrl = sourceTask.finalUrl,
+                fileName = uniqueName,
+                category = DownloadCategory.VIDEO,
+                status = DownloadStatus.COMPLETED,
+                totalBytes = outBytes,
+                downloadedBytes = outBytes,
+                segmentCount = 1,
+                supportsRanges = false,
+                mimeType = "video/mp4",
+                savePath = finalSavePath,
                 mediaStoreUri = mediaUri,
                 createdAt = now,
                 completedAt = now
@@ -824,21 +908,24 @@ class VeloxDownloadEngine(
 
     suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = withContext(Dispatchers.IO) {
         val task = dao.getTaskById(taskId) ?: return@withContext ArchiveSummary()
-        val file = File(task.savePath)
-        if (!file.exists() || !storage.isInsideDownloadsDir(file)) return@withContext ArchiveSummary()
-        ArchiveEngine.inspectZip(file)
+        runCatching {
+            storage.withReadableLocalFile(task.savePath, task.mediaStoreUri, task.fileName) { file ->
+                ArchiveEngine.inspectArchive(file, task.fileName)
+            }
+        }.getOrDefault(ArchiveSummary())
     }
 
     suspend fun extractArchiveTask(taskId: Long): Result<ArchiveExtractResult> = withContext(Dispatchers.IO) {
         runCatching {
             val task = dao.getTaskById(taskId) ?: error("Archive download not found")
-            val file = File(task.savePath)
-            require(file.exists() && storage.isInsideDownloadsDir(file)) { "Archive file not found on storage" }
-            ArchiveEngine.extractZip(
-                zipFile = file,
-                storage = storage,
-                exportToPublicDownloads = currentSettings.exportToPublicDownloads
-            )
+            storage.withReadableLocalFile(task.savePath, task.mediaStoreUri, task.fileName) { file ->
+                ArchiveEngine.extractArchive(
+                    archiveFile = file,
+                    displayName = task.fileName,
+                    storage = storage,
+                    exportToPublicDownloads = currentSettings.exportToPublicDownloads
+                )
+            }
         }
     }
 
@@ -954,9 +1041,12 @@ class VeloxDownloadEngine(
                 }
             }
 
-            val mediaUri = if (currentSettings.exportToPublicDownloads) {
-                storage.exportToMediaStoreDownloads(targetFile, uniqueName, options.format.mimeType).orEmpty()
-            } else ""
+            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
+                privateFile = targetFile,
+                displayName = uniqueName,
+                mimeType = options.format.mimeType,
+                exportToPublicDownloads = currentSettings.exportToPublicDownloads
+            )
 
             val now = System.currentTimeMillis()
             val entity = DownloadTaskEntity(
@@ -970,7 +1060,7 @@ class VeloxDownloadEngine(
                 segmentCount = 1,
                 supportsRanges = false,
                 mimeType = options.format.mimeType,
-                savePath = targetFile.absolutePath,
+                savePath = finalSavePath,
                 mediaStoreUri = mediaUri,
                 createdAt = now,
                 completedAt = now
@@ -1045,10 +1135,13 @@ class VeloxDownloadEngine(
             val safeName = storage.resolveUniqueFileName(UrlParser.sanitizeFileName(fileName))
             val targetFile = storage.confinedTargetFile(safeName)
             targetFile.writeBytes(bytes)
-            val cleanMime = mimeType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
-            val mediaUri = if (currentSettings.exportToPublicDownloads) {
-                storage.exportToMediaStoreDownloads(targetFile, safeName, cleanMime).orEmpty()
-            } else ""
+            val cleanMime = storage.resolveCleanMimeType(safeName, mimeType)
+            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
+                privateFile = targetFile,
+                displayName = safeName,
+                mimeType = cleanMime,
+                exportToPublicDownloads = currentSettings.exportToPublicDownloads
+            )
             val now = System.currentTimeMillis()
             val id = dao.insertTask(
                 DownloadTaskEntity(
@@ -1062,7 +1155,7 @@ class VeloxDownloadEngine(
                     segmentCount = 1,
                     supportsRanges = false,
                     mimeType = cleanMime,
-                    savePath = targetFile.absolutePath,
+                    savePath = finalSavePath,
                     mediaStoreUri = mediaUri,
                     createdAt = now,
                     completedAt = now
@@ -1075,7 +1168,7 @@ class VeloxDownloadEngine(
 
     /**
      * Imports a chunked Blob / MediaRecorder capture staged in a temporary cache file (up to 128 MB)
-     * without holding the payload in RAM.
+     * without holding the payload in RAM or duplicating it inside App Data.
      */
     suspend fun importBlobFile(
         fileName: String,
@@ -1092,10 +1185,13 @@ class VeloxDownloadEngine(
                 tempFile.delete()
             }
             val finalBytes = targetFile.length()
-            val cleanMime = mimeType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
-            val mediaUri = if (currentSettings.exportToPublicDownloads) {
-                storage.exportToMediaStoreDownloads(targetFile, safeName, cleanMime).orEmpty()
-            } else ""
+            val cleanMime = storage.resolveCleanMimeType(safeName, mimeType)
+            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
+                privateFile = targetFile,
+                displayName = safeName,
+                mimeType = cleanMime,
+                exportToPublicDownloads = currentSettings.exportToPublicDownloads
+            )
             val now = System.currentTimeMillis()
             val id = dao.insertTask(
                 DownloadTaskEntity(
@@ -1109,7 +1205,7 @@ class VeloxDownloadEngine(
                     segmentCount = 1,
                     supportsRanges = false,
                     mimeType = cleanMime,
-                    savePath = targetFile.absolutePath,
+                    savePath = finalSavePath,
                     mediaStoreUri = mediaUri,
                     createdAt = now,
                     completedAt = now
@@ -1124,9 +1220,16 @@ class VeloxDownloadEngine(
 
     suspend fun inspectLocalMedia(taskId: Long): MediaCodecDetails = withContext(Dispatchers.IO) {
         val task = dao.getTaskById(taskId) ?: return@withContext MediaCodecDetails()
-        val file = File(task.savePath)
-        if (!file.exists() || !storage.isInsideDownloadsDir(file)) return@withContext MediaCodecDetails()
-        MediaInspector.inspectLocalFile(file)
+        if (task.savePath.isNotBlank()) {
+            val file = File(task.savePath)
+            if (file.exists() && storage.isInsideDownloadsDir(file)) {
+                return@withContext MediaInspector.inspectLocalFile(file)
+            }
+        }
+        if (task.mediaStoreUri.isNotBlank()) {
+            return@withContext MediaInspector.inspectContentUri(context, task.mediaStoreUri)
+        }
+        MediaCodecDetails()
     }
 
     suspend fun pauseTask(taskId: Long) {
@@ -1196,7 +1299,7 @@ class VeloxDownloadEngine(
             val unique = storage.resolveUniqueFileName(sanitized)
             val newTarget = storage.confinedTargetFile(unique)
 
-            if (task.savePath.isNotBlank()) {
+            val updatedSavePath = if (task.savePath.isNotBlank()) {
                 val oldFile = File(task.savePath)
                 if (oldFile.exists() && storage.isInsideDownloadsDir(oldFile)) {
                     if (!oldFile.renameTo(newTarget)) {
@@ -1209,12 +1312,15 @@ class VeloxDownloadEngine(
                     val newPart = storage.partFileFor(newTarget.absolutePath)
                     oldPart.renameTo(newPart)
                 }
+                newTarget.absolutePath
+            } else {
+                ""
             }
 
             dao.updateTaskFileName(
                 taskId = taskId,
                 fileName = unique,
-                savePath = newTarget.absolutePath,
+                savePath = updatedSavePath,
                 category = CategoryClassifier.classify(unique, task.mimeType)
             )
             storage.renameMediaStoreEntry(task.mediaStoreUri, unique)
@@ -1228,10 +1334,16 @@ class VeloxDownloadEngine(
         if (task?.status == DownloadStatus.MUXING) muxer.cancelAllActive()
         speedTracker.clearTask(taskId)
         if (task != null) {
-            storage.partFileFor(task.savePath).delete()
-            if (deleteFileFromDisk && task.savePath.isNotBlank()) {
+            if (task.savePath.isNotBlank()) {
+                storage.partFileFor(task.savePath).delete()
                 val f = File(task.savePath)
-                if (storage.isInsideDownloadsDir(f)) f.delete()
+                // Always remove private duplicate if already exported, or when deleteFileFromDisk is requested
+                val hasPublicCopy = task.mediaStoreUri.isNotBlank() && storage.isMediaStoreUriReadable(task.mediaStoreUri)
+                if ((deleteFileFromDisk || hasPublicCopy) && storage.isInsideDownloadsDir(f)) {
+                    runCatching { f.delete() }
+                }
+            }
+            if (deleteFileFromDisk && task.mediaStoreUri.isNotBlank()) {
                 storage.deleteMediaStoreEntry(task.mediaStoreUri)
             }
         }
@@ -1246,10 +1358,15 @@ class VeloxDownloadEngine(
             speedTracker.clearTask(id)
             val task = dao.getTaskById(id)
             if (task != null) {
-                storage.partFileFor(task.savePath).delete()
-                if (deleteFilesFromDisk && task.savePath.isNotBlank()) {
+                if (task.savePath.isNotBlank()) {
+                    storage.partFileFor(task.savePath).delete()
                     val f = File(task.savePath)
-                    if (storage.isInsideDownloadsDir(f)) f.delete()
+                    val hasPublicCopy = task.mediaStoreUri.isNotBlank() && storage.isMediaStoreUriReadable(task.mediaStoreUri)
+                    if ((deleteFilesFromDisk || hasPublicCopy) && storage.isInsideDownloadsDir(f)) {
+                        runCatching { f.delete() }
+                    }
+                }
+                if (deleteFilesFromDisk && task.mediaStoreUri.isNotBlank()) {
                     storage.deleteMediaStoreEntry(task.mediaStoreUri)
                 }
             }
@@ -1268,26 +1385,114 @@ class VeloxDownloadEngine(
         scheduleQueuedTasks()
     }
 
-    suspend fun clearCompleted() = dao.deleteCompletedTasks()
+    suspend fun clearCompleted() = withContext(Dispatchers.IO) {
+        val completed = dao.getTasksByStatus(DownloadStatus.COMPLETED)
+        for (task in completed) {
+            if (task.savePath.isNotBlank()) {
+                val f = File(task.savePath)
+                if (storage.isInsideDownloadsDir(f) && f.exists()) {
+                    // If exported to public Downloads, always remove private duplicate;
+                    // if private-only, remove orphaned private file when clearing completed history
+                    val hasPublicCopy = task.mediaStoreUri.isNotBlank() && storage.isMediaStoreUriReadable(task.mediaStoreUri)
+                    if (hasPublicCopy) {
+                        runCatching { f.delete() }
+                    }
+                }
+            }
+        }
+        dao.deleteCompletedTasks()
+        onCheckpointDatabase()
+    }
 
     suspend fun clearTempPartFiles(): Int = withContext(Dispatchers.IO) {
-        val activePartPaths = activeHandles.keys.mapNotNull { id ->
-            dao.getTaskById(id)?.savePath?.let { storage.partFileFor(it).absolutePath }
-        }.toSet()
-        storage.clearOrphanedTempFiles(activePartPaths, hasActiveDownloads = activeHandles.isNotEmpty())
+        val report = reclaimAppStorage(purgeBrowserData = currentSettings.ephemeralBrowserMode)
+        report.deletedFilesCount + report.deduplicatedTasksCount
+    }
+
+    /**
+     * Deep Storage & Cache Reclamation:
+     * 1) Deduplicates any completed tasks that still have an old private copy alongside a valid MediaStore file
+     * 2) Deletes all orphaned private files, leftover .veloxpart, .hls_*, .dash_*, .audio_* temp artifacts
+     * 3) Purges internal & external caches (plus WebView app_webview Data/Cache when requested)
+     * 4) Truncates SQLite WAL so database footprint shrinks immediately
+     */
+    suspend fun reclaimAppStorage(purgeBrowserData: Boolean = true): StorageCleanupReport = withContext(Dispatchers.IO) {
+        var totalReclaimed = 0L
+        var totalDeletedFiles = 0
+        var deduplicatedTasks = 0
+
+        val allTasks = dao.getAllTasksSnapshot()
+        val retainedPaths = HashSet<String>()
+        val activePartPaths = HashSet<String>()
+
+        for (task in allTasks) {
+            val isActiveOrIncomplete = task.status != DownloadStatus.COMPLETED
+            if (isActiveOrIncomplete && task.savePath.isNotBlank()) {
+                runCatching { File(task.savePath).canonicalPath }.getOrNull()?.let { retainedPaths.add(it) }
+                runCatching { storage.partFileFor(task.savePath).canonicalPath }.getOrNull()?.let { activePartPaths.add(it) }
+            } else if (task.status == DownloadStatus.COMPLETED && task.savePath.isNotBlank()) {
+                val localFile = File(task.savePath)
+                val hasValidPublicCopy = task.mediaStoreUri.isNotBlank() && storage.isMediaStoreUriReadable(task.mediaStoreUri)
+                if (hasValidPublicCopy) {
+                    if (localFile.exists() && storage.isInsideDownloadsDir(localFile)) {
+                        val size = localFile.length()
+                        if (localFile.delete()) {
+                            totalReclaimed += size
+                            totalDeletedFiles++
+                        }
+                    }
+                    dao.clearTaskSavePath(task.id)
+                    deduplicatedTasks++
+                } else if (localFile.exists()) {
+                    runCatching { localFile.canonicalPath }.getOrNull()?.let { retainedPaths.add(it) }
+                }
+            }
+        }
+
+        val (orphanCount, orphanBytes) = storage.purgeOrphanedPrivateFiles(
+            retainedCanonicalPaths = retainedPaths,
+            activePartCanonicalPaths = activePartPaths,
+            hasActiveDownloads = activeHandles.isNotEmpty()
+        )
+        totalDeletedFiles += orphanCount
+        totalReclaimed += orphanBytes
+
+        if (purgeBrowserData) {
+            val (webCount, webBytes) = storage.purgeWebViewStorageAndCache(clearCookiesAndSiteData = true)
+            totalDeletedFiles += webCount
+            totalReclaimed += webBytes
+        }
+
+        if (activeHandles.isEmpty()) {
+            val (cacheCount, cacheBytes) = storage.purgeAppCaches()
+            totalDeletedFiles += cacheCount
+            totalReclaimed += cacheBytes
+        }
+
+        onCheckpointDatabase()
+
+        StorageCleanupReport(
+            reclaimedBytes = totalReclaimed,
+            deletedFilesCount = totalDeletedFiles,
+            deduplicatedTasksCount = deduplicatedTasks
+        )
+    }
+
+    suspend fun purgeBrowserStorage(clearCookies: Boolean = true): Long = withContext(Dispatchers.IO) {
+        val (_, bytes) = storage.purgeWebViewStorageAndCache(clearCookiesAndSiteData = clearCookies)
+        bytes
     }
 
     suspend fun computeFileSha256(taskId: Long): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val task = dao.getTaskById(taskId) ?: error("Download not found")
-            val file = File(task.savePath)
-            if (!file.exists()) error("Local file does not exist")
-            val hex = storage.computeSha256(file)
+            val hex = storage.computeSha256(task.savePath, task.mediaStoreUri)
             dao.updateComputedSha256(taskId, hex)
             hex
         }
     }
 
+    fun inspectStorageBreakdown(): StorageBreakdown = storage.inspectStorageBreakdown()
     fun calculateLocalStorageBytes(): Long = storage.calculateLocalStorageBytes()
     fun calculateAvailableStorageBytes(): Long = storage.calculateAvailableStorageBytes()
 
@@ -1491,7 +1696,7 @@ class VeloxDownloadEngine(
                 userAgent = task.userAgent,
                 referer = task.referer,
                 cookieHeader = task.cookieHeader,
-                maxParallelWorkers = task.segmentCount.coerceIn(6, 24),
+                maxParallelWorkers = effectiveWorkerCap(task.segmentCount.coerceIn(6, 24)),
                 autoRetry = settings.autoRetry,
                 registerCall = registerCall,
                 unregisterCall = unregisterCall,
@@ -1512,7 +1717,7 @@ class VeloxDownloadEngine(
                 userAgent = task.userAgent,
                 referer = task.referer,
                 cookieHeader = task.cookieHeader,
-                maxParallelWorkers = task.segmentCount.coerceIn(6, 24),
+                maxParallelWorkers = effectiveWorkerCap(task.segmentCount.coerceIn(6, 24)),
                 autoRetry = settings.autoRetry,
                 registerCall = registerCall,
                 unregisterCall = unregisterCall,
@@ -1526,10 +1731,12 @@ class VeloxDownloadEngine(
                 }
             )
         } else {
-            val optimalSegments = segmentDownloader.computeOptimalSegments(
-                totalBytes = task.totalBytes,
-                requestedMax = task.segmentCount,
-                turboEnabled = settings.turboModeEnabled
+            val optimalSegments = effectiveWorkerCap(
+                segmentDownloader.computeOptimalSegments(
+                    totalBytes = task.totalBytes,
+                    requestedMax = task.segmentCount,
+                    turboEnabled = settings.turboModeEnabled
+                )
             )
             val canMultiSegment = task.supportsRanges &&
                 task.totalBytes >= SegmentDownloader.MIN_MULTI_SEGMENT_BYTES &&
@@ -1585,14 +1792,17 @@ class VeloxDownloadEngine(
 
         val finalSize = finalFile.length()
         val resolvedMime = storage.resolveCleanMimeType(task.fileName, task.mimeType)
-        val mediaUri = if (currentSettings.exportToPublicDownloads) {
-            storage.exportToMediaStoreDownloads(finalFile, task.fileName, resolvedMime).orEmpty()
-        } else ""
+        val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
+            privateFile = finalFile,
+            displayName = task.fileName,
+            mimeType = resolvedMime,
+            exportToPublicDownloads = currentSettings.exportToPublicDownloads
+        )
 
         dao.markTaskCompleted(
             taskId = taskId,
             finalBytes = finalSize,
-            savePath = finalFile.absolutePath,
+            savePath = finalSavePath,
             mediaStoreUri = mediaUri,
             completedAt = System.currentTimeMillis()
         )
@@ -1644,6 +1854,26 @@ class VeloxDownloadEngine(
         return pct < 15
     }
 
+    private fun isPowerSaveOrThermallyThrottled(): Boolean {
+        return runCatching {
+            val pm = context.getSystemService(PowerManager::class.java) ?: return false
+            pm.isPowerSaveMode || pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Gentle thermal & battery-saver governor: scales back parallel worker count smoothly
+     * if Android Battery Saver is active or thermal pressure reaches MODERATE+, preventing
+     * overheating and excessive battery drain without stopping transfers.
+     */
+    private fun effectiveWorkerCap(requested: Int): Int {
+        return if (isPowerSaveOrThermallyThrottled()) {
+            requested.coerceAtMost(6)
+        } else {
+            requested
+        }
+    }
+
     private fun syncForegroundService(activeCount: Int) {
         if (activeCount > 0) {
             if (foregroundServiceActive.compareAndSet(false, true)) {
@@ -1661,7 +1891,8 @@ class VeloxDownloadEngine(
         private const val NETWORK_WAIT_REASON = "Waiting for network to return"
         private const val LOW_BATTERY_REASON = "Paused — low battery (<15%)"
         private const val FOREGROUND_TELEMETRY_MS = 300L
-        private const val BACKGROUND_TELEMETRY_MS = 1_200L
+        private const val POWER_SAVE_TELEMETRY_MS = 750L
+        private const val BACKGROUND_TELEMETRY_MS = 2_000L
         private const val DB_CHECKPOINT_INTERVAL_MS = 4_000L
         private const val BATTERY_CHECK_INTERVAL_MS = 10_000L
         private const val PROBE_CACHE_TTL_MS = 90_000L

@@ -40,6 +40,7 @@ data class VeloxSettings(
     val bufferSizeKb: Int = 256,
     val desktopModeBrowser: Boolean = false,
     val adBlockEnabled: Boolean = true,
+    val ephemeralBrowserMode: Boolean = true,
     val clipboardAutoDetect: Boolean = true,
     val defaultUserAgentPreset: UserAgentPreset = UserAgentPreset.CHROME_ANDROID_15,
     val bookmarks: List<BrowserBookmark> = defaultBookmarks
@@ -62,6 +63,7 @@ class VeloxPreferences(private val context: Context) {
         val BUFFER_SIZE_KB = intPreferencesKey("buffer_size_kb")
         val DESKTOP_BROWSER = booleanPreferencesKey("desktop_mode_browser")
         val AD_BLOCK = booleanPreferencesKey("ad_block_enabled")
+        val EPHEMERAL_BROWSER = booleanPreferencesKey("ephemeral_browser_mode")
         val CLIPBOARD_DETECT = booleanPreferencesKey("clipboard_auto_detect")
         val USER_AGENT_PRESET = stringPreferencesKey("default_user_agent_preset")
         val BOOKMARKS_JSON = stringPreferencesKey("browser_bookmarks_json")
@@ -89,6 +91,7 @@ class VeloxPreferences(private val context: Context) {
             bufferSizeKb = (prefs[Keys.BUFFER_SIZE_KB] ?: 256).coerceIn(64, 1024),
             desktopModeBrowser = prefs[Keys.DESKTOP_BROWSER] ?: false,
             adBlockEnabled = prefs[Keys.AD_BLOCK] ?: true,
+            ephemeralBrowserMode = prefs[Keys.EPHEMERAL_BROWSER] ?: true,
             clipboardAutoDetect = prefs[Keys.CLIPBOARD_DETECT] ?: true,
             defaultUserAgentPreset = uaPreset,
             bookmarks = bookmarks
@@ -141,6 +144,10 @@ class VeloxPreferences(private val context: Context) {
 
     suspend fun setAdBlockEnabled(enabled: Boolean) {
         context.veloxDataStore.edit { it[Keys.AD_BLOCK] = enabled }
+    }
+
+    suspend fun setEphemeralBrowserMode(enabled: Boolean) {
+        context.veloxDataStore.edit { it[Keys.EPHEMERAL_BROWSER] = enabled }
     }
 
     suspend fun setClipboardAutoDetect(enabled: Boolean) {

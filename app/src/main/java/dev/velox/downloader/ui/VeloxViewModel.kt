@@ -22,7 +22,11 @@ import dev.velox.downloader.data.repository.DownloadRepository
 import dev.velox.downloader.engine.ArchiveSummary
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.MediaCodecDetails
+import dev.velox.downloader.engine.StorageBreakdown
 import dev.velox.downloader.engine.UrlParser
+import dev.velox.downloader.ui.components.FormatUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -69,6 +73,7 @@ data class VeloxUiState(
     val sortMode: SortMode = SortMode.NEWEST,
     val searchQuery: String = "",
     val settings: VeloxSettings = VeloxSettings(),
+    val storageBreakdown: StorageBreakdown = StorageBreakdown(),
     val localStorageBytes: Long = 0L,
     val availableStorageBytes: Long = -1L
 )
@@ -80,9 +85,7 @@ class VeloxViewModel(
     private val _selectedFilter = MutableStateFlow(TaskFilter.ALL)
     private val _sortMode = MutableStateFlow(SortMode.NEWEST)
     private val _searchQuery = MutableStateFlow("")
-    private val _storageMetrics = MutableStateFlow(
-        repository.localStorageBytes() to repository.availableStorageBytes()
-    )
+    private val _storageBreakdown = MutableStateFlow(StorageBreakdown())
 
     private val _probeState = MutableStateFlow<ProbeUiState>(ProbeUiState.Idle)
     val probeState: StateFlow<ProbeUiState> = _probeState.asStateFlow()
@@ -131,8 +134,8 @@ class VeloxViewModel(
     private var batchProbeJob: Job? = null
     private var clipboardProbeJob: Job? = null
 
-    private val filterControls = combine(_selectedFilter, _sortMode, _searchQuery, _storageMetrics) { filter, sort, query, storage ->
-        FilterControls(filter, sort, query, storage.first, storage.second)
+    private val filterControls = combine(_selectedFilter, _sortMode, _searchQuery, _storageBreakdown) { filter, sort, query, storage ->
+        FilterControls(filter, sort, query, storage)
     }
 
     val telemetry: StateFlow<EngineTelemetry> = repository.telemetry
@@ -158,8 +161,9 @@ class VeloxViewModel(
             sortMode = controls.sortMode,
             searchQuery = controls.query,
             settings = settings,
-            localStorageBytes = controls.localBytes,
-            availableStorageBytes = controls.availableBytes
+            storageBreakdown = controls.storage,
+            localStorageBytes = controls.storage.totalAppFootprintBytes,
+            availableStorageBytes = controls.storage.availableDeviceBytes
         )
     }.stateIn(
         scope = viewModelScope,
@@ -171,11 +175,11 @@ class VeloxViewModel(
         val filter: TaskFilter,
         val sortMode: SortMode,
         val query: String,
-        val localBytes: Long,
-        val availableBytes: Long
+        val storage: StorageBreakdown
     )
 
     init {
+        refreshStorageUsage()
         viewModelScope.launch {
             repository.webpageCaptureRequests.collect { webpageUrl ->
                 _browserLaunchUrl.value = webpageUrl
@@ -581,6 +585,7 @@ class VeloxViewModel(
     suspend fun inspectLocalMedia(taskId: Long): MediaCodecDetails = repository.inspectLocalMedia(taskId)
 
     fun recordBrowserVisit(url: String, title: String) {
+        if (uiState.value.settings.ephemeralBrowserMode) return
         viewModelScope.launch { repository.recordBrowserVisit(url, title) }
     }
 
@@ -591,7 +596,19 @@ class VeloxViewModel(
     fun clearBrowserHistory() {
         viewModelScope.launch {
             repository.clearBrowserHistory()
+            refreshStorageUsage()
             _statusBanner.value = "Browser history cleared"
+        }
+    }
+
+    fun purgeBrowserData(silent: Boolean = false) {
+        viewModelScope.launch {
+            val bytes = repository.purgeBrowserStorage(clearCookies = true)
+            refreshStorageUsage()
+            if (!silent) {
+                val freed = if (bytes > 0L) " (${FormatUtils.formatBytes(bytes)} freed)" else ""
+                _statusBanner.value = "Browser data & cache shredded$freed"
+            }
         }
     }
 
@@ -638,6 +655,22 @@ class VeloxViewModel(
         }
     }
 
+    fun muteVideoTask(taskId: Long) {
+        if (taskId in _remuxingTaskIds.value) return
+        viewModelScope.launch {
+            _remuxingTaskIds.value = _remuxingTaskIds.value + taskId
+            repository.muteVideoTask(taskId)
+                .onSuccess { mutedTask ->
+                    refreshStorageUsage()
+                    _statusBanner.value = "Created muted video ${mutedTask.fileName}"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "Failed to mute video"
+                }
+            _remuxingTaskIds.value = _remuxingTaskIds.value - taskId
+        }
+    }
+
     suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = repository.inspectArchiveTask(taskId)
 
     fun extractArchiveTask(taskId: Long) {
@@ -647,7 +680,8 @@ class VeloxViewModel(
             repository.extractArchiveTask(taskId)
                 .onSuccess { res ->
                     refreshStorageUsage()
-                    _statusBanner.value = "Extracted ${res.extractedCount} file${if (res.extractedCount == 1) "" else "s"} to Downloads/DownloaderX/${res.outputFolderName}"
+                    val dest = if (res.exportedToPublic) "Downloads/DownloaderX/${res.outputFolderName}" else res.outputFolderName
+                    _statusBanner.value = "Extracted ${res.extractedCount} file${if (res.extractedCount == 1) "" else "s"} to $dest"
                 }
                 .onFailure { err ->
                     _statusBanner.value = err.message ?: "Archive extraction failed"
@@ -715,12 +749,12 @@ class VeloxViewModel(
 
     fun clearTempFiles() {
         viewModelScope.launch {
-            val count = repository.clearTempPartFiles()
+            val report = repository.reclaimAppStorage(purgeBrowserData = true)
             refreshStorageUsage()
-            _statusBanner.value = if (count > 0) {
-                "Cleared $count incomplete temp file${if (count == 1) "" else "s"}"
+            _statusBanner.value = if (report.reclaimedBytes > 0L || report.deletedFilesCount > 0 || report.deduplicatedTasksCount > 0) {
+                "Reclaimed ${FormatUtils.formatBytes(report.reclaimedBytes)} (${report.deletedFilesCount} cached/duplicate items removed)"
             } else {
-                "No orphaned temp files found"
+                "App Data & Cache are already clean"
             }
         }
     }
@@ -736,7 +770,10 @@ class VeloxViewModel(
     }
 
     fun refreshStorageUsage() {
-        _storageMetrics.value = repository.localStorageBytes() to repository.availableStorageBytes()
+        viewModelScope.launch {
+            val breakdown = withContext(Dispatchers.IO) { repository.inspectStorageBreakdown() }
+            _storageBreakdown.value = breakdown
+        }
     }
 
     // Settings
@@ -752,6 +789,15 @@ class VeloxViewModel(
     fun setBufferSizeKb(value: Int) = viewModelScope.launch { repository.setBufferSizeKb(value) }
     fun setDesktopModeBrowser(enabled: Boolean) = viewModelScope.launch { repository.setDesktopModeBrowser(enabled) }
     fun setAdBlockEnabled(enabled: Boolean) = viewModelScope.launch { repository.setAdBlockEnabled(enabled) }
+    fun setEphemeralBrowserMode(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setEphemeralBrowserMode(enabled)
+            if (enabled) {
+                repository.purgeBrowserStorage(clearCookies = true)
+                refreshStorageUsage()
+            }
+        }
+    }
     fun setClipboardAutoDetect(enabled: Boolean) = viewModelScope.launch { repository.setClipboardAutoDetect(enabled) }
     fun setDefaultUserAgentPreset(preset: UserAgentPreset) = viewModelScope.launch { repository.setDefaultUserAgentPreset(preset) }
     fun toggleBookmark(title: String, url: String) = viewModelScope.launch { repository.toggleBookmark(title, url) }

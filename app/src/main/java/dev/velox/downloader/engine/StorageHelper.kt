@@ -6,11 +6,34 @@ import android.net.Uri
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
+import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
+import android.webkit.WebStorage
+import androidx.compose.runtime.Immutable
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
+
+@Immutable
+data class StorageBreakdown(
+    val appDownloadsBytes: Long = 0L,
+    val cacheBytes: Long = 0L,
+    val browserDataBytes: Long = 0L,
+    val databaseBytes: Long = 0L,
+    val availableDeviceBytes: Long = -1L
+) {
+    val totalAppFootprintBytes: Long
+        get() = appDownloadsBytes + cacheBytes + browserDataBytes + databaseBytes
+}
+
+data class StorageCleanupReport(
+    val reclaimedBytes: Long,
+    val deletedFilesCount: Int,
+    val deduplicatedTasksCount: Int
+)
 
 class StorageHelper(private val context: Context) {
 
@@ -20,6 +43,8 @@ class StorageHelper(private val context: Context) {
         if (!base.exists()) base.mkdirs()
         return base
     }
+
+    private fun getLegacyInternalDownloadsDirectory(): File = File(context.filesDir, "downloads")
 
     fun partFileFor(savePath: String): File = File("$savePath.veloxpart")
 
@@ -35,8 +60,13 @@ class StorageHelper(private val context: Context) {
     }
 
     fun isInsideDownloadsDir(file: File): Boolean {
-        val basePrefix = getDownloadsDirectory().canonicalPath + File.separator
-        return runCatching { file.canonicalPath.startsWith(basePrefix) }.getOrDefault(false)
+        val primaryPrefix = getDownloadsDirectory().canonicalPath + File.separator
+        val legacyDir = getLegacyInternalDownloadsDirectory()
+        val legacyPrefix = runCatching { legacyDir.canonicalPath + File.separator }.getOrNull()
+        return runCatching {
+            val canon = file.canonicalPath
+            canon.startsWith(primaryPrefix) || (legacyPrefix != null && canon.startsWith(legacyPrefix))
+        }.getOrDefault(false)
     }
 
     fun resolveUniqueFileName(desired: String): String {
@@ -59,11 +89,34 @@ class StorageHelper(private val context: Context) {
     }
 
     fun calculateLocalStorageBytes(): Long {
-        val dir = getDownloadsDirectory()
-        return calculateDirSize(dir)
+        val primary = calculateDirSize(getDownloadsDirectory())
+        val legacyDir = getLegacyInternalDownloadsDirectory()
+        val legacy = if (legacyDir.exists() && legacyDir.canonicalPath != getDownloadsDirectory().canonicalPath) {
+            calculateDirSize(legacyDir)
+        } else 0L
+        return primary + legacy
+    }
+
+    fun inspectStorageBreakdown(): StorageBreakdown {
+        val appDownloads = calculateLocalStorageBytes()
+        val cachePrimary = calculateDirSize(context.cacheDir)
+        val cacheExt = context.externalCacheDir?.let { calculateDirSize(it) } ?: 0L
+        val appWebViewDir = File(context.dataDir, "app_webview")
+        val browserData = if (appWebViewDir.exists()) calculateDirSize(appWebViewDir) else 0L
+        val dbDir = File(context.dataDir, "databases")
+        val dbBytes = if (dbDir.exists()) calculateDirSize(dbDir) else 0L
+        return StorageBreakdown(
+            appDownloadsBytes = appDownloads,
+            cacheBytes = cachePrimary + cacheExt,
+            browserDataBytes = browserData,
+            databaseBytes = dbBytes,
+            availableDeviceBytes = calculateAvailableStorageBytes()
+        )
     }
 
     private fun calculateDirSize(dir: File): Long {
+        if (!dir.exists()) return 0L
+        if (dir.isFile) return dir.length()
         val children = dir.listFiles() ?: return 0L
         var sum = 0L
         for (child in children) {
@@ -84,8 +137,103 @@ class StorageHelper(private val context: Context) {
         if (requiredBytes <= 0L) return true
         val available = calculateAvailableStorageBytes()
         if (available < 0L) return true
-        // Leave at least 64 MB breathing room on device storage
         return available > requiredBytes + (64L * 1024L * 1024L)
+    }
+
+    fun isMediaStoreUriReadable(mediaStoreUri: String): Boolean {
+        if (mediaStoreUri.isBlank()) return false
+        return runCatching {
+            val uri = Uri.parse(mediaStoreUri)
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                afd.length != 0L
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Provides a readable local File for FFmpeg or ZipFile operations.
+     * If the file is stored solely in public MediaStore (zero-duplication mode), stages it briefly
+     * in cacheDir and unconditionally deletes the temporary copy in `finally`.
+     */
+    suspend fun <T> withReadableLocalFile(
+        savePath: String,
+        mediaStoreUri: String,
+        fileName: String,
+        block: suspend (File) -> T
+    ): T {
+        if (savePath.isNotBlank()) {
+            val localFile = File(savePath)
+            if (localFile.exists() && localFile.isFile && isInsideDownloadsDir(localFile)) {
+                return block(localFile)
+            }
+        }
+        require(mediaStoreUri.isNotBlank()) { "Downloaded file is missing from storage" }
+        val ext = fileName.substringAfterLast('.', "bin")
+            .replace(Regex("[^A-Za-z0-9]"), "")
+            .take(8)
+            .ifBlank { "bin" }
+        val staged = File.createTempFile("velox_tmp_", ".$ext", context.cacheDir)
+        try {
+            val uri = Uri.parse(mediaStoreUri)
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(staged).use { output ->
+                    input.copyTo(output, bufferSize = 256 * 1024)
+                }
+            } ?: error("Unable to open downloaded file from public Downloads")
+            require(staged.exists() && staged.length() > 0L) { "Downloaded file is empty or deleted" }
+            return block(staged)
+        } finally {
+            runCatching { staged.delete() }
+        }
+    }
+
+    /**
+     * Deletes orphaned files, temp folders, and unreferenced private downloads in app storage.
+     * Returns Pair(deletedFileCount, reclaimedBytes).
+     */
+    fun purgeOrphanedPrivateFiles(
+        retainedCanonicalPaths: Set<String>,
+        activePartCanonicalPaths: Set<String>,
+        hasActiveDownloads: Boolean
+    ): Pair<Int, Long> {
+        var deletedCount = 0
+        var reclaimedBytes = 0L
+
+        val dirsToClean = buildList {
+            add(getDownloadsDirectory())
+            val legacy = getLegacyInternalDownloadsDirectory()
+            if (legacy.exists() && runCatching { legacy.canonicalPath != getDownloadsDirectory().canonicalPath }.getOrDefault(false)) {
+                add(legacy)
+            }
+        }
+
+        for (dir in dirsToClean) {
+            dir.listFiles()?.forEach { file ->
+                val canon = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+                val isPart = file.name.endsWith(".veloxpart")
+                val isStreamTmp = file.name.startsWith(".hls_") ||
+                    file.name.startsWith(".dash_") ||
+                    file.name.startsWith(".audio_") ||
+                    file.name.startsWith(".velox_")
+
+                val shouldDelete = when {
+                    isPart -> canon !in activePartCanonicalPaths
+                    isStreamTmp -> !hasActiveDownloads
+                    else -> canon !in retainedCanonicalPaths && canon !in activePartCanonicalPaths
+                }
+
+                if (shouldDelete) {
+                    val bytes = calculateDirSize(file)
+                    val deleted = if (file.isDirectory) file.deleteRecursively() else file.delete()
+                    if (deleted) {
+                        deletedCount++
+                        reclaimedBytes += bytes
+                    }
+                }
+            }
+        }
+
+        return deletedCount to reclaimedBytes
     }
 
     fun clearOrphanedTempFiles(activePartPaths: Set<String>, hasActiveDownloads: Boolean = false): Int {
@@ -93,7 +241,10 @@ class StorageHelper(private val context: Context) {
         var deletedCount = 0
         dir.listFiles()?.forEach { file ->
             val isPart = file.name.endsWith(".veloxpart")
-            val isStreamTmp = file.name.startsWith(".hls_") || file.name.startsWith(".dash_") || file.name.startsWith(".audio_")
+            val isStreamTmp = file.name.startsWith(".hls_") ||
+                file.name.startsWith(".dash_") ||
+                file.name.startsWith(".audio_") ||
+                file.name.startsWith(".velox_")
             val shouldDelete = (isPart && file.absolutePath !in activePartPaths) ||
                 (isStreamTmp && !hasActiveDownloads)
             if (shouldDelete) {
@@ -104,12 +255,117 @@ class StorageHelper(private val context: Context) {
         return deletedCount
     }
 
-    fun computeSha256(file: File): String {
+    /**
+     * Aggressively purges Chromium/WebView disk caches, cookies, IndexedDB, LocalStorage,
+     * ServiceWorkers, GPU shader cache, and temporary export/blob staging files.
+     * Guarantees the built-in browser does NOT accumulate hidden "Data" or "Cache".
+     */
+    fun purgeWebViewStorageAndCache(clearCookiesAndSiteData: Boolean = true): Pair<Int, Long> {
+        var deletedCount = 0
+        var reclaimedBytes = 0L
+
+        runCatching {
+            WebStorage.getInstance().deleteAllData()
+        }
+        if (clearCookiesAndSiteData) {
+            runCatching {
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies(null)
+                cm.flush()
+            }
+        }
+
+        val appWebView = File(context.dataDir, "app_webview")
+        if (appWebView.exists()) {
+            val defaultProfile = File(appWebView, "Default")
+            val targets = buildList {
+                add(File(appWebView, "Cache"))
+                add(File(appWebView, "Code Cache"))
+                add(File(appWebView, "GPUCache"))
+                add(File(appWebView, "ShaderCache"))
+                add(File(appWebView, "GrShaderCache"))
+                add(File(defaultProfile, "Cache"))
+                add(File(defaultProfile, "Code Cache"))
+                add(File(defaultProfile, "GPUCache"))
+                add(File(defaultProfile, "DawnCache"))
+                add(File(defaultProfile, "Service Worker"))
+                add(File(defaultProfile, "IndexedDB"))
+                add(File(defaultProfile, "Local Storage"))
+                add(File(defaultProfile, "Session Storage"))
+                add(File(defaultProfile, "File System"))
+                add(File(defaultProfile, "blob_storage"))
+                add(File(defaultProfile, "WebStorage"))
+                add(File(defaultProfile, "shared_proto_db"))
+                add(File(defaultProfile, "Network Persistent State"))
+                if (clearCookiesAndSiteData) {
+                    add(File(defaultProfile, "Cookies"))
+                    add(File(defaultProfile, "Cookies-journal"))
+                    add(File(defaultProfile, "Network"))
+                }
+            }
+            for (target in targets) {
+                if (!target.exists()) continue
+                val bytes = calculateDirSize(target)
+                val deleted = if (target.isDirectory) target.deleteRecursively() else target.delete()
+                if (deleted) {
+                    deletedCount++
+                    reclaimedBytes += bytes
+                }
+            }
+        }
+
+        val webViewCacheDirs = listOf(
+            File(context.cacheDir, "WebView"),
+            File(context.cacheDir, "org.chromium.android_webview")
+        )
+        for (dir in webViewCacheDirs) {
+            if (!dir.exists()) continue
+            val bytes = calculateDirSize(dir)
+            if (dir.deleteRecursively()) {
+                deletedCount++
+                reclaimedBytes += bytes
+            }
+        }
+
+        return deletedCount to reclaimedBytes
+    }
+
+    /**
+     * Purges all safe app caches (internal cacheDir + externalCacheDir), skipping any file currently locked.
+     */
+    fun purgeAppCaches(): Pair<Int, Long> {
+        var deletedCount = 0
+        var reclaimedBytes = 0L
+
+        val cacheRoots = listOfNotNull(context.cacheDir, context.externalCacheDir)
+        for (root in cacheRoots) {
+            root.listFiles()?.forEach { child ->
+                val bytes = calculateDirSize(child)
+                val deleted = if (child.isDirectory) child.deleteRecursively() else child.delete()
+                if (deleted) {
+                    deletedCount++
+                    reclaimedBytes += bytes
+                }
+            }
+        }
+        return deletedCount to reclaimedBytes
+    }
+
+    fun computeSha256(savePath: String, mediaStoreUri: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(128 * 1024)
-        FileInputStream(file).use { input ->
+        val localFile = if (savePath.isNotBlank()) File(savePath) else null
+
+        val input: InputStream = when {
+            localFile != null && localFile.exists() && localFile.isFile -> FileInputStream(localFile)
+            mediaStoreUri.isNotBlank() -> context.contentResolver.openInputStream(Uri.parse(mediaStoreUri))
+                ?: error("File is no longer accessible on storage")
+            else -> error("Downloaded file does not exist")
+        }
+
+        input.use { stream ->
             while (true) {
-                val read = input.read(buffer)
+                val read = stream.read(buffer)
                 if (read <= 0) break
                 digest.update(buffer, 0, read)
             }
@@ -144,6 +400,23 @@ class StorageHelper(private val context: Context) {
         subFolder: String = ""
     ): String? {
         return runCatching {
+            FileInputStream(sourceFile).use { input ->
+                exportStreamToMediaStoreDownloads(input, displayName, mimeType, subFolder)
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Streams bytes directly into Android MediaStore (Downloads/DownloaderX[/subFolder])
+     * without requiring a persistent duplicate file inside private app storage.
+     */
+    fun exportStreamToMediaStoreDownloads(
+        input: InputStream,
+        displayName: String,
+        mimeType: String,
+        subFolder: String = ""
+    ): String? {
+        return runCatching {
             val resolver = context.contentResolver
             val cleanMime = resolveCleanMimeType(displayName, mimeType)
             val relPath = if (subFolder.isBlank()) {
@@ -160,10 +433,8 @@ class StorageHelper(private val context: Context) {
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
             try {
                 resolver.openOutputStream(uri)?.use { out ->
-                    FileInputStream(sourceFile).use { input ->
-                        input.copyTo(out, bufferSize = 256 * 1024)
-                    }
-                }
+                    input.copyTo(out, bufferSize = 256 * 1024)
+                } ?: error("Cannot open MediaStore output stream")
                 values.clear()
                 values.put(MediaStore.Downloads.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
@@ -173,6 +444,30 @@ class StorageHelper(private val context: Context) {
                 throw t
             }
         }.getOrNull()
+    }
+
+    /**
+     * Exports a finished private file to public Downloads/DownloaderX and IMMEDIATELY deletes the
+     * private duplicate once MediaStore readability is verified, keeping App "Data" at ~0 bytes.
+     * Returns Pair(finalSavePath, mediaStoreUri).
+     */
+    fun finalizeCompletedFile(
+        privateFile: File,
+        displayName: String,
+        mimeType: String,
+        exportToPublicDownloads: Boolean
+    ): Pair<String, String> {
+        if (!exportToPublicDownloads) {
+            return privateFile.absolutePath to ""
+        }
+        val exportedUri = exportToMediaStoreDownloads(privateFile, displayName, mimeType).orEmpty()
+        if (exportedUri.isNotBlank() && isMediaStoreUriReadable(exportedUri)) {
+            if (isInsideDownloadsDir(privateFile)) {
+                runCatching { privateFile.delete() }
+            }
+            return "" to exportedUri
+        }
+        return privateFile.absolutePath to exportedUri
     }
 
     fun renameMediaStoreEntry(mediaStoreUri: String, newDisplayName: String) {
@@ -211,9 +506,10 @@ class StorageHelper(private val context: Context) {
             "epub" -> "application/epub+zip"
             "apk" -> "application/vnd.android.package-archive"
             "zip" -> "application/zip"
+            "jar" -> "application/java-archive"
             "rar" -> "application/vnd.rar"
             "7z" -> "application/x-7z-compressed"
-            "gz" -> "application/gzip"
+            "gz", "tgz" -> "application/gzip"
             "tar" -> "application/x-tar"
             "jpg", "jpeg" -> "image/jpeg"
             "png" -> "image/png"

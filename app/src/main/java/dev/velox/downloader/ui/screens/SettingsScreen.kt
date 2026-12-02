@@ -1,8 +1,6 @@
 package dev.velox.downloader.ui.screens
 
 import android.os.Build
-import android.webkit.CookieManager
-import android.webkit.WebStorage
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -33,6 +31,9 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -42,6 +43,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,17 +89,19 @@ fun SettingsScreen(
     onSetAutoRetry: (Boolean) -> Unit,
     onSetClipboardAutoDetect: (Boolean) -> Unit,
     onSetAdBlock: (Boolean) -> Unit,
+    onSetEphemeralBrowser: (Boolean) -> Unit,
     onSetDesktopBrowser: (Boolean) -> Unit,
     onSetPublicExport: (Boolean) -> Unit,
     onSetDefaultUserAgent: (UserAgentPreset) -> Unit,
     onImportTxtFile: () -> Unit,
     onClearTempFiles: () -> Unit,
+    onPurgeBrowserData: () -> Unit,
     onClearHistory: () -> Unit,
-    onShowBanner: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val settings = uiState.settings
+    val storage = uiState.storageBreakdown
 
     Box(
         modifier = modifier
@@ -307,6 +311,14 @@ fun SettingsScreen(
             OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, cornerRadius = 24.dp) {
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SwitchPreferenceRow(
+                        title = stringResource(R.string.settings_ephemeral_browser),
+                        subtitle = stringResource(R.string.settings_ephemeral_browser_desc),
+                        checked = settings.ephemeralBrowserMode,
+                        onCheckedChange = onSetEphemeralBrowser,
+                        testTag = "settings_ephemeral_browser_switch"
+                    )
+                    HorizontalDivider(color = VeloxColors.SubtleDivider)
+                    SwitchPreferenceRow(
                         title = stringResource(R.string.settings_ad_block),
                         subtitle = stringResource(R.string.settings_ad_block_desc),
                         checked = settings.adBlockEnabled,
@@ -324,38 +336,31 @@ fun SettingsScreen(
                     HorizontalDivider(color = VeloxColors.SubtleDivider)
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedButton(
-                            onClick = {
-                                runCatching {
-                                    CookieManager.getInstance().removeAllCookies(null)
-                                    CookieManager.getInstance().flush()
-                                    WebStorage.getInstance().deleteAllData()
-                                }
-                                onShowBanner("Cleared browser cookies & site data")
-                            },
+                            onClick = onPurgeBrowserData,
                             shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
-                            modifier = Modifier.weight(1f).height(48.dp).testTag("settings_clear_browser_button")
+                            border = BorderStroke(1.dp, VeloxColors.CoralError.copy(alpha = 0.45f)),
+                            modifier = Modifier.weight(1.1f).height(48.dp).testTag("settings_clear_browser_button")
                         ) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = VeloxColors.CoralError, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Clear Cookies", color = VeloxColors.TextPrimary, maxLines = 1)
+                            Text("Shred Browser", color = VeloxColors.CoralError, maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = onClearHistory,
                             shape = RoundedCornerShape(16.dp),
                             border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
-                            modifier = Modifier.weight(1f).height(48.dp).testTag("settings_clear_history_button")
+                            modifier = Modifier.weight(0.9f).height(48.dp).testTag("settings_clear_history_button")
                         ) {
                             Icon(Icons.Rounded.History, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Clear History", color = VeloxColors.TextPrimary, maxLines = 1)
+                            Text("History", color = VeloxColors.TextPrimary, maxLines = 1)
                         }
                     }
                 }
             }
         }
 
-        // Storage & Links
+        // Storage & Cache Dashboard
         item {
             SectionHeader(stringResource(R.string.settings_section_storage))
             Spacer(modifier = Modifier.height(8.dp))
@@ -369,19 +374,101 @@ fun SettingsScreen(
                         testTag = "settings_public_export_switch"
                     )
                     HorizontalDivider(color = VeloxColors.SubtleDivider)
-                    InfoRow("App Storage Used", FormatUtils.formatBytes(uiState.localStorageBytes))
-                    if (uiState.availableStorageBytes > 0L) {
-                        InfoRow("Device Free Space", FormatUtils.formatBytes(uiState.availableStorageBytes))
+
+                    // Live App Data & Cache Footprint Header
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = "App Data & Cache Footprint",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = VeloxColors.TextPrimary
+                            )
+                            Text(
+                                text = if (storage.appDownloadsBytes == 0L) "Zero-Duplication active • No private file copies"
+                                else "Includes active or private-only downloads",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (storage.appDownloadsBytes == 0L) VeloxColors.EmeraldSuccess else VeloxColors.TextTertiary
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(percent = 50))
+                                .background(
+                                    if (storage.totalAppFootprintBytes < 4L * 1024L * 1024L) VeloxColors.EmeraldContainer
+                                    else VeloxColors.ObsidianElevated
+                                )
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Shield,
+                                contentDescription = null,
+                                tint = if (storage.totalAppFootprintBytes < 4L * 1024L * 1024L) VeloxColors.EmeraldSuccess else VeloxColors.CyanPrimary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = FormatUtils.formatBytes(storage.totalAppFootprintBytes),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (storage.totalAppFootprintBytes < 4L * 1024L * 1024L) VeloxColors.EmeraldSuccess else VeloxColors.CyanPrimary,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
-                    OutlinedButton(
+
+                    // Visual Segmented Footprint Bar
+                    val totalFootprint = storage.totalAppFootprintBytes.coerceAtLeast(1L)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(VeloxColors.ObsidianElevated),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        val dlWeight = (storage.appDownloadsBytes.toFloat() / totalFootprint).coerceAtLeast(0f)
+                        val webWeight = (storage.browserDataBytes.toFloat() / totalFootprint).coerceAtLeast(0f)
+                        val cacheWeight = (storage.cacheBytes.toFloat() / totalFootprint).coerceAtLeast(0f)
+                        val dbWeight = (storage.databaseBytes.toFloat() / totalFootprint).coerceAtLeast(0f)
+                        if (dlWeight > 0.01f) {
+                            Box(modifier = Modifier.weight(dlWeight).fillMaxSize().background(VeloxColors.CyanPrimary))
+                        }
+                        if (webWeight > 0.01f) {
+                            Box(modifier = Modifier.weight(webWeight).fillMaxSize().background(VeloxColors.VioletAccent))
+                        }
+                        if (cacheWeight > 0.01f) {
+                            Box(modifier = Modifier.weight(cacheWeight).fillMaxSize().background(VeloxColors.AmberPaused))
+                        }
+                        if (dbWeight > 0.01f) {
+                            Box(modifier = Modifier.weight(dbWeight).fillMaxSize().background(VeloxColors.EmeraldSuccess))
+                        }
+                    }
+
+                    StorageLegendRow("Private App Downloads", FormatUtils.formatBytes(storage.appDownloadsBytes), VeloxColors.CyanPrimary)
+                    StorageLegendRow("Browser Data & WebView", FormatUtils.formatBytes(storage.browserDataBytes), VeloxColors.VioletAccent)
+                    StorageLegendRow("App Cache & Temp", FormatUtils.formatBytes(storage.cacheBytes), VeloxColors.AmberPaused)
+                    StorageLegendRow("Task Database", FormatUtils.formatBytes(storage.databaseBytes), VeloxColors.EmeraldSuccess)
+                    if (storage.availableDeviceBytes > 0L) {
+                        HorizontalDivider(color = VeloxColors.SubtleDivider)
+                        InfoRow("Device Free Space", FormatUtils.formatBytes(storage.availableDeviceBytes))
+                    }
+
+                    Button(
                         onClick = onClearTempFiles,
                         shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VeloxColors.CyanPrimary,
+                            contentColor = VeloxColors.PitchBlack
+                        ),
                         modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_clear_temp_button")
                     ) {
-                        Icon(Icons.Rounded.CleaningServices, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.CleaningServices, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(stringResource(R.string.settings_clear_temp), color = VeloxColors.TextPrimary)
+                        Text(stringResource(R.string.settings_deep_clean), fontWeight = FontWeight.Bold)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedButton(
@@ -484,6 +571,26 @@ private fun SwitchPreferenceRow(
             ),
             modifier = Modifier.testTag(testTag)
         )
+    }
+}
+
+@Composable
+private fun StorageLegendRow(label: String, value: String, dotColor: Color) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(RoundedCornerShape(percent = 50))
+                    .background(dotColor)
+            )
+            Text(label, style = MaterialTheme.typography.bodySmall, color = VeloxColors.TextSecondary)
+        }
+        Text(value, style = MaterialTheme.typography.labelMedium, color = VeloxColors.TextPrimary)
     }
 }
 

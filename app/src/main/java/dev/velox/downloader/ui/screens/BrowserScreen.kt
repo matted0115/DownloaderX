@@ -14,6 +14,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DesktopWindows
@@ -133,6 +135,8 @@ fun BrowserScreen(
     defaultSegments: Int,
     desktopMode: Boolean,
     adBlockEnabled: Boolean,
+    ephemeralMode: Boolean,
+    browserDataBytes: Long,
     availableStorageBytes: Long,
     bookmarks: List<BrowserBookmark>,
     browserHistory: List<BrowserHistoryEntity>,
@@ -140,6 +144,7 @@ fun BrowserScreen(
     onRecordHistory: (url: String, title: String) -> Unit,
     onDeleteHistoryEntry: (Long) -> Unit,
     onClearHistory: () -> Unit,
+    onShredBrowserData: (silent: Boolean) -> Unit,
     onToggleDesktopMode: (Boolean) -> Unit,
     onToggleBookmark: (title: String, url: String) -> Unit,
     onProbeResourceSize: suspend (SniffedResource) -> ProbeResult?,
@@ -156,6 +161,7 @@ fun BrowserScreen(
     val focusManager = LocalFocusManager.current
     val bridgeToken = remember { UUID.randomUUID().toString() }
     val latestAdBlock by rememberUpdatedState(adBlockEnabled)
+    val latestEphemeralMode by rememberUpdatedState(ephemeralMode)
 
     var addressText by remember { mutableStateOf(initialUrl.orEmpty()) }
     var currentUrl by remember { mutableStateOf(initialUrl.orEmpty()) }
@@ -324,11 +330,44 @@ fun BrowserScreen(
         }
     }
 
+    fun shredSessionData(silent: Boolean = false, resetToStartPage: Boolean = false) {
+        closeActivePopup()
+        closeFindBar()
+        exitFullscreenVideo()
+        sniffedList.clear()
+        runCatching {
+            webViewRef?.apply {
+                clearCache(true)
+                clearHistory()
+                clearFormData()
+            }
+            WebStorage.getInstance().deleteAllData()
+            CookieManager.getInstance().removeAllCookies(null)
+            CookieManager.getInstance().flush()
+        }
+        if (resetToStartPage) {
+            tabs.clear()
+            val fresh = BrowserTabState(id = UUID.randomUUID().toString())
+            tabs.add(fresh)
+            activeTabId = fresh.id
+            currentUrl = ""
+            addressText = ""
+            pageTitle = "New Tab"
+            canGoBack = false
+            canGoForward = false
+            onUrlChanged(null)
+        }
+        onShredBrowserData(silent)
+    }
+
     fun closeAllTabs() {
         tabs.clear()
         val fresh = BrowserTabState(id = UUID.randomUUID().toString())
         tabs.add(fresh)
         selectTab(fresh.id)
+        if (latestEphemeralMode) {
+            shredSessionData(silent = true, resetToStartPage = false)
+        }
     }
 
     fun handleBlobOrDataDownload(webView: WebView?, url: String, contentDisposition: String?, mimeType: String?) {
@@ -637,11 +676,22 @@ fun BrowserScreen(
             webViewRef?.let { wv ->
                 runCatching {
                     wv.stopLoading()
+                    wv.clearCache(true)
+                    wv.clearHistory()
+                    wv.clearFormData()
                     wv.removeJavascriptInterface("DownloaderXBridge")
                     wv.destroy()
                 }
             }
             webViewRef = null
+            if (latestEphemeralMode) {
+                runCatching {
+                    WebStorage.getInstance().deleteAllData()
+                    CookieManager.getInstance().removeAllCookies(null)
+                    CookieManager.getInstance().flush()
+                }
+                onShredBrowserData(true)
+            }
         }
     }
 
@@ -871,6 +921,14 @@ fun BrowserScreen(
                             showHistorySheet = true
                         }
                     )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.browser_shred_session), color = VeloxColors.CoralError) },
+                        leadingIcon = { Icon(Icons.Rounded.CleaningServices, contentDescription = null, tint = VeloxColors.CoralError) },
+                        onClick = {
+                            showToolsMenu = false
+                            shredSessionData(silent = false, resetToStartPage = true)
+                        }
+                    )
                 }
             }
         }
@@ -971,9 +1029,12 @@ fun BrowserScreen(
                 BrowserStartPage(
                     bookmarks = bookmarks,
                     recentHistory = browserHistory,
+                    ephemeralMode = ephemeralMode,
+                    browserDataBytes = browserDataBytes,
                     isWideScreen = isWideScreen,
                     onOpenUrl = { navigateToInput(it) },
                     onOpenHistorySheet = { showHistorySheet = true },
+                    onShredBrowserData = { shredSessionData(silent = false, resetToStartPage = false) },
                     onPasteAndGo = {
                         val clip = FormatUtils.readClipboardText(context)
                         if (!clip.isNullOrBlank()) navigateToInput(clip)
@@ -1001,6 +1062,8 @@ fun BrowserScreen(
                             settings.apply {
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
+                                cacheMode = WebSettings.LOAD_NO_CACHE
+                                setGeolocationEnabled(false)
                                 javaScriptCanOpenWindowsAutomatically = true
                                 setSupportMultipleWindows(true)
                                 loadWithOverviewMode = true
@@ -1098,6 +1161,7 @@ fun BrowserScreen(
                                     if (!url.isNullOrBlank() && (url.startsWith("http://", true) || url.startsWith("https://", true))) {
                                         onRecordHistory(url, resolvedTitle)
                                     }
+                                    runCatching { view?.clearCache(true) }
                                     view?.evaluateJavascript(
                                         WebDownloadSniffer.buildPageCaptureScript(bridgeToken, triggerDomScan = true),
                                         null
@@ -1170,6 +1234,8 @@ fun BrowserScreen(
                                         settings.apply {
                                             javaScriptEnabled = true
                                             domStorageEnabled = true
+                                            cacheMode = WebSettings.LOAD_NO_CACHE
+                                            setGeolocationEnabled(false)
                                             javaScriptCanOpenWindowsAutomatically = true
                                             loadWithOverviewMode = true
                                             useWideViewPort = true
@@ -1249,6 +1315,7 @@ fun BrowserScreen(
                                                 if (!url.isNullOrBlank()) {
                                                     post { popupUrlDisplay = url }
                                                 }
+                                                runCatching { popup?.clearCache(true) }
                                                 popup?.evaluateJavascript(
                                                     WebDownloadSniffer.buildPageCaptureScript(bridgeToken, triggerDomScan = true),
                                                     null
@@ -1287,6 +1354,9 @@ fun BrowserScreen(
                     onRelease = { wv ->
                         runCatching {
                             wv.stopLoading()
+                            wv.clearCache(true)
+                            wv.clearHistory()
+                            wv.clearFormData()
                             wv.removeJavascriptInterface("DownloaderXBridge")
                             wv.destroy()
                         }

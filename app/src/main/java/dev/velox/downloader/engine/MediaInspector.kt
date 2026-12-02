@@ -116,6 +116,22 @@ object MediaInspector {
         }
     }
 
+    /**
+     * Inspects a public MediaStore content:// media file directly via ContentResolver with zero disk copy.
+     */
+    suspend fun inspectContentUri(context: android.content.Context, uriString: String): MediaCodecDetails = withContext(Dispatchers.IO) {
+        if (uriString.isBlank()) return@withContext MediaCodecDetails()
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(context, android.net.Uri.parse(uriString), null)
+            extractDetails(extractor)
+        } catch (_: Throwable) {
+            MediaCodecDetails()
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
     private fun extractDetails(extractor: MediaExtractor): MediaCodecDetails {
         var videoCodec = ""
         var audioCodec = ""

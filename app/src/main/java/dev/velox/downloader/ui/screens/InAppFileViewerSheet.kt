@@ -37,9 +37,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
@@ -142,7 +142,7 @@ fun InAppFileViewerOverlay(
                 onClick = onOpenExternally,
                 modifier = Modifier.size(44.dp).testTag("in_app_viewer_external")
             ) {
-                Icon(Icons.Rounded.OpenInNew, contentDescription = "Open with another app", tint = VeloxColors.CyanPrimary)
+                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open with another app", tint = VeloxColors.CyanPrimary)
             }
             IconButton(
                 onClick = onShare,

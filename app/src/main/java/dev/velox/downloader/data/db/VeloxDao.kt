@@ -39,6 +39,12 @@ interface VeloxDao {
     @Query("SELECT * FROM download_tasks WHERE url = :url LIMIT 1")
     suspend fun findTaskByUrl(url: String): DownloadTaskEntity?
 
+    @Query("SELECT * FROM download_tasks")
+    suspend fun getAllTasksSnapshot(): List<DownloadTaskEntity>
+
+    @Query("UPDATE download_tasks SET savePath = '' WHERE id = :taskId")
+    suspend fun clearTaskSavePath(taskId: Long)
+
     @Query("SELECT * FROM download_tasks WHERE status = :status ORDER BY createdAt ASC")
     suspend fun getTasksByStatus(status: DownloadStatus): List<DownloadTaskEntity>
 

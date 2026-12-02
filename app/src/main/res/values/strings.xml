@@ -36,6 +36,7 @@
     <string name="browser_history_title">Browsing History</string>
     <string name="browser_history_search_hint">Search visited websites</string>
     <string name="browser_record_video">Record WebRTC / Live Video</string>
+    <string name="browser_shred_session">Shred Session Data &amp; Cache</string>
 
     <!-- Article Reader Studio -->
     <string name="article_studio_title">Article → PDF Studio</string>
@@ -110,14 +111,17 @@
     <string name="settings_auto_retry_desc">Recover dropped or rate-limited sockets automatically from the last saved byte</string>
     <string name="settings_clipboard_detect">Clipboard Link Banner</string>
     <string name="settings_clipboard_detect_desc">Offer one-tap download when a URL is copied</string>
+    <string name="settings_ephemeral_browser">Zero-Data Ephemeral Browser</string>
+    <string name="settings_ephemeral_browser_desc">Never save HTTP disk cache or history; auto-shred cookies, WebView storage, and site caches on exit</string>
     <string name="settings_ad_block">Safe Tracker Shield</string>
     <string name="settings_ad_block_desc">Filter passive tracking pixels while never blocking download redirects or pop-ups</string>
     <string name="settings_desktop_browser">Request Desktop Sites</string>
     <string name="settings_desktop_browser_desc">Use desktop Chrome user-agent inside the built-in browser</string>
     <string name="settings_clear_browser_data">Clear Browser Cookies &amp; Cache</string>
     <string name="settings_public_export">Save to Downloads/DownloaderX</string>
-    <string name="settings_public_export_desc">Export completed files to public Downloads via MediaStore</string>
+    <string name="settings_public_export_desc">Export directly to public Downloads with zero duplicate copy in App Data</string>
     <string name="settings_clear_temp">Clear Incomplete Temp Files</string>
+    <string name="settings_deep_clean">Deep Clean Data &amp; Cache</string>
 
     <!-- Notifications -->
     <string name="notification_channel_name">Active Downloads</string>

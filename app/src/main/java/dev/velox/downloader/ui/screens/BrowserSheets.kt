@@ -28,11 +28,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
@@ -42,11 +44,11 @@ import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Tab
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -113,9 +115,12 @@ private enum class DetectedFilter(val label: String) {
 internal fun BrowserStartPage(
     bookmarks: List<BrowserBookmark>,
     recentHistory: List<BrowserHistoryEntity>,
+    ephemeralMode: Boolean,
+    browserDataBytes: Long,
     isWideScreen: Boolean,
     onOpenUrl: (String) -> Unit,
     onOpenHistorySheet: () -> Unit,
+    onShredBrowserData: () -> Unit,
     onPasteAndGo: () -> Unit
 ) {
     Box(
@@ -161,6 +166,74 @@ internal fun BrowserStartPage(
             )
 
             Spacer(modifier = Modifier.height(14.dp))
+
+            // Zero-Data Ephemeral Shield Pill
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 440.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(VeloxColors.ObsidianCard)
+                    .border(
+                        1.dp,
+                        if (ephemeralMode) VeloxColors.EmeraldSuccess.copy(alpha = 0.38f) else VeloxColors.HairlineBorder,
+                        RoundedCornerShape(18.dp)
+                    )
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = null,
+                        tint = if (ephemeralMode) VeloxColors.EmeraldSuccess else VeloxColors.TextSecondary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Column {
+                        Text(
+                            text = if (ephemeralMode) "Zero-Data Ephemeral Mode" else "Standard Browser Session",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (ephemeralMode) VeloxColors.EmeraldSuccess else VeloxColors.TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (ephemeralMode) {
+                                "No disk cache • Auto-shreds on exit • ${FormatUtils.formatBytes(browserDataBytes)}"
+                            } else {
+                                "Session data: ${FormatUtils.formatBytes(browserDataBytes)}"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = VeloxColors.TextTertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(VeloxColors.ObsidianElevated)
+                        .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(percent = 50))
+                        .clickable(onClick = onShredBrowserData)
+                        .testTag("browser_start_shred_button")
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(Icons.Rounded.CleaningServices, contentDescription = "Shred browser data", tint = VeloxColors.CyanPrimary, modifier = Modifier.size(14.dp))
+                    Text("Shred", style = MaterialTheme.typography.labelSmall, color = VeloxColors.CyanPrimary, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
 
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
@@ -1187,7 +1260,7 @@ internal fun BrowserLongPressSheet(
                         .height(48.dp)
                         .testTag("browser_longpress_new_tab")
                 ) {
-                    Icon(Icons.Rounded.OpenInNew, contentDescription = null, tint = VeloxColors.TextPrimary, modifier = Modifier.size(17.dp))
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, tint = VeloxColors.TextPrimary, modifier = Modifier.size(17.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("New Tab", color = VeloxColors.TextPrimary, fontWeight = FontWeight.SemiBold)
                 }

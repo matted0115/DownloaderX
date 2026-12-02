@@ -16,6 +16,8 @@ import dev.velox.downloader.engine.ArchiveExtractResult
 import dev.velox.downloader.engine.ArchiveSummary
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.MediaCodecDetails
+import dev.velox.downloader.engine.StorageBreakdown
+import dev.velox.downloader.engine.StorageCleanupReport
 import dev.velox.downloader.engine.VeloxDownloadEngine
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
@@ -134,6 +136,7 @@ class DownloadRepository(
     suspend fun extractAudioFromTask(taskId: Long, format: String = "m4a"): Result<DownloadTaskEntity> =
         engine.extractAudioFromTask(taskId, format)
     suspend fun remuxTaskToMp4(taskId: Long): Result<DownloadTaskEntity> = engine.remuxTaskToMp4(taskId)
+    suspend fun muteVideoTask(taskId: Long): Result<DownloadTaskEntity> = engine.muteVideoTask(taskId)
     suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = engine.inspectArchiveTask(taskId)
     suspend fun extractArchiveTask(taskId: Long): Result<ArchiveExtractResult> = engine.extractArchiveTask(taskId)
     fun stopAndSaveLiveTask(taskId: Long): Boolean = engine.stopAndSaveLiveTask(taskId)
@@ -145,8 +148,12 @@ class DownloadRepository(
     suspend fun resumeAll() = engine.resumeAll()
     suspend fun clearCompleted() = engine.clearCompleted()
     suspend fun clearTempPartFiles(): Int = engine.clearTempPartFiles()
+    suspend fun reclaimAppStorage(purgeBrowserData: Boolean = true): StorageCleanupReport =
+        engine.reclaimAppStorage(purgeBrowserData)
+    suspend fun purgeBrowserStorage(clearCookies: Boolean = true): Long = engine.purgeBrowserStorage(clearCookies)
     suspend fun computeFileSha256(taskId: Long): Result<String> = engine.computeFileSha256(taskId)
 
+    fun inspectStorageBreakdown(): StorageBreakdown = engine.inspectStorageBreakdown()
     fun localStorageBytes(): Long = engine.calculateLocalStorageBytes()
     fun availableStorageBytes(): Long = engine.calculateAvailableStorageBytes()
 
@@ -162,6 +169,7 @@ class DownloadRepository(
     suspend fun setBufferSizeKb(value: Int) = preferences.setBufferSizeKb(value)
     suspend fun setDesktopModeBrowser(enabled: Boolean) = preferences.setDesktopModeBrowser(enabled)
     suspend fun setAdBlockEnabled(enabled: Boolean) = preferences.setAdBlockEnabled(enabled)
+    suspend fun setEphemeralBrowserMode(enabled: Boolean) = preferences.setEphemeralBrowserMode(enabled)
     suspend fun setClipboardAutoDetect(enabled: Boolean) = preferences.setClipboardAutoDetect(enabled)
     suspend fun setDefaultUserAgentPreset(preset: UserAgentPreset) = preferences.setDefaultUserAgentPreset(preset)
     suspend fun toggleBookmark(title: String, url: String) = preferences.toggleBookmark(title, url)

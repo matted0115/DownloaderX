@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
@@ -104,6 +105,7 @@ fun TaskDetailSheet(
     onPrioritize: () -> Unit,
     onExtractAudio: (format: String) -> Unit,
     onRemuxToMp4: () -> Unit,
+    onMuteVideo: () -> Unit,
     onInspectArchive: suspend (Long) -> ArchiveSummary,
     onExtractArchive: () -> Unit,
     onUpdateUrl: (String) -> Unit,
@@ -131,8 +133,8 @@ fun TaskDetailSheet(
     val canPreviewInApp = remember(task.fileName, task.mimeType) {
         FormatUtils.detectPreviewKind(task) != null
     }
-    val isZipArchive = remember(task.fileName) {
-        ArchiveEngine.isSupportedZipArchive(task.fileName)
+    val isSupportedArchive = remember(task.fileName) {
+        ArchiveEngine.isSupportedArchive(task.fileName)
     }
     val isNonMp4Video = remember(task.fileName, task.category) {
         task.category == DownloadCategory.VIDEO && !task.fileName.endsWith(".mp4", ignoreCase = true)
@@ -144,7 +146,7 @@ fun TaskDetailSheet(
                 val details = onInspectLocalMedia(task.id)
                 if (details.hasAnyInfo) localMediaDetails = details
             }
-            if (ArchiveEngine.isSupportedZipArchive(task.fileName)) {
+            if (ArchiveEngine.isSupportedArchive(task.fileName)) {
                 val summary = onInspectArchive(task.id)
                 if (summary.isInspectable) archiveSummary = summary
             }
@@ -487,8 +489,8 @@ fun TaskDetailSheet(
                 }
             }
 
-            // Built-In Archive Studio for Completed ZIP / JAR Downloads
-            if (task.status == DownloadStatus.COMPLETED && isZipArchive) {
+            // Built-In Archive Studio for Completed ZIP / JAR / TAR.GZ / GZ Downloads
+            if (task.status == DownloadStatus.COMPLETED && isSupportedArchive) {
                 OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, borderColor = VeloxColors.AmberPaused.copy(alpha = 0.35f), cornerRadius = 20.dp) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(
@@ -498,7 +500,7 @@ fun TaskDetailSheet(
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Icon(Icons.Rounded.FolderZip, contentDescription = null, tint = VeloxColors.AmberPaused, modifier = Modifier.size(20.dp))
-                                Text("ZIP Archive Studio", style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
+                                Text("${archiveSummary?.formatLabel ?: "Archive"} Studio", style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
                             }
                             archiveSummary?.let { summary ->
                                 Text(
@@ -550,13 +552,13 @@ fun TaskDetailSheet(
                 }
             }
 
-            // FFmpeg Media Studio for Completed Videos (Multi-Format Audio Extract + Lossless MP4 Remux)
+            // FFmpeg Media Studio for Completed Videos (Multi-Format Audio Extract + Lossless MP4 Remux + Mute)
             if (task.status == DownloadStatus.COMPLETED && task.category == DownloadCategory.VIDEO) {
                 OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, borderColor = VeloxColors.VioletAccent.copy(alpha = 0.35f), cornerRadius = 20.dp) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("FFmpeg Media Toolkit", style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf("m4a" to "M4A Lossless", "mp3" to "MP3 320k", "opus" to "Opus").forEach { (fmt, label) ->
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("m4a" to "M4A", "flac" to "FLAC", "opus" to "Opus", "wav" to "WAV").forEach { (fmt, label) ->
                                 val selected = selectedAudioFormat == fmt
                                 Row(
                                     modifier = Modifier
@@ -611,12 +613,32 @@ fun TaskDetailSheet(
                                 if (isRemuxing) {
                                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.CyanPrimary)
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Remuxing to fast-start MP4…", color = VeloxColors.CyanPrimary)
+                                    Text("Processing video stream…", color = VeloxColors.CyanPrimary)
                                 } else {
                                     Icon(Icons.Rounded.MovieFilter, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Remux Losslessly to MP4", color = VeloxColors.CyanPrimary, fontWeight = FontWeight.SemiBold)
                                 }
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onMuteVideo,
+                            enabled = !isRemuxing,
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("detail_mute_video_button")
+                        ) {
+                            if (isRemuxing) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.TextSecondary)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Stripping audio track…", color = VeloxColors.TextSecondary)
+                            } else {
+                                Icon(Icons.AutoMirrored.Rounded.VolumeOff, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Mute Video Losslessly (Strip Audio)", color = VeloxColors.TextPrimary, fontWeight = FontWeight.Medium)
                             }
                         }
                     }

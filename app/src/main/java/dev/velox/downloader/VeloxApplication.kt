@@ -27,7 +27,12 @@ class VeloxApplication : Application() {
         downloadEngine = VeloxDownloadEngine(
             context = this,
             dao = database.veloxDao(),
-            preferences = preferences
+            preferences = preferences,
+            onCheckpointDatabase = {
+                runCatching {
+                    database.openHelper.writableDatabase.query("PRAGMA wal_checkpoint(TRUNCATE)").use { it.moveToFirst() }
+                }
+            }
         )
         repository = DownloadRepository(
             dao = database.veloxDao(),

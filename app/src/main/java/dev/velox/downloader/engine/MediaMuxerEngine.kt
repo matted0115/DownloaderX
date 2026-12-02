@@ -167,7 +167,8 @@ class MediaMuxerEngine {
     }
 
     /**
-     * Extracts high-quality audio from any video or audio stream into M4A, Opus, or MP3.
+     * Extracts high-quality audio from any video or audio stream into M4A (AAC), FLAC (Lossless),
+     * Opus, or WAV using encoders guaranteed available in ffmpeg-kit-min.
      */
     suspend fun extractAudio(
         inputFile: File,
@@ -181,8 +182,8 @@ class MediaMuxerEngine {
         val inPath = inputFile.absolutePath
         val outPath = outputFile.absolutePath
 
-        // 1) Try lossless audio copy first when container matches
-        if (ext == "m4a" || ext == "opus" || ext == "aac") {
+        // 1) Try zero-loss stream-copy first when container supports the original codec
+        if (ext in setOf("m4a", "opus", "aac", "mp3", "flac")) {
             val copyArgs = if (ext == "m4a") {
                 arrayOf(
                     "-y", "-hide_banner", "-loglevel", "error",
@@ -204,18 +205,24 @@ class MediaMuxerEngine {
             }
         }
 
-        // 2) Format-specific high-bitrate transcode via FFmpeg built-in encoders
+        // 2) Built-in FFmpeg encoder (100% bundled in ffmpeg-kit-min)
         val encodeArgs = when (ext) {
+            "flac" -> arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", inPath,
+                "-vn", "-c:a", "flac", "-compression_level", "5",
+                outPath
+            )
+            "wav" -> arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", inPath,
+                "-vn", "-c:a", "pcm_s16le",
+                outPath
+            )
             "opus" -> arrayOf(
                 "-y", "-hide_banner", "-loglevel", "error",
                 "-i", inPath,
                 "-vn", "-c:a", "opus", "-strict", "-2", "-b:a", "192k",
-                outPath
-            )
-            "mp3" -> arrayOf(
-                "-y", "-hide_banner", "-loglevel", "error",
-                "-i", inPath,
-                "-vn", "-c:a", "libmp3lame", "-b:a", "320k",
                 outPath
             )
             else -> arrayOf(
@@ -230,24 +237,36 @@ class MediaMuxerEngine {
             return@withContext outputFile.length()
         }
 
-        // 3) Universal built-in AAC fallback inside M4A container if encoder unavailable
-        val aacFallbackArgs = arrayOf(
+        // 3) Native Android MediaMuxer audio-track extraction fallback (for M4A/AAC)
+        if (ext == "m4a" && extractAudioNative(inputFile, outputFile) && outputFile.length() > 0L) {
+            return@withContext outputFile.length()
+        }
+
+        throw IllegalStateException("Could not extract $ext audio track from this media file")
+    }
+
+    /**
+     * Losslessly removes the audio track from any video (-an -c:v copy -movflags +faststart)
+     * in milliseconds with zero video quality loss.
+     */
+    suspend fun stripAudioFromVideo(
+        inputFile: File,
+        outputFile: File
+    ): Long = withContext(Dispatchers.IO) {
+        require(inputFile.exists() && inputFile.length() > 0L) { "Input video file is empty" }
+        outputFile.parentFile?.mkdirs()
+
+        val args = arrayOf(
             "-y", "-hide_banner", "-loglevel", "error",
-            "-i", inPath,
-            "-vn", "-c:a", "aac", "-b:a", "256k",
+            "-i", inputFile.absolutePath,
+            "-an", "-c:v", "copy",
             "-movflags", "+faststart",
-            outPath
+            outputFile.absolutePath
         )
-        if (runFfmpegArgs(aacFallbackArgs) && outputFile.exists() && outputFile.length() > 0L) {
+        if (runFfmpegArgs(args) && outputFile.exists() && outputFile.length() > 0L) {
             return@withContext outputFile.length()
         }
-
-        // 4) Native Android MediaMuxer audio-track extraction fallback
-        if (extractAudioNative(inputFile, outputFile) && outputFile.length() > 0L) {
-            return@withContext outputFile.length()
-        }
-
-        throw IllegalStateException("Could not extract audio track from this file")
+        throw IllegalStateException("Could not remove audio track from this video container")
     }
 
     fun cancelAllActive() {
