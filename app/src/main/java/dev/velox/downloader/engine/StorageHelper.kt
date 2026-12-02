@@ -2,12 +2,15 @@ package dev.velox.downloader.engine
 
 import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
+import java.util.Locale
 
 class StorageHelper(private val context: Context) {
 
@@ -57,7 +60,16 @@ class StorageHelper(private val context: Context) {
 
     fun calculateLocalStorageBytes(): Long {
         val dir = getDownloadsDirectory()
-        return dir.listFiles()?.sumOf { if (it.isFile) it.length() else 0L } ?: 0L
+        return calculateDirSize(dir)
+    }
+
+    private fun calculateDirSize(dir: File): Long {
+        val children = dir.listFiles() ?: return 0L
+        var sum = 0L
+        for (child in children) {
+            sum += if (child.isDirectory) calculateDirSize(child) else child.length()
+        }
+        return sum
     }
 
     fun calculateAvailableStorageBytes(): Long {
@@ -76,13 +88,15 @@ class StorageHelper(private val context: Context) {
         return available > requiredBytes + (64L * 1024L * 1024L)
     }
 
-    fun clearOrphanedTempFiles(activePartPaths: Set<String>): Int {
+    fun clearOrphanedTempFiles(activePartPaths: Set<String>, hasActiveDownloads: Boolean = false): Int {
         val dir = getDownloadsDirectory()
         var deletedCount = 0
         dir.listFiles()?.forEach { file ->
-            if ((file.name.endsWith(".veloxpart") || file.name.startsWith(".hls_") || file.name.startsWith(".dash_")) &&
-                file.absolutePath !in activePartPaths
-            ) {
+            val isPart = file.name.endsWith(".veloxpart")
+            val isStreamTmp = file.name.startsWith(".hls_") || file.name.startsWith(".dash_") || file.name.startsWith(".audio_")
+            val shouldDelete = (isPart && file.absolutePath !in activePartPaths) ||
+                (isStreamTmp && !hasActiveDownloads)
+            if (shouldDelete) {
                 val deleted = if (file.isDirectory) file.deleteRecursively() else file.delete()
                 if (deleted) deletedCount++
             }
@@ -103,13 +117,44 @@ class StorageHelper(private val context: Context) {
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    fun exportToMediaStoreDownloads(sourceFile: File, displayName: String, mimeType: String): String? {
+    fun resolveCleanMimeType(fileName: String, rawMime: String?): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        val extMime = knownMimeByExtension(ext)
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+        val cleaned = rawMime?.substringBefore(';')?.trim()?.lowercase(Locale.US).orEmpty()
+        val isGeneric = cleaned.isBlank() ||
+            cleaned == "application/octet-stream" ||
+            cleaned == "binary/octet-stream" ||
+            cleaned == "application/force-download" ||
+            cleaned == "application/x-download" ||
+            cleaned == "application/download" ||
+            cleaned == "application/unknown" ||
+            cleaned == "*/*"
+        return when {
+            !isGeneric -> cleaned
+            !extMime.isNullOrBlank() -> extMime
+            else -> "application/octet-stream"
+        }
+    }
+
+    fun exportToMediaStoreDownloads(
+        sourceFile: File,
+        displayName: String,
+        mimeType: String,
+        subFolder: String = ""
+    ): String? {
         return runCatching {
             val resolver = context.contentResolver
+            val cleanMime = resolveCleanMimeType(displayName, mimeType)
+            val relPath = if (subFolder.isBlank()) {
+                "${Environment.DIRECTORY_DOWNLOADS}/DownloaderX"
+            } else {
+                "${Environment.DIRECTORY_DOWNLOADS}/DownloaderX/$subFolder"
+            }
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, displayName)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/DownloaderX")
+                put(MediaStore.Downloads.MIME_TYPE, cleanMime)
+                put(MediaStore.Downloads.RELATIVE_PATH, relPath)
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
@@ -128,5 +173,67 @@ class StorageHelper(private val context: Context) {
                 throw t
             }
         }.getOrNull()
+    }
+
+    fun renameMediaStoreEntry(mediaStoreUri: String, newDisplayName: String) {
+        if (mediaStoreUri.isBlank()) return
+        runCatching {
+            val uri = Uri.parse(mediaStoreUri)
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, newDisplayName)
+            }
+            context.contentResolver.update(uri, values, null, null)
+        }
+    }
+
+    fun deleteMediaStoreEntry(mediaStoreUri: String) {
+        if (mediaStoreUri.isBlank()) return
+        runCatching {
+            context.contentResolver.delete(Uri.parse(mediaStoreUri), null, null)
+        }
+    }
+
+    companion object {
+        fun knownMimeByExtension(ext: String): String? = when (ext.lowercase(Locale.US)) {
+            "mp4", "m4v" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "avi" -> "video/x-msvideo"
+            "ts", "m2ts" -> "video/mp2t"
+            "3gp" -> "video/3gpp"
+            "m4a", "aac" -> "audio/mp4"
+            "mp3" -> "audio/mpeg"
+            "opus", "ogg" -> "audio/ogg"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "pdf" -> "application/pdf"
+            "epub" -> "application/epub+zip"
+            "apk" -> "application/vnd.android.package-archive"
+            "zip" -> "application/zip"
+            "rar" -> "application/vnd.rar"
+            "7z" -> "application/x-7z-compressed"
+            "gz" -> "application/gzip"
+            "tar" -> "application/x-tar"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "avif" -> "image/avif"
+            "svg" -> "image/svg+xml"
+            "txt", "log" -> "text/plain"
+            "md" -> "text/markdown"
+            "html", "htm" -> "text/html"
+            "json" -> "application/json"
+            "csv" -> "text/csv"
+            "xml" -> "application/xml"
+            "doc" -> "application/msword"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "xls" -> "application/vnd.ms-excel"
+            "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "ppt" -> "application/vnd.ms-powerpoint"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            else -> null
+        }
     }
 }

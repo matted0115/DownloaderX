@@ -19,6 +19,7 @@ import dev.velox.downloader.data.model.TaskWithSegments
 import dev.velox.downloader.data.model.UserAgentPreset
 import dev.velox.downloader.data.prefs.VeloxSettings
 import dev.velox.downloader.data.repository.DownloadRepository
+import dev.velox.downloader.engine.ArchiveSummary
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.MediaCodecDetails
 import dev.velox.downloader.engine.UrlParser
@@ -100,6 +101,12 @@ class VeloxViewModel(
 
     private val _extractingAudioTaskIds = MutableStateFlow<Set<Long>>(emptySet())
     val extractingAudioTaskIds: StateFlow<Set<Long>> = _extractingAudioTaskIds.asStateFlow()
+
+    private val _remuxingTaskIds = MutableStateFlow<Set<Long>>(emptySet())
+    val remuxingTaskIds: StateFlow<Set<Long>> = _remuxingTaskIds.asStateFlow()
+
+    private val _extractingArchiveTaskIds = MutableStateFlow<Set<Long>>(emptySet())
+    val extractingArchiveTaskIds: StateFlow<Set<Long>> = _extractingArchiveTaskIds.asStateFlow()
 
     private val _hashingTaskIds = MutableStateFlow<Set<Long>>(emptySet())
     val hashingTaskIds: StateFlow<Set<Long>> = _hashingTaskIds.asStateFlow()
@@ -612,6 +619,46 @@ class VeloxViewModel(
                     _statusBanner.value = err.message ?: "Audio extraction failed"
                 }
             _extractingAudioTaskIds.value = _extractingAudioTaskIds.value - taskId
+        }
+    }
+
+    fun remuxTaskToMp4(taskId: Long) {
+        if (taskId in _remuxingTaskIds.value) return
+        viewModelScope.launch {
+            _remuxingTaskIds.value = _remuxingTaskIds.value + taskId
+            repository.remuxTaskToMp4(taskId)
+                .onSuccess { mp4Task ->
+                    refreshStorageUsage()
+                    _statusBanner.value = "Remuxed to ${mp4Task.fileName}"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "MP4 remux failed"
+                }
+            _remuxingTaskIds.value = _remuxingTaskIds.value - taskId
+        }
+    }
+
+    suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = repository.inspectArchiveTask(taskId)
+
+    fun extractArchiveTask(taskId: Long) {
+        if (taskId in _extractingArchiveTaskIds.value) return
+        viewModelScope.launch {
+            _extractingArchiveTaskIds.value = _extractingArchiveTaskIds.value + taskId
+            repository.extractArchiveTask(taskId)
+                .onSuccess { res ->
+                    refreshStorageUsage()
+                    _statusBanner.value = "Extracted ${res.extractedCount} file${if (res.extractedCount == 1) "" else "s"} to Downloads/DownloaderX/${res.outputFolderName}"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "Archive extraction failed"
+                }
+            _extractingArchiveTaskIds.value = _extractingArchiveTaskIds.value - taskId
+        }
+    }
+
+    fun stopAndSaveLiveTask(taskId: Long) {
+        if (repository.stopAndSaveLiveTask(taskId)) {
+            _statusBanner.value = "Finalizing and saving live recording…"
         }
     }
 

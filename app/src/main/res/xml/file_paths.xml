@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
+    <external-files-path name="velox_external_download" path="Download/" />
+    <external-files-path name="velox_external_downloads_legacy" path="Downloads/" />
+    <external-files-path name="velox_external_root" path="." />
     <files-path name="velox_downloads" path="downloads/" />
-    <external-files-path name="velox_external_downloads" path="Downloads/" />
-    <cache-path name="velox_exports" path="exports/" />
+    <files-path name="velox_internal_root" path="." />
+    <cache-path name="velox_exports" path="." />
 </paths>

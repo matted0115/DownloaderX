@@ -37,8 +37,10 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import dev.velox.downloader.data.model.DownloadTaskEntity
 import dev.velox.downloader.ui.VeloxViewModel
 import dev.velox.downloader.ui.components.FormatUtils
+import dev.velox.downloader.ui.components.OpenFileOutcome
 import dev.velox.downloader.ui.components.VeloxBottomNavBar
 import dev.velox.downloader.ui.components.VeloxNavigationRail
 import dev.velox.downloader.ui.components.VeloxTab
@@ -46,6 +48,7 @@ import dev.velox.downloader.ui.screens.AddDownloadSheet
 import dev.velox.downloader.ui.screens.ArticleExportSheet
 import dev.velox.downloader.ui.screens.BrowserScreen
 import dev.velox.downloader.ui.screens.DownloadsScreen
+import dev.velox.downloader.ui.screens.InAppFileViewerOverlay
 import dev.velox.downloader.ui.screens.SettingsScreen
 import dev.velox.downloader.ui.screens.SpeedControlSheet
 import dev.velox.downloader.ui.screens.StreamQualitySheet
@@ -77,6 +80,8 @@ fun VeloxApp(
     val streamState by viewModel.streamState.collectAsStateWithLifecycle()
     val hashingTaskIds by viewModel.hashingTaskIds.collectAsStateWithLifecycle()
     val extractingAudioTaskIds by viewModel.extractingAudioTaskIds.collectAsStateWithLifecycle()
+    val remuxingTaskIds by viewModel.remuxingTaskIds.collectAsStateWithLifecycle()
+    val extractingArchiveTaskIds by viewModel.extractingArchiveTaskIds.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val pendingIncomingUrl by viewModel.pendingIncomingUrl.collectAsStateWithLifecycle()
     val browserLaunchUrl by viewModel.browserLaunchUrl.collectAsStateWithLifecycle()
@@ -90,7 +95,30 @@ fun VeloxApp(
     var showSpeedSheet by rememberSaveable { mutableStateOf(false) }
     var addSheetInitialUrl by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedTaskId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var previewTaskId by rememberSaveable { mutableStateOf<Long?>(null) }
     var activeBrowserUrl by rememberSaveable { mutableStateOf<String?>(null) }
+
+    fun openTaskFile(task: DownloadTaskEntity) {
+        when (FormatUtils.openDownloadedFile(context, task)) {
+            OpenFileOutcome.OPENED -> Unit
+            OpenFileOutcome.NO_APP_FOUND -> {
+                if (FormatUtils.detectPreviewKind(task) != null) {
+                    previewTaskId = task.id
+                } else {
+                    viewModel.showBanner("No app installed to open ${task.fileName}")
+                }
+            }
+            OpenFileOutcome.FILE_MISSING -> {
+                viewModel.showBanner("File missing on storage — tap Retry to re-download")
+            }
+        }
+    }
+
+    fun shareTaskFile(task: DownloadTaskEntity) {
+        if (!FormatUtils.shareDownloadedFile(context, task)) {
+            viewModel.showBanner("Unable to share file — check if file still exists")
+        }
+    }
 
     var notificationsGranted by remember {
         mutableStateOf(
@@ -253,7 +281,9 @@ fun VeloxApp(
                                 onOpenBrowser = { navigateToTab(VeloxTab.BROWSER) },
                                 onImportTxtFile = { importFileLauncher.launch(arrayOf("text/plain", "text/html", "application/xhtml+xml", "text/*")) },
                                 onOpenTaskDetail = { taskId -> selectedTaskId = taskId },
+                                onOpenFile = ::openTaskFile,
                                 onPauseTask = viewModel::pauseTask,
+                                onStopAndSaveLiveTask = viewModel::stopAndSaveLiveTask,
                                 onResumeTask = viewModel::resumeTask,
                                 onRetryTask = viewModel::retryTask,
                                 onPauseAll = viewModel::pauseAll,
@@ -340,6 +370,32 @@ fun VeloxApp(
                     }
                 }
             }
+        }
+
+        val previewItem = previewTaskId?.let { id ->
+            uiState.allTasks.firstOrNull { it.task.id == id }?.task
+        }
+        val previewKind = previewItem?.let { FormatUtils.detectPreviewKind(it) }
+        LaunchedEffect(previewTaskId, previewItem, previewKind) {
+            if (previewTaskId != null && (previewItem == null || previewKind == null)) {
+                previewTaskId = null
+            }
+        }
+        if (previewItem != null && previewKind != null) {
+            InAppFileViewerOverlay(
+                task = previewItem,
+                previewKind = previewKind,
+                onOpenExternally = {
+                    val outcome = FormatUtils.openDownloadedFile(context, previewItem)
+                    if (outcome == OpenFileOutcome.NO_APP_FOUND) {
+                        viewModel.showBanner("No external app installed for ${previewItem.fileName}")
+                    } else if (outcome == OpenFileOutcome.FILE_MISSING) {
+                        viewModel.showBanner("File missing on storage")
+                    }
+                },
+                onShare = { shareTaskFile(previewItem) },
+                onDismiss = { previewTaskId = null }
+            )
         }
     }
 
@@ -429,15 +485,28 @@ fun VeloxApp(
             liveMetrics = telemetry.taskMetrics[detailItem.task.id],
             isHashing = detailItem.task.id in hashingTaskIds,
             isExtractingAudio = detailItem.task.id in extractingAudioTaskIds,
+            isRemuxing = detailItem.task.id in remuxingTaskIds,
+            isExtractingArchive = detailItem.task.id in extractingArchiveTaskIds,
+            onOpenFile = { openTaskFile(detailItem.task) },
+            onPreviewInApp = {
+                selectedTaskId = null
+                previewTaskId = detailItem.task.id
+            },
+            onShareFile = { shareTaskFile(detailItem.task) },
             onPause = { viewModel.pauseTask(detailItem.task.id) },
+            onStopAndSaveLive = { viewModel.stopAndSaveLiveTask(detailItem.task.id) },
             onResume = { viewModel.resumeTask(detailItem.task.id) },
             onRetry = { viewModel.retryTask(detailItem.task.id) },
             onPrioritize = { viewModel.prioritizeTask(detailItem.task.id) },
-            onExtractAudio = { viewModel.extractAudioFromTask(detailItem.task.id) },
+            onExtractAudio = { fmt -> viewModel.extractAudioFromTask(detailItem.task.id, fmt) },
+            onRemuxToMp4 = { viewModel.remuxTaskToMp4(detailItem.task.id) },
+            onInspectArchive = viewModel::inspectArchiveTask,
+            onExtractArchive = { viewModel.extractArchiveTask(detailItem.task.id) },
             onUpdateUrl = { newUrl -> viewModel.updateTaskUrl(detailItem.task.id, newUrl) },
             onRename = { newName -> viewModel.renameTask(detailItem.task.id, newName) },
             onVerifySha256 = { viewModel.verifySha256(detailItem.task.id) },
             onInspectLocalMedia = viewModel::inspectLocalMedia,
+            onCopySuccess = viewModel::showBanner,
             onDelete = { deleteFile ->
                 val id = detailItem.task.id
                 selectedTaskId = null

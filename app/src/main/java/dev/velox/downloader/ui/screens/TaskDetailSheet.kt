@@ -24,14 +24,18 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FileOpen
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.MovieFilter
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.VerticalAlignTop
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -68,6 +72,8 @@ import dev.velox.downloader.data.model.CategoryClassifier
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.TaskWithSegments
+import dev.velox.downloader.engine.ArchiveEngine
+import dev.velox.downloader.engine.ArchiveSummary
 import dev.velox.downloader.engine.LiveSegmentSnapshot
 import dev.velox.downloader.engine.MediaCodecDetails
 import dev.velox.downloader.engine.TaskLiveMetrics
@@ -86,15 +92,25 @@ fun TaskDetailSheet(
     liveMetrics: TaskLiveMetrics?,
     isHashing: Boolean,
     isExtractingAudio: Boolean,
+    isRemuxing: Boolean,
+    isExtractingArchive: Boolean,
+    onOpenFile: () -> Unit,
+    onPreviewInApp: () -> Unit,
+    onShareFile: () -> Unit,
     onPause: () -> Unit,
+    onStopAndSaveLive: () -> Unit,
     onResume: () -> Unit,
     onRetry: () -> Unit,
     onPrioritize: () -> Unit,
-    onExtractAudio: () -> Unit,
+    onExtractAudio: (format: String) -> Unit,
+    onRemuxToMp4: () -> Unit,
+    onInspectArchive: suspend (Long) -> ArchiveSummary,
+    onExtractArchive: () -> Unit,
     onUpdateUrl: (String) -> Unit,
     onRename: (String) -> Unit,
     onVerifySha256: () -> Unit,
     onInspectLocalMedia: suspend (Long) -> MediaCodecDetails,
+    onCopySuccess: (String) -> Unit,
     onDelete: (deleteFileFromDisk: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -106,13 +122,32 @@ fun TaskDetailSheet(
     var showRefreshUrlDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var localMediaDetails by remember(task.id, task.status) { mutableStateOf<MediaCodecDetails?>(null) }
+    var archiveSummary by remember(task.id, task.status) { mutableStateOf<ArchiveSummary?>(null) }
+    var selectedAudioFormat by remember(task.id) { mutableStateOf("m4a") }
+
+    val isLiveProtocolTask = remember(task.finalUrl) {
+        CategoryClassifier.isLiveStreamProtocolUrl(task.finalUrl)
+    }
+    val canPreviewInApp = remember(task.fileName, task.mimeType) {
+        FormatUtils.detectPreviewKind(task) != null
+    }
+    val isZipArchive = remember(task.fileName) {
+        ArchiveEngine.isSupportedZipArchive(task.fileName)
+    }
+    val isNonMp4Video = remember(task.fileName, task.category) {
+        task.category == DownloadCategory.VIDEO && !task.fileName.endsWith(".mp4", ignoreCase = true)
+    }
 
     LaunchedEffect(task.id, task.status) {
-        if (task.status == DownloadStatus.COMPLETED &&
-            (task.category == DownloadCategory.VIDEO || task.category == DownloadCategory.AUDIO)
-        ) {
-            val details = onInspectLocalMedia(task.id)
-            if (details.hasAnyInfo) localMediaDetails = details
+        if (task.status == DownloadStatus.COMPLETED) {
+            if (task.category == DownloadCategory.VIDEO || task.category == DownloadCategory.AUDIO) {
+                val details = onInspectLocalMedia(task.id)
+                if (details.hasAnyInfo) localMediaDetails = details
+            }
+            if (ArchiveEngine.isSupportedZipArchive(task.fileName)) {
+                val summary = onInspectArchive(task.id)
+                if (summary.isInspectable) archiveSummary = summary
+            }
         }
     }
 
@@ -341,6 +376,18 @@ fun TaskDetailSheet(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 when (task.status) {
                     DownloadStatus.DOWNLOADING, DownloadStatus.PROBING, DownloadStatus.MUXING -> {
+                        if (isLiveProtocolTask && task.status == DownloadStatus.DOWNLOADING) {
+                            Button(
+                                onClick = onStopAndSaveLive,
+                                shape = RoundedCornerShape(18.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = VeloxColors.EmeraldSuccess, contentColor = VeloxColors.PitchBlack),
+                                modifier = Modifier.weight(1.25f).height(52.dp).testTag("detail_stop_save_live_button")
+                            ) {
+                                Icon(Icons.Rounded.StopCircle, contentDescription = null)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Stop & Save", fontWeight = FontWeight.Bold)
+                            }
+                        }
                         Button(
                             onClick = onPause,
                             shape = RoundedCornerShape(18.dp),
@@ -400,20 +447,20 @@ fun TaskDetailSheet(
                     }
                     DownloadStatus.COMPLETED -> {
                         Button(
-                            onClick = { FormatUtils.openDownloadedFile(context, task) },
+                            onClick = onOpenFile,
                             shape = RoundedCornerShape(18.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = VeloxColors.EmeraldSuccess, contentColor = VeloxColors.PitchBlack),
-                            modifier = Modifier.weight(1f).height(52.dp).testTag("detail_open_file_button")
+                            modifier = Modifier.weight(1.1f).height(52.dp).testTag("detail_open_file_button")
                         ) {
                             Icon(Icons.Rounded.FileOpen, contentDescription = null)
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(stringResource(R.string.detail_open_file), fontWeight = FontWeight.Bold)
                         }
                         OutlinedButton(
-                            onClick = { FormatUtils.shareDownloadedFile(context, task) },
+                            onClick = onShareFile,
                             shape = RoundedCornerShape(18.dp),
                             border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
-                            modifier = Modifier.weight(1f).height(52.dp).testTag("detail_share_file_button")
+                            modifier = Modifier.weight(0.9f).height(52.dp).testTag("detail_share_file_button")
                         ) {
                             Icon(Icons.Rounded.Share, contentDescription = null, tint = VeloxColors.TextPrimary)
                             Spacer(modifier = Modifier.width(6.dp))
@@ -423,26 +470,155 @@ fun TaskDetailSheet(
                 }
             }
 
-            // FFmpeg Audio Extraction for Completed Videos
-            if (task.status == DownloadStatus.COMPLETED && task.category == DownloadCategory.VIDEO) {
+            // Built-In AMOLED Quick Preview button for Completed PDFs, Videos, Audio, Images & Text
+            if (task.status == DownloadStatus.COMPLETED && canPreviewInApp) {
                 OutlinedButton(
-                    onClick = onExtractAudio,
-                    enabled = !isExtractingAudio,
+                    onClick = onPreviewInApp,
                     shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.5f)),
+                    border = BorderStroke(1.dp, VeloxColors.CyanPrimary.copy(alpha = 0.55f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
-                        .testTag("detail_extract_audio_button")
+                        .testTag("detail_preview_in_app_button")
                 ) {
-                    if (isExtractingAudio) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.VioletAccent)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Extracting lossless M4A audio…", color = VeloxColors.VioletAccent)
-                    } else {
-                        Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = VeloxColors.VioletAccent, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Extract Audio Track (M4A)", color = VeloxColors.VioletAccent, fontWeight = FontWeight.SemiBold)
+                    Icon(Icons.Rounded.Visibility, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Quick Preview in DownloaderX", color = VeloxColors.CyanPrimary, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            // Built-In Archive Studio for Completed ZIP / JAR Downloads
+            if (task.status == DownloadStatus.COMPLETED && isZipArchive) {
+                OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, borderColor = VeloxColors.AmberPaused.copy(alpha = 0.35f), cornerRadius = 20.dp) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Icon(Icons.Rounded.FolderZip, contentDescription = null, tint = VeloxColors.AmberPaused, modifier = Modifier.size(20.dp))
+                                Text("ZIP Archive Studio", style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
+                            }
+                            archiveSummary?.let { summary ->
+                                Text(
+                                    text = "${summary.fileCount} files • ${FormatUtils.formatBytes(summary.totalUncompressedBytes)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VeloxColors.AmberPaused
+                                )
+                            }
+                        }
+                        archiveSummary?.previewEntries?.take(4)?.forEach { entry ->
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(
+                                    text = entry.name,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VeloxColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.MiddleEllipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = FormatUtils.formatBytes(entry.sizeBytes),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VeloxColors.TextTertiary
+                                )
+                            }
+                        }
+                        Button(
+                            onClick = onExtractArchive,
+                            enabled = !isExtractingArchive,
+                            shape = RoundedCornerShape(16.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = VeloxColors.AmberPaused, contentColor = VeloxColors.PitchBlack),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("detail_extract_zip_button")
+                        ) {
+                            if (isExtractingArchive) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.PitchBlack)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Extracting archive…", fontWeight = FontWeight.Bold)
+                            } else {
+                                Icon(Icons.Rounded.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Extract All to Downloads/DownloaderX", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // FFmpeg Media Studio for Completed Videos (Multi-Format Audio Extract + Lossless MP4 Remux)
+            if (task.status == DownloadStatus.COMPLETED && task.category == DownloadCategory.VIDEO) {
+                OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, borderColor = VeloxColors.VioletAccent.copy(alpha = 0.35f), cornerRadius = 20.dp) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("FFmpeg Media Toolkit", style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("m4a" to "M4A Lossless", "mp3" to "MP3 320k", "opus" to "Opus").forEach { (fmt, label) ->
+                                val selected = selectedAudioFormat == fmt
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (selected) VeloxColors.VioletAccent else VeloxColors.ObsidianElevated)
+                                        .clickable { selectedAudioFormat = fmt }
+                                        .padding(vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (selected) VeloxColors.PitchBlack else VeloxColors.TextSecondary,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { onExtractAudio(selectedAudioFormat) },
+                            enabled = !isExtractingAudio,
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("detail_extract_audio_button")
+                        ) {
+                            if (isExtractingAudio) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.VioletAccent)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Extracting ${selectedAudioFormat.uppercase()} audio…", color = VeloxColors.VioletAccent)
+                            } else {
+                                Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = VeloxColors.VioletAccent, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Extract Audio (${selectedAudioFormat.uppercase()})", color = VeloxColors.VioletAccent, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        if (isNonMp4Video) {
+                            OutlinedButton(
+                                onClick = onRemuxToMp4,
+                                enabled = !isRemuxing,
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, VeloxColors.CyanPrimary.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("detail_remux_mp4_button")
+                            ) {
+                                if (isRemuxing) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.CyanPrimary)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Remuxing to fast-start MP4…", color = VeloxColors.CyanPrimary)
+                                } else {
+                                    Icon(Icons.Rounded.MovieFilter, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Remux Losslessly to MP4", color = VeloxColors.CyanPrimary, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -478,7 +654,10 @@ fun TaskDetailSheet(
             // Copy URL & Delete
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedButton(
-                    onClick = { FormatUtils.copyToClipboard(context, "Download URL", task.url) },
+                    onClick = {
+                        FormatUtils.copyToClipboard(context, "Download URL", task.url)
+                        onCopySuccess("Download URL copied")
+                    },
                     shape = RoundedCornerShape(18.dp),
                     border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
                     modifier = Modifier.weight(1f).height(48.dp).testTag("detail_copy_url_button")

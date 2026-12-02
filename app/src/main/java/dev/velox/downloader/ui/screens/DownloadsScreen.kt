@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -99,7 +100,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.velox.downloader.R
+import dev.velox.downloader.data.model.CategoryClassifier
 import dev.velox.downloader.data.model.DownloadStatus
+import dev.velox.downloader.data.model.DownloadTaskEntity
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SortMode
 import dev.velox.downloader.data.model.TaskFilter
@@ -135,7 +138,9 @@ fun DownloadsScreen(
     onOpenBrowser: () -> Unit,
     onImportTxtFile: () -> Unit,
     onOpenTaskDetail: (Long) -> Unit,
+    onOpenFile: (DownloadTaskEntity) -> Unit,
     onPauseTask: (Long) -> Unit,
+    onStopAndSaveLiveTask: (Long) -> Unit,
     onResumeTask: (Long) -> Unit,
     onRetryTask: (Long) -> Unit,
     onPauseAll: () -> Unit,
@@ -511,9 +516,10 @@ fun DownloadsScreen(
                                 selectedIds = if (isSelected) selectedIds - item.task.id else selectedIds + item.task.id
                             },
                             onPause = { onPauseTask(item.task.id) },
+                            onStopAndSaveLive = { onStopAndSaveLiveTask(item.task.id) },
                             onResume = { onResumeTask(item.task.id) },
                             onRetry = { onRetryTask(item.task.id) },
-                            onOpenFile = { FormatUtils.openDownloadedFile(context, item.task) },
+                            onOpenFile = { onOpenFile(item.task) },
                             modifier = Modifier.animateItem()
                         )
                     }
@@ -547,9 +553,10 @@ fun DownloadsScreen(
                                 selectedIds = if (isSelected) selectedIds - item.task.id else selectedIds + item.task.id
                             },
                             onPause = { onPauseTask(item.task.id) },
+                            onStopAndSaveLive = { onStopAndSaveLiveTask(item.task.id) },
                             onResume = { onResumeTask(item.task.id) },
                             onRetry = { onRetryTask(item.task.id) },
-                            onOpenFile = { FormatUtils.openDownloadedFile(context, item.task) },
+                            onOpenFile = { onOpenFile(item.task) },
                             modifier = Modifier.animateItem()
                         )
                     }
@@ -1045,12 +1052,14 @@ private fun TransferCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onPause: () -> Unit,
+    onStopAndSaveLive: () -> Unit,
     onResume: () -> Unit,
     onRetry: () -> Unit,
     onOpenFile: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val task = item.task
+    val isLiveProtocol = remember(task.finalUrl) { CategoryClassifier.isLiveStreamProtocolUrl(task.finalUrl) }
     val downloaded = liveMetrics?.downloadedBytes ?: task.downloadedBytes
     val total = liveMetrics?.totalBytes?.takeIf { it > 0L } ?: task.totalBytes
     val speed = liveMetrics?.speedBytesPerSec ?: 0L
@@ -1077,6 +1086,7 @@ private fun TransferCard(
         isSelected -> VeloxColors.CyanPrimary
         task.status == DownloadStatus.MUXING -> VeloxColors.VioletAccent.copy(alpha = 0.45f)
         task.status == DownloadStatus.DOWNLOADING -> VeloxColors.CyanPrimary.copy(alpha = 0.44f)
+        task.status == DownloadStatus.COMPLETED -> VeloxColors.EmeraldSuccess.copy(alpha = 0.20f)
         else -> VeloxColors.HairlineBorder
     }
 
@@ -1142,7 +1152,12 @@ private fun TransferCard(
                 if (!selectionMode) {
                     Spacer(modifier = Modifier.width(8.dp))
                     val action = when (task.status) {
-                        DownloadStatus.DOWNLOADING, DownloadStatus.PROBING, DownloadStatus.QUEUED ->
+                        DownloadStatus.DOWNLOADING -> if (isLiveProtocol) {
+                            CardAction(Icons.Rounded.StopCircle, "Stop and save live recording", VeloxColors.EmeraldContainer, VeloxColors.EmeraldSuccess, onStopAndSaveLive)
+                        } else {
+                            CardAction(Icons.Rounded.Pause, stringResource(R.string.cd_pause), VeloxColors.CyanContainer, VeloxColors.CyanPrimary, onPause)
+                        }
+                        DownloadStatus.PROBING, DownloadStatus.QUEUED ->
                             CardAction(Icons.Rounded.Pause, stringResource(R.string.cd_pause), VeloxColors.CyanContainer, VeloxColors.CyanPrimary, onPause)
                         DownloadStatus.MUXING ->
                             CardAction(Icons.Rounded.Pause, stringResource(R.string.cd_pause), Color(0xFF1D1531), VeloxColors.VioletAccent, onPause)
@@ -1159,6 +1174,7 @@ private fun TransferCard(
                             .size(48.dp)
                             .clip(CircleShape)
                             .background(action.bg)
+                            .border(1.dp, action.tint.copy(alpha = 0.35f), CircleShape)
                             .clickable(onClick = action.onClick)
                             .testTag("task_action_button_${task.id}"),
                         contentAlignment = Alignment.Center

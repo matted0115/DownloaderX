@@ -12,6 +12,8 @@ import dev.velox.downloader.data.model.TaskWithSegments
 import dev.velox.downloader.data.model.UserAgentPreset
 import dev.velox.downloader.data.prefs.VeloxPreferences
 import dev.velox.downloader.data.prefs.VeloxSettings
+import dev.velox.downloader.engine.ArchiveExtractResult
+import dev.velox.downloader.engine.ArchiveSummary
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.MediaCodecDetails
 import dev.velox.downloader.engine.VeloxDownloadEngine
@@ -131,6 +133,10 @@ class DownloadRepository(
     suspend fun prioritizeTask(taskId: Long) = engine.prioritizeTask(taskId)
     suspend fun extractAudioFromTask(taskId: Long, format: String = "m4a"): Result<DownloadTaskEntity> =
         engine.extractAudioFromTask(taskId, format)
+    suspend fun remuxTaskToMp4(taskId: Long): Result<DownloadTaskEntity> = engine.remuxTaskToMp4(taskId)
+    suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = engine.inspectArchiveTask(taskId)
+    suspend fun extractArchiveTask(taskId: Long): Result<ArchiveExtractResult> = engine.extractArchiveTask(taskId)
+    fun stopAndSaveLiveTask(taskId: Long): Boolean = engine.stopAndSaveLiveTask(taskId)
     suspend fun updateTaskUrl(taskId: Long, newUrl: String): Result<Unit> = engine.updateTaskUrl(taskId, newUrl)
     suspend fun renameTask(taskId: Long, newFileName: String): Result<Unit> = engine.renameTask(taskId, newFileName)
     suspend fun deleteTask(taskId: Long, deleteFileFromDisk: Boolean) = engine.deleteTask(taskId, deleteFileFromDisk)

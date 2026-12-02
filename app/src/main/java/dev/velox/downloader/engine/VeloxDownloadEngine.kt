@@ -28,6 +28,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -150,7 +151,8 @@ class VeloxDownloadEngine(
         val downloadedBytes: AtomicLong,
         val segments: CopyOnWriteArrayList<MutableSegmentRuntime>,
         val nextSegmentIndex: AtomicInteger,
-        val activeCalls: CopyOnWriteArrayList<Call> = CopyOnWriteArrayList()
+        val activeCalls: CopyOnWriteArrayList<Call> = CopyOnWriteArrayList(),
+        val stopAndSaveRequested: AtomicBoolean = AtomicBoolean(false)
     ) {
         fun abortNow() {
             activeCalls.forEach { runCatching { it.cancel() } }
@@ -438,6 +440,7 @@ class VeloxDownloadEngine(
                     .header("Range", "bytes=0-0")
                     .build()
                 var rangeSucceeded = false
+                var hardHttpFailure: IllegalStateException? = null
                 runCatching {
                     okHttpClient.newCall(rangeReq).execute().use { resp ->
                         if (resp.isSuccessful || resp.code == 206) {
@@ -454,11 +457,12 @@ class VeloxDownloadEngine(
                             } else if (contentLength <= 0L) {
                                 contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
                             }
-                        } else if (!headSucceeded && resp.code != 405 && resp.code != 416 && resp.code != 501) {
-                            throw IllegalStateException("HTTP ${resp.code} ${resp.message}")
+                        } else if (!headSucceeded && resp.code in listOf(401, 403, 404, 410, 451)) {
+                            hardHttpFailure = IllegalStateException("HTTP ${resp.code} ${resp.message}")
                         }
                     }
                 }
+                if (hardHttpFailure != null) throw hardHttpFailure!!
 
                 // Fallback header-only GET peek for servers that reject both HEAD and Range headers
                 if (!headSucceeded && !rangeSucceeded) {
@@ -773,6 +777,79 @@ class VeloxDownloadEngine(
             VeloxDownloadService.notifyCompleted(context, id, uniqueName, outBytes)
             entity.copy(id = id)
         }
+    }
+
+    /**
+     * Losslessly remuxes a completed MKV / WebM / TS video into a fast-start MP4 container
+     * for instant universal playback in Android Gallery & every player.
+     */
+    suspend fun remuxTaskToMp4(taskId: Long): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val sourceTask = dao.getTaskById(taskId) ?: error("Download not found")
+            val sourceFile = File(sourceTask.savePath)
+            require(sourceFile.exists() && storage.isInsideDownloadsDir(sourceFile)) {
+                "Local video file is missing"
+            }
+            val stem = sourceTask.fileName.substringBeforeLast('.').ifBlank { "remuxed_video" }
+            val uniqueName = storage.resolveUniqueFileName("${stem}.mp4")
+            val targetFile = storage.confinedTargetFile(uniqueName)
+
+            val outBytes = muxer.remuxToContainer(sourceFile, targetFile, "mp4")
+            val mediaUri = if (currentSettings.exportToPublicDownloads) {
+                storage.exportToMediaStoreDownloads(targetFile, uniqueName, "video/mp4").orEmpty()
+            } else ""
+
+            val now = System.currentTimeMillis()
+            val entity = DownloadTaskEntity(
+                url = sourceTask.url,
+                finalUrl = sourceTask.finalUrl,
+                fileName = uniqueName,
+                category = DownloadCategory.VIDEO,
+                status = DownloadStatus.COMPLETED,
+                totalBytes = outBytes,
+                downloadedBytes = outBytes,
+                segmentCount = 1,
+                supportsRanges = false,
+                mimeType = "video/mp4",
+                savePath = targetFile.absolutePath,
+                mediaStoreUri = mediaUri,
+                createdAt = now,
+                completedAt = now
+            )
+            val id = dao.insertTask(entity)
+            VeloxDownloadService.notifyCompleted(context, id, uniqueName, outBytes)
+            entity.copy(id = id)
+        }
+    }
+
+    suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = withContext(Dispatchers.IO) {
+        val task = dao.getTaskById(taskId) ?: return@withContext ArchiveSummary()
+        val file = File(task.savePath)
+        if (!file.exists() || !storage.isInsideDownloadsDir(file)) return@withContext ArchiveSummary()
+        ArchiveEngine.inspectZip(file)
+    }
+
+    suspend fun extractArchiveTask(taskId: Long): Result<ArchiveExtractResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val task = dao.getTaskById(taskId) ?: error("Archive download not found")
+            val file = File(task.savePath)
+            require(file.exists() && storage.isInsideDownloadsDir(file)) { "Archive file not found on storage" }
+            ArchiveEngine.extractZip(
+                zipFile = file,
+                storage = storage,
+                exportToPublicDownloads = currentSettings.exportToPublicDownloads
+            )
+        }
+    }
+
+    /**
+     * Signals an active live protocol recording (RTMP/RTSP/SRT/Live) to finish gracefully
+     * and finalize its captured bytes into a playable completed video file.
+     */
+    fun stopAndSaveLiveTask(taskId: Long): Boolean {
+        val handle = activeHandles[taskId] ?: return false
+        handle.stopAndSaveRequested.set(true)
+        return true
     }
 
     /**
@@ -1140,6 +1217,7 @@ class VeloxDownloadEngine(
                 savePath = newTarget.absolutePath,
                 category = CategoryClassifier.classify(unique, task.mimeType)
             )
+            storage.renameMediaStoreEntry(task.mediaStoreUri, unique)
         }
     }
 
@@ -1154,6 +1232,7 @@ class VeloxDownloadEngine(
             if (deleteFileFromDisk && task.savePath.isNotBlank()) {
                 val f = File(task.savePath)
                 if (storage.isInsideDownloadsDir(f)) f.delete()
+                storage.deleteMediaStoreEntry(task.mediaStoreUri)
             }
         }
         dao.deleteTaskById(taskId)
@@ -1171,6 +1250,7 @@ class VeloxDownloadEngine(
                 if (deleteFilesFromDisk && task.savePath.isNotBlank()) {
                     val f = File(task.savePath)
                     if (storage.isInsideDownloadsDir(f)) f.delete()
+                    storage.deleteMediaStoreEntry(task.mediaStoreUri)
                 }
             }
             dao.deleteTaskById(id)
@@ -1194,7 +1274,7 @@ class VeloxDownloadEngine(
         val activePartPaths = activeHandles.keys.mapNotNull { id ->
             dao.getTaskById(id)?.savePath?.let { storage.partFileFor(it).absolutePath }
         }.toSet()
-        storage.clearOrphanedTempFiles(activePartPaths)
+        storage.clearOrphanedTempFiles(activePartPaths, hasActiveDownloads = activeHandles.isNotEmpty())
     }
 
     suspend fun computeFileSha256(taskId: Long): Result<String> = withContext(Dispatchers.IO) {
@@ -1265,9 +1345,11 @@ class VeloxDownloadEngine(
         val downloadedAtomic = AtomicLong(0L)
         val nextSegIdx = AtomicInteger(0)
         val activeCalls = CopyOnWriteArrayList<Call>()
+        val stopAndSaveFlag = AtomicBoolean(false)
 
         lateinit var handle: ActiveTaskHandle
-        val job = engineScope.launch {
+        // CoroutineStart.LAZY guarantees activeHandles[taskId] is registered BEFORE worker execution or finally() can ever run
+        val job = engineScope.launch(start = CoroutineStart.LAZY) {
             try {
                 executeTask(
                     taskId = taskId,
@@ -1275,6 +1357,7 @@ class VeloxDownloadEngine(
                     downloadedAtomic = downloadedAtomic,
                     segmentsList = segmentsList,
                     nextSegIdx = nextSegIdx,
+                    stopAndSaveFlag = stopAndSaveFlag,
                     onFileNameResolved = { handle.fileName = it },
                     registerCall = { activeCalls.add(it) },
                     unregisterCall = { activeCalls.remove(it) }
@@ -1304,9 +1387,11 @@ class VeloxDownloadEngine(
             downloadedBytes = downloadedAtomic,
             segments = segmentsList,
             nextSegmentIndex = nextSegIdx,
-            activeCalls = activeCalls
+            activeCalls = activeCalls,
+            stopAndSaveRequested = stopAndSaveFlag
         )
         activeHandles[taskId] = handle
+        job.start()
     }
 
     private suspend fun executeTask(
@@ -1315,6 +1400,7 @@ class VeloxDownloadEngine(
         downloadedAtomic: AtomicLong,
         segmentsList: CopyOnWriteArrayList<MutableSegmentRuntime>,
         nextSegIdx: AtomicInteger,
+        stopAndSaveFlag: AtomicBoolean,
         onFileNameResolved: (String) -> Unit,
         registerCall: (Call) -> Unit,
         unregisterCall: (Call) -> Unit
@@ -1393,6 +1479,7 @@ class VeloxDownloadEngine(
                 userAgent = task.userAgent,
                 referer = task.referer,
                 cookieHeader = task.cookieHeader,
+                stopAndSaveRequested = stopAndSaveFlag,
                 onBytesDelta = { delta -> speedTracker.recordBytes(task.id, delta) },
                 onProgressBytes = { doneBytes -> downloadedAtomic.set(doneBytes) }
             )
@@ -1497,8 +1584,9 @@ class VeloxDownloadEngine(
         }
 
         val finalSize = finalFile.length()
+        val resolvedMime = storage.resolveCleanMimeType(task.fileName, task.mimeType)
         val mediaUri = if (currentSettings.exportToPublicDownloads) {
-            storage.exportToMediaStoreDownloads(finalFile, task.fileName, task.mimeType).orEmpty()
+            storage.exportToMediaStoreDownloads(finalFile, task.fileName, resolvedMime).orEmpty()
         } else ""
 
         dao.markTaskCompleted(

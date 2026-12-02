@@ -204,7 +204,33 @@ class MediaMuxerEngine {
             }
         }
 
-        // 2) High-bitrate AAC fallback inside M4A (built-in native FFmpeg AAC encoder)
+        // 2) Format-specific high-bitrate transcode via FFmpeg built-in encoders
+        val encodeArgs = when (ext) {
+            "opus" -> arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", inPath,
+                "-vn", "-c:a", "opus", "-strict", "-2", "-b:a", "192k",
+                outPath
+            )
+            "mp3" -> arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", inPath,
+                "-vn", "-c:a", "libmp3lame", "-b:a", "320k",
+                outPath
+            )
+            else -> arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", inPath,
+                "-vn", "-c:a", "aac", "-b:a", "256k",
+                "-movflags", "+faststart",
+                outPath
+            )
+        }
+        if (runFfmpegArgs(encodeArgs) && outputFile.exists() && outputFile.length() > 0L) {
+            return@withContext outputFile.length()
+        }
+
+        // 3) Universal built-in AAC fallback inside M4A container if encoder unavailable
         val aacFallbackArgs = arrayOf(
             "-y", "-hide_banner", "-loglevel", "error",
             "-i", inPath,
@@ -216,13 +242,12 @@ class MediaMuxerEngine {
             return@withContext outputFile.length()
         }
 
-        // 3) Native Android MediaMuxer audio-track extraction fallback
+        // 4) Native Android MediaMuxer audio-track extraction fallback
         if (extractAudioNative(inputFile, outputFile) && outputFile.length() > 0L) {
             return@withContext outputFile.length()
         }
 
-        inputFile.copyTo(outputFile, overwrite = true)
-        outputFile.length()
+        throw IllegalStateException("Could not extract audio track from this file")
     }
 
     fun cancelAllActive() {

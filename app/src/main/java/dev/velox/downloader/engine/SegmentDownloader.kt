@@ -416,6 +416,13 @@ internal class SegmentDownloader(
                                 if (response.code == 429 || response.code == 503) {
                                     throw RateLimitedWorkerException()
                                 }
+                                if (response.code == 416) {
+                                    if (segment.currentByte.get() > segment.endByte.get()) {
+                                        segment.done.set(true)
+                                        return@use
+                                    }
+                                    throw RangeNotHonoredException()
+                                }
                                 if (response.code != 206) {
                                     throw IllegalStateException("HTTP ${response.code} on segment #${segment.index}")
                                 }
@@ -549,6 +556,16 @@ internal class SegmentDownloader(
             registerCall(call)
             try {
                 call.execute().use { response ->
+                    if (response.code == 416 && existingLen > 0L) {
+                        if (task.totalBytes > 0L && existingLen >= task.totalBytes) {
+                            downloadedAtomic.set(existingLen)
+                            return
+                        }
+                        // Local .veloxpart drifted past remote file length: reset cleanly and retry from byte 0
+                        runCatching { partFile.delete() }
+                        downloadedAtomic.set(0L)
+                        throw IllegalStateException("Resetting stale partial file after HTTP 416")
+                    }
                     if (!response.isSuccessful && response.code != 206) {
                         throw IllegalStateException("HTTP ${response.code} ${response.message}")
                     }

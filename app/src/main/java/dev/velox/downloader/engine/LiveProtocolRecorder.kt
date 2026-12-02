@@ -11,6 +11,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -31,6 +32,7 @@ class LiveProtocolRecorder {
         userAgent: String = "",
         referer: String = "",
         cookieHeader: String = "",
+        stopAndSaveRequested: AtomicBoolean = AtomicBoolean(false),
         onBytesDelta: (Long) -> Unit,
         onProgressBytes: (Long) -> Unit
     ): Long = withContext(Dispatchers.IO) {
@@ -122,6 +124,11 @@ class LiveProtocolRecorder {
             activeSessionRef.set(session)
 
             while (session.returnCode == null) {
+                if (stopAndSaveRequested.get()) {
+                    runCatching { FFmpegKit.cancel(session.sessionId) }
+                    delay(250L)
+                    break
+                }
                 delay(200L)
             }
 
@@ -131,6 +138,9 @@ class LiveProtocolRecorder {
                 onProgressBytes(finalSize)
             }
 
+            if (stopAndSaveRequested.get() && finalSize > 0L) {
+                return@withContext finalSize
+            }
             if (ReturnCode.isSuccess(session.returnCode) && finalSize > 0L) {
                 return@withContext finalSize
             }

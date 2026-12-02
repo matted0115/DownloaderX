@@ -1,15 +1,32 @@
 package dev.velox.downloader.ui.components
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import dev.velox.downloader.data.model.DownloadTaskEntity
+import dev.velox.downloader.engine.StorageHelper
 import java.io.File
 import java.util.Locale
+
+enum class OpenFileOutcome {
+    OPENED,
+    NO_APP_FOUND,
+    FILE_MISSING
+}
+
+enum class InAppPreviewKind {
+    PDF,
+    VIDEO,
+    AUDIO,
+    IMAGE,
+    TEXT
+}
 
 object FormatUtils {
 
@@ -109,30 +126,83 @@ object FormatUtils {
         return clip.getItemAt(0).coerceToText(context)?.toString()?.trim()
     }
 
-    fun openDownloadedFile(context: Context, task: DownloadTaskEntity): Boolean {
-        val uri = resolveShareableUri(context, task) ?: return false
+    fun detectPreviewKind(task: DownloadTaskEntity): InAppPreviewKind? {
+        val ext = task.fileName.substringAfterLast('.', "").lowercase(Locale.US)
         val mime = resolveMimeType(task)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, mime)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        return when {
+            ext == "pdf" || mime == "application/pdf" -> InAppPreviewKind.PDF
+            ext in setOf("mp4", "m4v", "webm", "mkv", "mov", "3gp", "ts") || mime.startsWith("video/") -> InAppPreviewKind.VIDEO
+            ext in setOf("mp3", "m4a", "aac", "opus", "ogg", "flac", "wav") || mime.startsWith("audio/") -> InAppPreviewKind.AUDIO
+            ext in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "avif") || mime.startsWith("image/") -> InAppPreviewKind.IMAGE
+            ext in setOf("txt", "md", "html", "htm", "json", "csv", "xml", "log", "yaml", "yml", "ini", "srt", "vtt") || mime.startsWith("text/") -> InAppPreviewKind.TEXT
+            else -> null
         }
-        return runCatching {
-            context.startActivity(Intent.createChooser(intent, "Open ${task.fileName}"))
-            true
-        }.getOrDefault(false)
+    }
+
+    /**
+     * Opens a completed download reliably on Android 15 / One UI 7:
+     * - Resolves valid FileProvider URI or falls back cleanly to MediaStore URI
+     * - Attaches ClipData + FLAG_GRANT_READ_URI_PERMISSION so target apps always receive read access
+     * - Tries specific MIME -> category wildcard MIME -> universal fallback so no file ever fails silently
+     */
+    fun openDownloadedFile(context: Context, task: DownloadTaskEntity): OpenFileOutcome {
+        val uri = resolveShareableUri(context, task) ?: return OpenFileOutcome.FILE_MISSING
+        val primaryMime = resolveMimeType(task)
+        val mimeCandidates = buildList {
+            add(primaryMime)
+            val prefix = primaryMime.substringBefore('/')
+            if (prefix in setOf("video", "audio", "image", "text") && primaryMime != "$prefix/*") {
+                add("$prefix/*")
+            }
+            if (primaryMime != "*/*") add("*/*")
+        }.distinct()
+
+        val isNonActivity = findActivity(context) == null
+        for (mime in mimeCandidates) {
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                clipData = ClipData.newRawUri(task.fileName, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (isNonActivity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            // Prefer direct ACTION_VIEW launch (honors default app or opens system resolver sheet directly)
+            val launchedDirectly = runCatching {
+                context.startActivity(viewIntent)
+                true
+            }.getOrDefault(false)
+            if (launchedDirectly) return OpenFileOutcome.OPENED
+
+            // Fallback via explicit chooser with propagated grant flags
+            val chooser = Intent.createChooser(viewIntent, "Open ${task.fileName}").apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (isNonActivity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val launchedChooser = runCatching {
+                context.startActivity(chooser)
+                true
+            }.getOrDefault(false)
+            if (launchedChooser) return OpenFileOutcome.OPENED
+        }
+        return OpenFileOutcome.NO_APP_FOUND
     }
 
     fun shareDownloadedFile(context: Context, task: DownloadTaskEntity): Boolean {
         val uri = resolveShareableUri(context, task) ?: return false
         val mime = resolveMimeType(task)
+        val isNonActivity = findActivity(context) == null
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = mime
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, task.fileName)
+            clipData = ClipData.newRawUri(task.fileName, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
+        val chooser = Intent.createChooser(intent, "Share ${task.fileName}").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (isNonActivity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
         return runCatching {
-            context.startActivity(Intent.createChooser(intent, "Share ${task.fileName}"))
+            context.startActivity(chooser)
             true
         }.getOrDefault(false)
     }
@@ -140,6 +210,7 @@ object FormatUtils {
     fun shareExportedLinks(context: Context, tasks: List<DownloadTaskEntity>): Boolean {
         if (tasks.isEmpty()) return false
         val exportText = buildExportText(tasks)
+        val isNonActivity = findActivity(context) == null
         return runCatching {
             val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
             val file = File(exportDir, "downloaderx_links_${System.currentTimeMillis()}.txt")
@@ -150,31 +221,71 @@ object FormatUtils {
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_TEXT, exportText)
                 putExtra(Intent.EXTRA_SUBJECT, "DownloaderX Links (${tasks.size})")
+                clipData = ClipData.newRawUri(file.name, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(intent, "Export Download Links"))
+            val chooser = Intent.createChooser(intent, "Export Download Links").apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (isNonActivity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
             true
         }.getOrDefault(false)
     }
 
-    private fun resolveShareableUri(context: Context, task: DownloadTaskEntity): Uri? {
-        val localFile = File(task.savePath)
-        if (localFile.exists()) {
-            return runCatching {
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", localFile)
-            }.getOrNull()
+    fun resolveShareableUri(context: Context, task: DownloadTaskEntity): Uri? {
+        if (task.savePath.isNotBlank()) {
+            val localFile = File(task.savePath)
+            if (localFile.exists() && localFile.isFile) {
+                val fpUri = runCatching {
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", localFile)
+                }.getOrNull()
+                if (fpUri != null) return fpUri
+            }
         }
         if (task.mediaStoreUri.isNotBlank()) {
-            return runCatching { Uri.parse(task.mediaStoreUri) }.getOrNull()
+            val msUri = runCatching { Uri.parse(task.mediaStoreUri) }.getOrNull()
+            if (msUri != null && isUriReadable(context, msUri)) {
+                return msUri
+            }
         }
         return null
     }
 
-    private fun resolveMimeType(task: DownloadTaskEntity): String {
-        if (task.mimeType.isNotBlank() && task.mimeType != "application/octet-stream") {
-            return task.mimeType
+    private fun isUriReadable(context: Context, uri: Uri): Boolean {
+        return runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun findActivity(context: Context): Activity? {
+        var ctx: Context? = context
+        while (ctx is ContextWrapper) {
+            if (ctx is Activity) return ctx
+            ctx = ctx.baseContext
         }
-        val ext = task.fileName.substringAfterLast('.', "").lowercase()
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        return null
+    }
+
+    fun resolveMimeType(task: DownloadTaskEntity): String {
+        val ext = task.fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        val extMime = StorageHelper.knownMimeByExtension(ext)
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+
+        val cleaned = task.mimeType.substringBefore(';').trim().lowercase(Locale.US)
+        val isGeneric = cleaned.isBlank() ||
+            cleaned == "application/octet-stream" ||
+            cleaned == "binary/octet-stream" ||
+            cleaned == "application/force-download" ||
+            cleaned == "application/x-download" ||
+            cleaned == "application/download" ||
+            cleaned == "application/unknown" ||
+            cleaned == "*/*"
+
+        return when {
+            !extMime.isNullOrBlank() -> extMime
+            !isGeneric -> cleaned
+            else -> "*/*"
+        }
     }
 }
