@@ -655,15 +655,19 @@ internal fun DetectedResourcesSheet(
                                         color = sizeColor,
                                         fontWeight = FontWeight.SemiBold
                                     )
-                                    val typeOrCodec = probed?.codecSummary?.takeIf { it.isNotBlank() }
-                                        ?: resource.mediaHint.takeIf { it.isNotBlank() }
-                                        ?: probed?.fileTypeLabel?.takeIf { it.isNotBlank() }
-                                        ?: CategoryClassifier.describeFileType(displayName, resource.mimeType)
+                                    val typeOrCodec = listOfNotNull(
+                                        probed?.qualityBadge?.takeIf { it.isNotBlank() },
+                                        probed?.codecSummary?.takeIf { it.isNotBlank() }
+                                            ?: resource.mediaHint.takeIf { it.isNotBlank() }
+                                            ?: probed?.fileTypeLabel?.takeIf { it.isNotBlank() }
+                                            ?: CategoryClassifier.describeFileType(displayName, resource.mimeType),
+                                        probed?.bitrateLabel?.takeIf { it.isNotBlank() }
+                                    ).joinToString(" • ")
                                     Text("•", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
                                     Text(
                                         text = typeOrCodec,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (probed?.codecSummary?.isNotBlank() == true) VeloxColors.SkyGlow else VeloxColors.TextSecondary,
+                                        color = if (probed?.codecSummary?.isNotBlank() == true || probed?.qualityBadge?.isNotBlank() == true) VeloxColors.SkyGlow else VeloxColors.TextSecondary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -682,7 +686,7 @@ internal fun DetectedResourcesSheet(
                             Spacer(modifier = Modifier.width(8.dp))
                             Box(
                                 modifier = Modifier
-                                    .size(46.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .background(if (resource.isStream) VeloxColors.EmeraldSuccess else VeloxColors.CyanPrimary)
                                     .clickable {
@@ -905,14 +909,24 @@ internal fun CapturedDownloadSheet(
                 }
 
                 val resLabel = resolvedProbe?.resolutionLabel.orEmpty()
+                val bitLabel = resolvedProbe?.bitrateLabel.orEmpty()
+                val qualBadge = resolvedProbe?.qualityBadge.orEmpty()
                 val durSec = resolvedProbe?.durationSeconds ?: -1.0
-                if (resLabel.isNotBlank() || durSec > 0.0) {
+                if (resLabel.isNotBlank() || bitLabel.isNotBlank() || qualBadge.isNotBlank() || durSec > 0.0) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (resLabel.isNotBlank()) {
-                            ProbeSpecPill(label = "Resolution", value = resLabel, accent = true, modifier = Modifier.weight(1f))
+                        if (resLabel.isNotBlank() || qualBadge.isNotBlank()) {
+                            ProbeSpecPill(
+                                label = if (resLabel.isNotBlank()) "Resolution" else "Quality",
+                                value = resLabel.ifBlank { qualBadge },
+                                accent = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (bitLabel.isNotBlank()) {
+                            ProbeSpecPill(label = "Bitrate", value = bitLabel, modifier = Modifier.weight(1f))
                         }
                         if (durSec > 0.0) {
                             val totalSec = durSec.toLong().coerceAtLeast(0L)
@@ -920,13 +934,13 @@ internal fun CapturedDownloadSheet(
                             val mins = (totalSec % 3600) / 60
                             val secs = totalSec % 60
                             val durText = if (hrs > 0) "%d:%02d:%02d".format(hrs, mins, secs) else "%d:%02d".format(mins, secs)
-                            ProbeSpecPill(label = "Duration", value = durText, modifier = Modifier.weight(1f))
+                            ProbeSpecPill(label = "Duration", value = durText, modifier = Modifier.weight(0.9f))
                         }
                     }
                 }
             }
 
-            if (captured.isStream || captured.isLiveProtocol || captured.category == DownloadCategory.VIDEO) {
+            if (captured.isStream || captured.isLiveProtocol || captured.category == DownloadCategory.VIDEO || captured.category == DownloadCategory.AUDIO) {
                 OutlinedButton(
                     onClick = onInspectStream,
                     shape = RoundedCornerShape(16.dp),
@@ -939,9 +953,15 @@ internal fun CapturedDownloadSheet(
                     Icon(Icons.Rounded.HighQuality, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (captured.isStream) "Choose Quality, Audio & Format" else "Format / Extract Audio Options",
+                        text = when {
+                            captured.isStream -> "Choose Quality, Codec, Audio & Format"
+                            captured.category == DownloadCategory.AUDIO -> "Choose Audio Container (M4A / FLAC / Opus)"
+                            else -> "Quality, Format & Audio Studio"
+                        },
                         color = VeloxColors.EmeraldSuccess,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }

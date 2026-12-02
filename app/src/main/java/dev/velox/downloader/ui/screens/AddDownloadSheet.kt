@@ -523,7 +523,7 @@ fun AddDownloadSheet(
                                     border = BorderStroke(1.dp, VeloxColors.CyanPrimary.copy(alpha = 0.45f)),
                                     modifier = Modifier
                                         .weight(1.2f)
-                                        .height(44.dp)
+                                        .height(48.dp)
                                         .testTag("add_open_in_browser_button")
                                 ) {
                                     Icon(Icons.Rounded.Language, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(16.dp))
@@ -544,7 +544,7 @@ fun AddDownloadSheet(
                                     border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
                                     modifier = Modifier
                                         .weight(0.85f)
-                                        .height(44.dp)
+                                        .height(48.dp)
                                         .testTag("add_raw_html_button")
                                 ) {
                                     Icon(Icons.Rounded.Code, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(15.dp))
@@ -556,7 +556,8 @@ fun AddDownloadSheet(
                     } else {
                         // Direct File / HLS / LL-HLS / DASH / Live Protocol Detailed Pre-Download Inspector Card
                         val lowSpace = availableStorageBytes > 0L && res.contentLength > 0L && res.contentLength > availableStorageBytes
-                        val isStreamOrVideo = res.isAdaptiveStream || res.isLiveProtocol || res.category == DownloadCategory.VIDEO
+                        val isStreamOrMedia = res.isAdaptiveStream || res.isLiveProtocol ||
+                            res.category == DownloadCategory.VIDEO || res.category == DownloadCategory.AUDIO
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -616,38 +617,65 @@ fun AddDownloadSheet(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(percent = 50))
-                                        .background(VeloxColors.CyanContainer)
-                                        .border(1.dp, VeloxColors.CyanPrimary.copy(alpha = 0.38f), RoundedCornerShape(percent = 50))
-                                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                                        .testTag("add_probed_file_size_badge")
-                                ) {
-                                    Text(
-                                        text = when {
-                                            res.contentLength > 0L -> FormatUtils.formatBytes(res.contentLength)
-                                            res.isLiveProtocol -> "LIVE"
-                                            res.isDashStream -> "DASH"
-                                            res.isHlsStream -> "HLS"
-                                            else -> "Unknown size"
-                                        },
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = VeloxColors.CyanPrimary,
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    if (res.qualityBadge.isNotBlank()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(percent = 50))
+                                                .background(if (res.isHdr) VeloxColors.AmberContainer else VeloxColors.VioletContainer)
+                                                .border(
+                                                    1.dp,
+                                                    (if (res.isHdr) VeloxColors.AmberPaused else VeloxColors.VioletAccent).copy(alpha = 0.45f),
+                                                    RoundedCornerShape(percent = 50)
+                                                )
+                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Text(
+                                                text = res.qualityBadge,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (res.isHdr) VeloxColors.AmberPaused else VeloxColors.VioletAccent,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(percent = 50))
+                                            .background(VeloxColors.CyanContainer)
+                                            .border(1.dp, VeloxColors.CyanPrimary.copy(alpha = 0.38f), RoundedCornerShape(percent = 50))
+                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                            .testTag("add_probed_file_size_badge")
+                                    ) {
+                                        Text(
+                                            text = when {
+                                                res.contentLength > 0L -> FormatUtils.formatBytes(res.contentLength)
+                                                res.isLiveProtocol -> "LIVE"
+                                                res.isDashStream -> "DASH"
+                                                res.isHlsStream -> "HLS"
+                                                else -> "Unknown size"
+                                            },
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = VeloxColors.CyanPrimary,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
                             }
 
-                            // Detailed Pre-Download Spec Grid (File Type, Size, Codec, Resolution/Duration)
+                            // Detailed Pre-Download Spec Grid (Name, Type/Container, Codec, Resolution, Bitrate, Duration)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 ProbeSpecPill(
                                     label = "File Type",
-                                    value = res.fileTypeLabel.ifBlank { res.category.label },
+                                    value = buildString {
+                                        append(res.fileTypeLabel.ifBlank { res.category.label })
+                                        if (res.containerFormat.isNotBlank() && !res.fileTypeLabel.contains(res.containerFormat, ignoreCase = true)) {
+                                            append(" (${res.containerFormat})")
+                                        }
+                                    },
                                     modifier = Modifier.weight(1f)
                                 )
                                 ProbeSpecPill(
@@ -664,7 +692,7 @@ fun AddDownloadSheet(
                                 )
                             }
 
-                            if (res.resolutionLabel.isNotBlank() || res.durationSeconds > 0.0) {
+                            if (res.resolutionLabel.isNotBlank() || res.bitrateLabel.isNotBlank() || res.durationSeconds > 0.0) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -677,6 +705,13 @@ fun AddDownloadSheet(
                                             modifier = Modifier.weight(1f)
                                         )
                                     }
+                                    if (res.bitrateLabel.isNotBlank()) {
+                                        ProbeSpecPill(
+                                            label = "Bitrate",
+                                            value = res.bitrateLabel,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
                                     if (res.durationSeconds > 0.0) {
                                         val totalSec = res.durationSeconds.toLong().coerceAtLeast(0L)
                                         val hrs = totalSec / 3600
@@ -686,21 +721,21 @@ fun AddDownloadSheet(
                                         ProbeSpecPill(
                                             label = "Duration",
                                             value = durText,
-                                            modifier = Modifier.weight(1f)
+                                            modifier = Modifier.weight(0.9f)
                                         )
                                     }
                                 }
                             }
 
                             Text(
-                                text = "${res.category.label} • ${res.mimeType}",
+                                text = "${res.suggestedFileName} • ${res.mimeType}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = VeloxColors.TextTertiary,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.MiddleEllipsis
                             )
 
-                            if (isStreamOrVideo) {
+                            if (isStreamOrMedia) {
                                 Button(
                                     onClick = {
                                         val effUa = parsedCurl?.userAgent?.takeIf { it.isNotBlank() } ?: selectedUa.value
@@ -713,18 +748,21 @@ fun AddDownloadSheet(
                                     ),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(44.dp)
+                                        .height(48.dp)
                                         .testTag("add_choose_quality_button")
                                 ) {
                                     Icon(Icons.Rounded.HighQuality, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
                                         text = when {
-                                            res.isAdaptiveStream -> "Choose Quality, Audio & Format"
+                                            res.isAdaptiveStream -> "Choose Quality, Codec, Audio & Format"
                                             res.isLiveProtocol -> "Choose Output Format (MP4 / MKV)"
-                                            else -> "Format & Audio Options"
+                                            res.category == DownloadCategory.AUDIO -> "Choose Audio Container (M4A / FLAC / Opus)"
+                                            else -> "Quality, Container & Audio Studio"
                                         },
-                                        fontWeight = FontWeight.Bold
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -875,7 +913,7 @@ fun AddDownloadSheet(
                         border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
                         modifier = Modifier
                             .weight(1f)
-                            .height(46.dp)
+                            .height(48.dp)
                             .testTag("add_open_browser_direct_button")
                     ) {
                         Icon(Icons.Rounded.Language, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(17.dp))
@@ -891,7 +929,7 @@ fun AddDownloadSheet(
                         border = BorderStroke(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.45f)),
                         modifier = Modifier
                             .weight(1.1f)
-                            .height(46.dp)
+                            .height(48.dp)
                             .testTag("add_quick_article_pdf_button")
                     ) {
                         Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, tint = VeloxColors.VioletAccent, modifier = Modifier.size(17.dp))
@@ -955,8 +993,12 @@ internal fun ProbeSpecPill(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
             .background(VeloxColors.ObsidianElevated)
-            .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(14.dp))
-            .padding(horizontal = 10.dp, vertical = 7.dp)
+            .border(
+                width = 1.dp,
+                color = if (accent) VeloxColors.CyanPrimary.copy(alpha = 0.34f) else VeloxColors.HairlineBorder,
+                shape = RoundedCornerShape(14.dp)
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         Text(
             text = label,

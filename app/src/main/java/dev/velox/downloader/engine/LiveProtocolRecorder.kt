@@ -17,10 +17,10 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Streamlink-class Native Network Protocol Recorder powered by FFmpegKit:
  * - Captures RTMP / RTMPS / RTSP / RTSPS / SRT / MMS / UDP / Live HLS / MPEG-TS streams natively
+ * - Always sets explicit -f output muxer so .veloxpart temp files write reliably without format errors
  * - Uses fragmented faststart MP4 (-movflags +frag_keyframe+empty_moov+faststart) or MKV so
  *   even live streams stopped mid-broadcast produce 100% playable, non-corrupt video files
  * - Passes strict argument arrays only (never shell interpolation) for security
- * - Reports real-time byte deltas and supports clean user cancellation
  */
 class LiveProtocolRecorder {
 
@@ -60,7 +60,9 @@ class LiveProtocolRecorder {
         val args = mutableListOf(
             "-y",
             "-hide_banner",
-            "-loglevel", "error"
+            "-loglevel", "error",
+            "-probesize", "5000000",
+            "-analyzeduration", "5000000"
         )
 
         if (lower.startsWith("rtsp://") || lower.startsWith("rtsps://")) {
@@ -95,10 +97,16 @@ class LiveProtocolRecorder {
                 if (lower.contains(".m3u8") || lower.startsWith("rtmp") || lower.startsWith("rtsp") || lower.startsWith("udp")) {
                     args.addAll(listOf("-bsf:a", "aac_adtstoasc"))
                 }
+                args.addAll(listOf("-f", "mp4"))
             }
             "mkv" -> args.addAll(listOf("-f", "matroska"))
             "webm" -> args.addAll(listOf("-f", "webm"))
             "ts" -> args.addAll(listOf("-f", "mpegts"))
+            "opus", "ogg" -> args.addAll(listOf("-f", "ogg"))
+            "flac" -> args.addAll(listOf("-f", "flac"))
+            "wav" -> args.addAll(listOf("-f", "wav"))
+            "mp3" -> args.addAll(listOf("-f", "mp3"))
+            else -> args.addAll(listOf("-movflags", "+frag_keyframe+empty_moov+faststart", "-f", "mp4"))
         }
 
         args.add(outputFile.absolutePath)
@@ -108,7 +116,7 @@ class LiveProtocolRecorder {
 
         val monitorJob = launch(Dispatchers.IO) {
             while (isActive) {
-                delay(350L)
+                delay(300L)
                 val sizeNow = if (outputFile.exists()) outputFile.length() else 0L
                 if (sizeNow > lastObservedSize) {
                     val delta = sizeNow - lastObservedSize
@@ -129,13 +137,14 @@ class LiveProtocolRecorder {
                     delay(250L)
                     break
                 }
-                delay(200L)
+                delay(180L)
             }
 
             val finalSize = if (outputFile.exists()) outputFile.length() else 0L
             if (finalSize > lastObservedSize) {
                 onBytesDelta(finalSize - lastObservedSize)
                 onProgressBytes(finalSize)
+                lastObservedSize = finalSize
             }
 
             if (stopAndSaveRequested.get() && finalSize > 0L) {
@@ -160,10 +169,16 @@ class LiveProtocolRecorder {
                 val retrySession = FFmpegKit.executeWithArgumentsAsync(fallbackArgs.toTypedArray(), {})
                 activeSessionRef.set(retrySession)
                 while (retrySession.returnCode == null) {
-                    delay(200L)
+                    if (stopAndSaveRequested.get()) {
+                        runCatching { FFmpegKit.cancel(retrySession.sessionId) }
+                        delay(250L)
+                        break
+                    }
+                    delay(180L)
                 }
                 val retrySize = if (outputFile.exists()) outputFile.length() else 0L
-                if (ReturnCode.isSuccess(retrySession.returnCode) && retrySize > 0L) {
+                if ((stopAndSaveRequested.get() || ReturnCode.isSuccess(retrySession.returnCode)) && retrySize > 0L) {
+                    if (retrySize > lastObservedSize) onBytesDelta(retrySize - lastObservedSize)
                     onProgressBytes(retrySize)
                     return@withContext retrySize
                 }

@@ -1,5 +1,11 @@
 package dev.velox.downloader.ui.components
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -126,6 +132,23 @@ fun SegmentProgressStrip(
         else -> VeloxColors.SkyGlow
     }
 
+    val isIndeterminate = totalBytes <= 0L &&
+        (status == DownloadStatus.DOWNLOADING || status == DownloadStatus.PROBING || status == DownloadStatus.MUXING)
+    val sweepFraction = if (isIndeterminate) {
+        val transition = rememberInfiniteTransition(label = "indeterminate_sweep")
+        transition.animateFloat(
+            initialValue = -0.35f,
+            targetValue = 1.35f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1250, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "sweep_x"
+        ).value
+    } else {
+        0f
+    }
+
     Canvas(
         modifier = modifier
             .fillMaxWidth()
@@ -178,10 +201,14 @@ fun SegmentProgressStrip(
                     cornerRadius = radius
                 )
             }
-        } else if (status == DownloadStatus.DOWNLOADING || status == DownloadStatus.PROBING || status == DownloadStatus.MUXING) {
+        } else if (isIndeterminate) {
+            val bandW = w * 0.42f
+            val startX = (sweepFraction * w) - (bandW * 0.5f)
             drawRoundRect(
                 brush = Brush.horizontalGradient(
-                    listOf(Color.Transparent, activeColor, glowColor, Color.Transparent)
+                    colors = listOf(Color.Transparent, activeColor, glowColor, Color.Transparent),
+                    startX = startX,
+                    endX = startX + bandW
                 ),
                 topLeft = Offset.Zero,
                 size = Size(w, h),
@@ -364,6 +391,7 @@ fun StatusPill(
         modifier = modifier
             .clip(RoundedCornerShape(percent = 50))
             .background(bgColor)
+            .border(0.75.dp, textColor.copy(alpha = 0.28f), RoundedCornerShape(percent = 50))
             .padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp)

@@ -386,15 +386,15 @@ private fun StreamReadyContent(
             )
         }
 
-        // Video Quality Cards
+        // Video Quality Cards — display ALL available variants sorted highest resolution & bitrate first
         if (!audioOnly && manifest.videoVariants.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Video Quality (${manifest.videoVariants.size})",
+                    text = "Video Quality (${manifest.videoVariants.size} available)",
                     style = MaterialTheme.typography.titleSmall,
                     color = VeloxColors.TextSecondary
                 )
-                manifest.videoVariants.take(10).forEachIndexed { idx, variant ->
+                manifest.videoVariants.forEachIndexed { idx, variant ->
                     val isSelected = selectedVideo?.id == variant.id
                     val isBest = idx == 0
                     val variantTotalEst = if (!variant.hasEmbeddedAudio && selectedAudio != null && variant.estimatedBytes > 0L && selectedAudio.estimatedBytes > 0L) {
@@ -512,11 +512,11 @@ private fun StreamReadyContent(
             }
         }
 
-        // Audio Track Selector
+        // Audio Track Selector — display ALL available tracks
         if (matchingAudioTracks.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = if (audioOnly) "Audio Track" else "Audio Track (Lossless FFmpeg Mux)",
+                    text = if (audioOnly) "Audio Track (${matchingAudioTracks.size})" else "Audio Track (Lossless FFmpeg Mux)",
                     style = MaterialTheme.typography.titleSmall,
                     color = VeloxColors.TextSecondary
                 )
@@ -524,7 +524,7 @@ private fun StreamReadyContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    matchingAudioTracks.take(8).forEachIndexed { idx, track ->
+                    matchingAudioTracks.forEachIndexed { idx, track ->
                         val isSelected = selectedAudio?.id == track.id
                         Row(
                             modifier = Modifier
@@ -537,7 +537,7 @@ private fun StreamReadyContent(
                                 )
                                 .clickable { selectedAudioId = track.id }
                                 .testTag("stream_audio_option_$idx")
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
@@ -565,12 +565,12 @@ private fun StreamReadyContent(
         // Output Container Selector
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
-                text = "Output Format",
+                text = "Output Container",
                 style = MaterialTheme.typography.titleSmall,
                 color = VeloxColors.TextSecondary
             )
             val containers = if (audioOnly) {
-                listOf("m4a" to "M4A (AAC)", "opus" to "Opus", "mp3" to "MP3")
+                listOf("m4a" to "M4A", "flac" to "FLAC", "opus" to "Opus", "mp3" to "MP3")
             } else {
                 listOf("mp4" to "MP4 (Faststart)", "mkv" to "MKV (Lossless)", "webm" to "WebM")
             }
@@ -583,6 +583,7 @@ private fun StreamReadyContent(
                     Box(
                         modifier = Modifier
                             .weight(1f)
+                            .height(48.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(if (isSelected) VeloxColors.CyanContainer else VeloxColors.ObsidianCard)
                             .border(
@@ -593,8 +594,7 @@ private fun StreamReadyContent(
                             .clickable {
                                 if (audioOnly) audioContainer = ext else videoContainer = ext
                             }
-                            .testTag("stream_container_$ext")
-                            .padding(vertical = 10.dp),
+                            .testTag("stream_container_$ext"),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -607,52 +607,93 @@ private fun StreamReadyContent(
                     }
                 }
             }
-            // Live Selection Summary (Exact Size, File Type, Video & Audio Codec)
-            Row(
+            // Live Pre-Download Specification Summary (Resolution, Codec, Bitrate, Format, Size)
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
                     .background(VeloxColors.ObsidianCard)
-                    .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(16.dp))
+                    .border(1.dp, VeloxColors.CyanPrimary.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Type", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
-                    Text(
-                        text = activeContainer.uppercase(),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VeloxColors.TextPrimary,
-                        fontWeight = FontWeight.Bold
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Quality", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
+                        val qualityText = if (audioOnly) {
+                            selectedAudio?.codecBadge?.ifBlank { "Audio" } ?: "Audio"
+                        } else {
+                            selectedVideo?.let { v ->
+                                buildString {
+                                    if (v.width > 0 && v.height > 0) append("${v.width}×${v.height}")
+                                    else append(v.label)
+                                    if (v.fps >= 24f) append(" ${v.fps.toInt()}fps")
+                                }
+                            } ?: "Original"
+                        }
+                        Text(
+                            text = qualityText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = VeloxColors.TextPrimary,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1.2f)) {
+                        Text("Codec", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
+                        val codecLine = buildList {
+                            if (!audioOnly && !selectedVideo?.codecBadge.isNullOrBlank()) add(selectedVideo!!.codecBadge)
+                            if (!selectedAudio?.codecBadge.isNullOrBlank()) add(selectedAudio!!.codecBadge)
+                        }.joinToString(" + ").ifBlank { "Pass-through" }
+                        Text(
+                            text = codecLine,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = VeloxColors.SkyGlow,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Column(modifier = Modifier.weight(0.95f), horizontalAlignment = Alignment.End) {
+                        Text("Est. Size", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
+                        Text(
+                            text = when {
+                                combinedEstimatedBytes > 0L -> "~${FormatUtils.formatBytes(combinedEstimatedBytes)}"
+                                manifest.isLive -> "Live"
+                                else -> "Auto"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = VeloxColors.CyanPrimary,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
                 }
-                Column(modifier = Modifier.weight(1.6f)) {
-                    Text("Codec", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
-                    val codecLine = buildList {
-                        if (!audioOnly && !selectedVideo?.codecBadge.isNullOrBlank()) add(selectedVideo!!.codecBadge)
-                        if (!selectedAudio?.codecBadge.isNullOrBlank()) add(selectedAudio!!.codecBadge)
-                    }.joinToString(" + ").ifBlank { "Pass-through" }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val totalBps = if (audioOnly) {
+                        selectedAudio?.bandwidthBps ?: 0L
+                    } else {
+                        (selectedVideo?.bandwidthBps ?: 0L) +
+                            if (selectedVideo?.hasEmbeddedAudio == false) (selectedAudio?.bandwidthBps ?: 0L) else 0L
+                    }
                     Text(
-                        text = codecLine,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VeloxColors.SkyGlow,
-                        fontWeight = FontWeight.SemiBold,
+                        text = buildString {
+                            append("Container: ${activeContainer.uppercase()}")
+                            if (totalBps > 0L) append(" • ${formatBitrate(totalBps)}")
+                            if (manifest.durationSeconds > 0.0) append(" • ${formatDuration(manifest.durationSeconds)}")
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VeloxColors.TextSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Column(modifier = Modifier.weight(1.1f), horizontalAlignment = Alignment.End) {
-                    Text("Est. Size", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
-                    Text(
-                        text = when {
-                            combinedEstimatedBytes > 0L -> "~${FormatUtils.formatBytes(combinedEstimatedBytes)}"
-                            manifest.isLive -> "Live"
-                            else -> "Auto"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VeloxColors.CyanPrimary,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1
                     )
                 }
             }
@@ -805,7 +846,7 @@ private fun ModeSegmentTab(
 ) {
     Row(
         modifier = modifier
-            .height(44.dp)
+            .height(48.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(if (selected) VeloxColors.CyanPrimary else VeloxColors.ObsidianCard)
             .clickable(enabled = enabled, onClick = onClick)

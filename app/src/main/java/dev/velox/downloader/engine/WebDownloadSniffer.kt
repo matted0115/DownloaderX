@@ -15,12 +15,13 @@ import java.net.URI
 object WebDownloadSniffer {
 
     private val downloadableExtensions = setOf(
-        "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "3gp", "m3u8", "mpd", "ts", "m2ts", "ogv", "mpg", "mpeg",
-        "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "wma", "alac", "aiff", "amr",
-        "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "iso", "img", "tgz", "tbz2", "cbz", "cbr", "obb",
-        "apk", "apks", "apkm", "xapk", "aab", "exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage", "jar", "bin", "ipa",
-        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub", "mobi", "azw3", "djvu", "rtf", "csv", "txt",
-        "psd", "ai", "blend", "stl", "obj", "torrent"
+        "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "3gp", "m3u8", "mpd", "ts", "m2ts", "ogv", "mpg", "mpeg", "vob",
+        "mp3", "flac", "wav", "aac", "ogg", "opus", "m4a", "wma", "alac", "aiff", "amr", "mid", "midi",
+        "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "zst", "lz4", "iso", "img", "tgz", "tbz2", "cbz", "cbr", "obb", "cab",
+        "apk", "apks", "apkm", "xapk", "aab", "exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage", "flatpak", "snap", "jar", "bin", "ipa", "run",
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "epub", "mobi", "azw3", "fb2", "djvu", "rtf", "csv", "txt", "md",
+        "srt", "ass", "vtt", "sub", "sql", "sqlite", "db", "yaml", "yml",
+        "psd", "ai", "eps", "blend", "stl", "obj", "3mf", "fbx", "glb", "gltf", "dng", "raw", "tiff", "tif", "heic", "avif", "torrent"
     )
 
     private val ignoredExtensions = setOf(
@@ -396,7 +397,7 @@ object WebDownloadSniffer {
                             report(href, dl || a.innerText || '', 'application/octet-stream', '');
                         } else if (/^(rtmps?|rtsps?|srt|mmsh?|udp):\/\//i.test(href)) {
                             report(href, '', 'video/mp4', 'Live Protocol');
-                        } else if (/\.(mp4|mkv|webm|mov|mp3|flac|wav|m4a|opus|zip|rar|7z|apk|pdf|iso|exe|dmg|m3u8|mpd|epub|docx|xlsx|pptx|jpg|jpeg|png|webp|avif|gif)(\?|#|$)/i.test(href)) {
+                        } else if (/\.(mp4|mkv|webm|mov|avi|flv|mp3|flac|wav|m4a|opus|ogg|zip|rar|7z|tar|gz|xz|zst|apk|apks|xapk|pdf|iso|exe|msi|dmg|deb|rpm|m3u8|mpd|epub|mobi|docx|xlsx|pptx|srt|vtt|torrent|jpg|jpeg|png|webp|avif|gif)(\?|#|$)/i.test(href)) {
                             report(href, '', '', '');
                         }
                     });
@@ -588,10 +589,19 @@ object WebDownloadSniffer {
             "7z" -> "application/x-7z-compressed"
             "tar" -> "application/x-tar"
             "gz", "tgz" -> "application/gzip"
+            "xz" -> "application/x-xz"
+            "zst" -> "application/zstd"
             "iso" -> "application/x-iso9660-image"
-            "apk", "apks", "xapk" -> "application/vnd.android.package-archive"
+            "apk", "apks", "apkm", "xapk" -> "application/vnd.android.package-archive"
+            "exe" -> "application/x-msdownload"
+            "dmg" -> "application/x-apple-diskimage"
+            "deb" -> "application/vnd.debian.binary-package"
+            "torrent" -> "application/x-bittorrent"
             "pdf" -> "application/pdf"
             "epub" -> "application/epub+zip"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             else -> "application/octet-stream"
         }
     }

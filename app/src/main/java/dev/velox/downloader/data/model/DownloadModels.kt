@@ -61,20 +61,20 @@ enum class SortMode(val label: String) {
 
 enum class UserAgentPreset(val label: String, val value: String) {
     CHROME_ANDROID_15(
-        "Chrome 135 (Android 15)",
-        "Mozilla/5.0 (Linux; Android 15; SM-S938B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36"
+        "Chrome 138 (Android 15)",
+        "Mozilla/5.0 (Linux; Android 15; SM-S938B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36"
     ),
     SAMSUNG_INTERNET(
-        "Samsung Internet 27",
-        "Mozilla/5.0 (Linux; Android 15; SAMSUNG SM-S938B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/27.0 Chrome/130.0.0.0 Mobile Safari/537.36"
+        "Samsung Internet 28",
+        "Mozilla/5.0 (Linux; Android 15; SAMSUNG SM-S938B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/28.0 Chrome/134.0.0.0 Mobile Safari/537.36"
     ),
     DESKTOP_CHROME(
         "Chrome Desktop",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
     ),
     VELOX_NATIVE(
-        "DownloaderX/3.0",
-        "DownloaderX/3.0 (Linux; Android 15; arm64-v8a)"
+        "DownloaderX/4.0",
+        "DownloaderX/4.0 (Linux; Android 15; arm64-v8a)"
     )
 }
 
@@ -220,18 +220,26 @@ object CategoryClassifier {
             "7z" -> "7-Zip Archive"
             "tar", "gz", "tgz", "xz", "zst" -> "Compressed Archive"
             "iso", "img" -> "Disk Image"
-            "apk", "apks", "xapk" -> "Android App (APK)"
+            "apk", "apks", "apkm", "xapk", "aab" -> "Android Package"
+            "exe", "msi" -> "Windows Installer"
+            "dmg", "pkg" -> "macOS Package"
+            "deb", "rpm", "appimage", "flatpak" -> "Linux Package"
             "pdf" -> "PDF Document"
-            "epub" -> "EPUB eBook"
-            "docx", "doc" -> "Word Document"
-            "xlsx", "xls" -> "Spreadsheet"
-            "pptx", "ppt" -> "Presentation"
+            "epub", "mobi", "azw3" -> "eBook Document"
+            "docx", "doc", "odt", "rtf" -> "Word Document"
+            "xlsx", "xls", "ods", "csv" -> "Spreadsheet"
+            "pptx", "ppt", "odp" -> "Presentation"
+            "srt", "ass", "vtt", "sub" -> "Subtitle Track"
+            "json", "xml", "yaml", "yml", "sql", "sqlite", "db" -> "Structured Data"
+            "ttf", "otf", "woff2" -> "Font File"
+            "torrent" -> "BitTorrent Metadata"
             "jpg", "jpeg" -> "JPEG Image"
             "png" -> "PNG Image"
             "webp" -> "WebP Image"
             "avif" -> "AVIF Image"
             "gif" -> "GIF Animation"
             "heic", "heif" -> "HEIF Image"
+            "svg" -> "SVG Vector"
             else -> when {
                 mime.startsWith("video/") -> "${mime.substringAfter('/').uppercase()} Video"
                 mime.startsWith("audio/") -> "${mime.substringAfter('/').uppercase()} Audio"
@@ -377,7 +385,11 @@ data class ProbeResult(
     val videoCodec: String = "",
     val audioCodec: String = "",
     val resolutionLabel: String = "",
-    val durationSeconds: Double = -1.0
+    val durationSeconds: Double = -1.0,
+    val bitrateLabel: String = "",
+    val qualityBadge: String = "",
+    val containerFormat: String = "",
+    val isHdr: Boolean = false
 ) {
     val isAdaptiveStream: Boolean get() = isHlsStream || isDashStream
     val codecSummary: String

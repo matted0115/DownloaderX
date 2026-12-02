@@ -704,6 +704,11 @@ fun BrowserScreen(
         }
     }
 
+    LaunchedEffect(ephemeralMode, webViewRef) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        wv.settings.cacheMode = if (ephemeralMode) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+    }
+
     BackHandler(enabled = customVideoView != null || findBarVisible || popupVisible || canGoBack || currentUrl.isNotBlank()) {
         if (customVideoView != null) {
             exitFullscreenVideo()
@@ -740,9 +745,11 @@ fun BrowserScreen(
             webViewRef?.let { wv ->
                 runCatching {
                     wv.stopLoading()
-                    wv.clearCache(true)
-                    wv.clearHistory()
-                    wv.clearFormData()
+                    if (latestEphemeralMode) {
+                        wv.clearCache(true)
+                        wv.clearHistory()
+                        wv.clearFormData()
+                    }
                     wv.removeJavascriptInterface("DownloaderXBridge")
                     wv.destroy()
                 }
@@ -1197,7 +1204,7 @@ fun BrowserScreen(
                             settings.apply {
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
-                                cacheMode = WebSettings.LOAD_NO_CACHE
+                                cacheMode = if (latestEphemeralMode) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
                                 setGeolocationEnabled(false)
                                 javaScriptCanOpenWindowsAutomatically = true
                                 setSupportMultipleWindows(true)
@@ -1266,6 +1273,21 @@ fun BrowserScreen(
                                         post { handleBlobOrDataDownload(view, reqUrl, null, null) }
                                         return true
                                     }
+                                    if (CategoryClassifier.isLiveStreamProtocolUrl(reqUrl)) {
+                                        post {
+                                            handleCapturedHttpDownload(
+                                                sourceWebView = view,
+                                                url = reqUrl,
+                                                userAgent = view?.settings?.userAgentString,
+                                                contentDisposition = null,
+                                                mimeType = "video/mp2t",
+                                                contentLength = -1L,
+                                                refererOverride = currentUrl,
+                                                isPopup = false
+                                            )
+                                        }
+                                        return true
+                                    }
                                     return scheme != "http" && scheme != "https"
                                 }
 
@@ -1322,7 +1344,9 @@ fun BrowserScreen(
                                     if (!url.isNullOrBlank() && (url.startsWith("http://", true) || url.startsWith("https://", true))) {
                                         onRecordHistory(url, resolvedTitle)
                                     }
-                                    runCatching { view?.clearCache(true) }
+                                    if (latestEphemeralMode) {
+                                        runCatching { view?.clearCache(true) }
+                                    }
                                     view?.evaluateJavascript(
                                         WebDownloadSniffer.buildPageCaptureScript(bridgeToken, triggerDomScan = true),
                                         null
@@ -1395,7 +1419,7 @@ fun BrowserScreen(
                                         settings.apply {
                                             javaScriptEnabled = true
                                             domStorageEnabled = true
-                                            cacheMode = WebSettings.LOAD_NO_CACHE
+                                            cacheMode = if (latestEphemeralMode) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
                                             setGeolocationEnabled(false)
                                             javaScriptCanOpenWindowsAutomatically = true
                                             loadWithOverviewMode = true
@@ -1434,6 +1458,21 @@ fun BrowserScreen(
                                                     post {
                                                         handleBlobOrDataDownload(popup, popupUrl, null, null)
                                                         closeActivePopup()
+                                                    }
+                                                    return true
+                                                }
+                                                if (CategoryClassifier.isLiveStreamProtocolUrl(popupUrl)) {
+                                                    post {
+                                                        handleCapturedHttpDownload(
+                                                            sourceWebView = popup,
+                                                            url = popupUrl,
+                                                            userAgent = settings.userAgentString,
+                                                            contentDisposition = null,
+                                                            mimeType = "video/mp2t",
+                                                            contentLength = -1L,
+                                                            refererOverride = popupUrlDisplay.ifBlank { currentUrl },
+                                                            isPopup = true
+                                                        )
                                                     }
                                                     return true
                                                 }
@@ -1476,7 +1515,9 @@ fun BrowserScreen(
                                                 if (!url.isNullOrBlank()) {
                                                     post { popupUrlDisplay = url }
                                                 }
-                                                runCatching { popup?.clearCache(true) }
+                                                if (latestEphemeralMode) {
+                                                    runCatching { popup?.clearCache(true) }
+                                                }
                                                 popup?.evaluateJavascript(
                                                     WebDownloadSniffer.buildPageCaptureScript(bridgeToken, triggerDomScan = true),
                                                     null
@@ -1515,9 +1556,11 @@ fun BrowserScreen(
                     onRelease = { wv ->
                         runCatching {
                             wv.stopLoading()
-                            wv.clearCache(true)
-                            wv.clearHistory()
-                            wv.clearFormData()
+                            if (latestEphemeralMode) {
+                                wv.clearCache(true)
+                                wv.clearHistory()
+                                wv.clearFormData()
+                            }
                             wv.removeJavascriptInterface("DownloaderXBridge")
                             wv.destroy()
                         }

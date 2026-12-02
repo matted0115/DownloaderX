@@ -196,6 +196,7 @@ class DashDownloader(
     }
 
     suspend fun downloadDashStream(
+        taskId: Long = 0L,
         mpdUrl: String,
         outputFile: File,
         selection: StreamSelectionSpec?,
@@ -247,7 +248,8 @@ class DashDownloader(
             throw IllegalStateException("No playable video or audio streams found in DASH manifest")
         }
 
-        val tempDir = File(outputFile.parentFile, ".dash_${System.currentTimeMillis()}").apply { mkdirs() }
+        val dirName = if (taskId > 0L) ".dash_task_$taskId" else ".dash_${System.currentTimeMillis()}"
+        val tempDir = File(outputFile.parentFile, dirName).apply { mkdirs() }
         val totalDownloaded = AtomicLong(0L)
         val retries = if (autoRetry) 5 else 1
         val totalWorkers = maxParallelWorkers.coerceIn(4, 24)
@@ -257,6 +259,7 @@ class DashDownloader(
         val initialEstTotal = (estVideoBytes + estAudioBytes).takeIf { it > 0L } ?: -1L
         if (initialEstTotal > 0L) onProgressEstimate(0L, initialEstTotal)
 
+        var completed = false
         try {
             val videoOutFile = File(tempDir, "video_track.bin")
             val audioOutFile = File(tempDir, "audio_track.bin")
@@ -268,44 +271,66 @@ class DashDownloader(
 
                 val vJob = chosenVideo?.let { rep ->
                     async(Dispatchers.IO) {
-                        downloadRepresentation(
-                            rep = rep,
-                            destFile = videoOutFile,
-                            userAgent = userAgent,
-                            referer = referer,
-                            cookieHeader = cookieHeader,
-                            workers = videoWorkers,
-                            retries = retries,
-                            registerCall = registerCall,
-                            unregisterCall = unregisterCall,
-                            onBytesDelta = { delta ->
-                                val nowBytes = totalDownloaded.addAndGet(delta)
-                                onBytesDelta(delta)
-                                val est = if (initialEstTotal > 0L) maxOf(initialEstTotal, nowBytes) else -1L
-                                onProgressEstimate(nowBytes, est)
-                            }
-                        )
+                        if (videoOutFile.exists() && videoOutFile.length() > 0L) {
+                            val nowBytes = totalDownloaded.addAndGet(videoOutFile.length())
+                            val est = if (initialEstTotal > 0L) maxOf(initialEstTotal, nowBytes) else -1L
+                            onProgressEstimate(nowBytes, est)
+                        } else {
+                            downloadRepresentation(
+                                rep = rep,
+                                destFile = videoOutFile,
+                                userAgent = userAgent,
+                                referer = referer,
+                                cookieHeader = cookieHeader,
+                                workers = videoWorkers,
+                                retries = retries,
+                                registerCall = registerCall,
+                                unregisterCall = unregisterCall,
+                                onBytesDelta = { delta ->
+                                    val nowBytes = totalDownloaded.addAndGet(delta)
+                                    onBytesDelta(delta)
+                                    val est = if (initialEstTotal > 0L) maxOf(initialEstTotal, nowBytes) else -1L
+                                    onProgressEstimate(nowBytes, est)
+                                },
+                                onCachedBytesRecovered = { cached ->
+                                    val nowBytes = totalDownloaded.addAndGet(cached)
+                                    val est = if (initialEstTotal > 0L) maxOf(initialEstTotal, nowBytes) else -1L
+                                    onProgressEstimate(nowBytes, est)
+                                }
+                            )
+                        }
                     }
                 }
                 val aJob = chosenAudio?.let { rep ->
                     async(Dispatchers.IO) {
-                        downloadRepresentation(
-                            rep = rep,
-                            destFile = audioOutFile,
-                            userAgent = userAgent,
-                            referer = referer,
-                            cookieHeader = cookieHeader,
-                            workers = audioWorkers,
-                            retries = retries,
-                            registerCall = registerCall,
-                            unregisterCall = unregisterCall,
-                            onBytesDelta = { delta ->
-                                val nowBytes = totalDownloaded.addAndGet(delta)
-                                onBytesDelta(delta)
-                                val est = if (initialEstTotal > 0L) maxOf(initialEstTotal, nowBytes) else -1L
-                                onProgressEstimate(nowBytes, est)
-                            }
-                        )
+                        if (audioOutFile.exists() && audioOutFile.length() > 0L) {
+                            val nowBytes = totalDownloaded.addAndGet(audioOutFile.length())
+                            val est = if (initialEstTotal > 0L) maxOf(initialEstTotal, nowBytes) else -1L
+                            onProgressEstimate(nowBytes, est)
+                        } else {
+                            downloadRepresentation(
+                                rep = rep,
+                                destFile = audioOutFile,
+                                userAgent = userAgent,
+                                referer = referer,
+                                cookieHeader = cookieHeader,
+                                workers = audioWorkers,
+                                retries = retries,
+                                registerCall = registerCall,
+                                unregisterCall = unregisterCall,
+                                onBytesDelta = { delta ->
+                                    val nowBytes = totalDownloaded.addAndGet(delta)
+                                    onBytesDelta(delta)
+                                    val est = if (initialEstTotal > 0L) maxOf(initialEstTotal, nowBytes) else -1L
+                                    onProgressEstimate(nowBytes, est)
+                                },
+                                onCachedBytesRecovered = { cached ->
+                                    val nowBytes = totalDownloaded.addAndGet(cached)
+                                    val est = if (initialEstTotal > 0L) maxOf(initialEstTotal, nowBytes) else -1L
+                                    onProgressEstimate(nowBytes, est)
+                                }
+                            )
+                        }
                     }
                 }
                 vJob?.await()
@@ -323,28 +348,35 @@ class DashDownloader(
                         videoFile = videoOutFile,
                         audioFile = audioOutFile,
                         outputFile = outputFile,
-                        outputContainer = container
+                        outputContainer = container,
+                        taskId = taskId
                     )
                 }
                 chosenVideo != null -> {
                     muxer.remuxToContainer(
                         inputFile = videoOutFile,
                         outputFile = outputFile,
-                        outputContainer = container
+                        outputContainer = container,
+                        taskId = taskId
                     )
                 }
                 else -> {
                     muxer.extractAudio(
                         inputFile = audioOutFile,
                         outputFile = outputFile,
-                        outputFormat = container
+                        outputFormat = container,
+                        taskId = taskId
                     )
                 }
             }
             onProgressEstimate(finalBytes, finalBytes)
+            completed = true
             finalBytes
         } finally {
-            tempDir.deleteRecursively()
+            // Preserve resumable cached segments across pauses/drops when taskId > 0
+            if (completed || taskId <= 0L) {
+                tempDir.deleteRecursively()
+            }
         }
     }
 
@@ -358,24 +390,36 @@ class DashDownloader(
         retries: Int,
         registerCall: (Call) -> Unit,
         unregisterCall: (Call) -> Unit,
-        onBytesDelta: (Long) -> Unit
+        onBytesDelta: (Long) -> Unit,
+        onCachedBytesRecovered: (Long) -> Unit = {}
     ) {
         val (initUrl, segmentJobs) = buildSegmentPlan(rep)
 
         // Single-file BaseURL DASH (e.g., SegmentBase) -> high-speed parallel HTTP Byte-Range chunks!
         if (rep.isSingleFileBaseUrl && segmentJobs.size == 1 && initUrl.isBlank()) {
-            downloadSingleFileParallel(
-                url = segmentJobs.first().url,
-                destFile = destFile,
-                userAgent = userAgent,
-                referer = referer,
-                cookieHeader = cookieHeader,
-                workers = workers,
-                retries = retries,
-                registerCall = registerCall,
-                unregisterCall = unregisterCall,
-                onBytesDelta = onBytesDelta
-            )
+            val tmpDest = File(destFile.parentFile, "${destFile.name}.downloading")
+            try {
+                downloadSingleFileParallel(
+                    url = segmentJobs.first().url,
+                    destFile = tmpDest,
+                    userAgent = userAgent,
+                    referer = referer,
+                    cookieHeader = cookieHeader,
+                    workers = workers,
+                    retries = retries,
+                    registerCall = registerCall,
+                    unregisterCall = unregisterCall,
+                    onBytesDelta = onBytesDelta
+                )
+                if (destFile.exists()) destFile.delete()
+                if (!tmpDest.renameTo(destFile)) {
+                    tmpDest.copyTo(destFile, overwrite = true)
+                    tmpDest.delete()
+                }
+            } catch (t: Throwable) {
+                runCatching { tmpDest.delete() }
+                throw t
+            }
             return
         }
 
@@ -383,44 +427,83 @@ class DashDownloader(
             throw IllegalStateException("DASH representation '${rep.id}' has no downloadable segments")
         }
 
-        val trackDir = File(destFile.parentFile, "rep_${rep.id.replace(Regex("[^a-zA-Z0-9_-]"), "_")}_${System.nanoTime()}").apply { mkdirs() }
-        try {
-            val initFile = if (initUrl.isNotBlank()) {
-                val f = File(trackDir, "init.seg")
-                streamSegmentToFile(initUrl, -1L, -1L, f, userAgent, referer, cookieHeader, retries, registerCall, unregisterCall, onBytesDelta)
-                f
-            } else null
+        val safeRepId = rep.id.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "track" }
+        val trackDir = File(destFile.parentFile, "rep_${rep.contentType}_$safeRepId").apply { mkdirs() }
+        val initFile = if (initUrl.isNotBlank()) {
+            val f = File(trackDir, "init.seg")
+            if (f.exists() && f.length() > 0L) {
+                onCachedBytesRecovered(f.length())
+            } else {
+                val tmp = File(trackDir, "init.seg.tmp")
+                try {
+                    streamSegmentToFile(initUrl, -1L, -1L, tmp, userAgent, referer, cookieHeader, retries, registerCall, unregisterCall, onBytesDelta)
+                    if (!tmp.renameTo(f)) {
+                        tmp.copyTo(f, overwrite = true)
+                        tmp.delete()
+                    }
+                } catch (t: Throwable) {
+                    runCatching { tmp.delete() }
+                    throw t
+                }
+            }
+            f
+        } else null
 
-            val workerCount = workers.coerceIn(2, 24).coerceAtMost(segmentJobs.size)
-            val channel = Channel<DashSegmentJob>(Channel.UNLIMITED)
-            segmentJobs.forEach { channel.trySend(it) }
-            channel.close()
+        val channel = Channel<DashSegmentJob>(Channel.UNLIMITED)
+        var pendingCount = 0
+        var recoveredBytes = 0L
+        for (job in segmentJobs) {
+            val segFile = File(trackDir, "s_${job.index.toString().padStart(6, '0')}.seg")
+            if (segFile.exists() && segFile.length() > 0L) {
+                recoveredBytes += segFile.length()
+            } else {
+                channel.trySend(job)
+                pendingCount++
+            }
+        }
+        channel.close()
+        if (recoveredBytes > 0L) onCachedBytesRecovered(recoveredBytes)
 
+        if (pendingCount > 0) {
+            val workerCount = workers.coerceIn(2, 24).coerceAtMost(pendingCount)
             coroutineScope {
                 (0 until workerCount).map {
                     async(Dispatchers.IO) {
                         for (job in channel) {
                             coroutineContext.ensureActive()
                             val segFile = File(trackDir, "s_${job.index.toString().padStart(6, '0')}.seg")
-                            streamSegmentToFile(
-                                url = job.url,
-                                rangeStart = job.rangeStart,
-                                rangeEnd = job.rangeEnd,
-                                destFile = segFile,
-                                userAgent = userAgent,
-                                referer = referer,
-                                cookieHeader = cookieHeader,
-                                retries = retries,
-                                registerCall = registerCall,
-                                unregisterCall = unregisterCall,
-                                onBytesDelta = onBytesDelta
-                            )
+                            val tmpFile = File(trackDir, "s_${job.index.toString().padStart(6, '0')}.seg.tmp")
+                            try {
+                                streamSegmentToFile(
+                                    url = job.url,
+                                    rangeStart = job.rangeStart,
+                                    rangeEnd = job.rangeEnd,
+                                    destFile = tmpFile,
+                                    userAgent = userAgent,
+                                    referer = referer,
+                                    cookieHeader = cookieHeader,
+                                    retries = retries,
+                                    registerCall = registerCall,
+                                    unregisterCall = unregisterCall,
+                                    onBytesDelta = onBytesDelta
+                                )
+                                if (!tmpFile.renameTo(segFile)) {
+                                    tmpFile.copyTo(segFile, overwrite = true)
+                                    tmpFile.delete()
+                                }
+                            } catch (t: Throwable) {
+                                runCatching { tmpFile.delete() }
+                                throw t
+                            }
                         }
                     }
                 }.awaitAll()
             }
+        }
 
-            FileOutputStream(destFile).use { out ->
+        val assembling = File(destFile.parentFile, "${destFile.name}.assembling")
+        try {
+            FileOutputStream(assembling).use { out ->
                 val buf = ByteArray(256 * 1024)
                 if (initFile != null && initFile.exists()) {
                     copyFileToStream(initFile, out, buf)
@@ -430,11 +513,17 @@ class DashDownloader(
                     val segFile = File(trackDir, "s_${i.toString().padStart(6, '0')}.seg")
                     if (!segFile.exists()) throw IllegalStateException("Missing DASH segment #$i")
                     copyFileToStream(segFile, out, buf)
-                    segFile.delete()
                 }
             }
-        } finally {
+            if (destFile.exists()) destFile.delete()
+            if (!assembling.renameTo(destFile)) {
+                assembling.copyTo(destFile, overwrite = true)
+                assembling.delete()
+            }
             trackDir.deleteRecursively()
+        } catch (t: Throwable) {
+            runCatching { assembling.delete() }
+            throw t
         }
     }
 

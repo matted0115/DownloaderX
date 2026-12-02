@@ -48,6 +48,20 @@ class StorageHelper(private val context: Context) {
 
     fun partFileFor(savePath: String): File = File("$savePath.veloxpart")
 
+    fun streamCacheDirsForTask(taskId: Long): List<File> {
+        val dir = getDownloadsDirectory()
+        return listOf(
+            File(dir, ".hls_task_$taskId"),
+            File(dir, ".dash_task_$taskId")
+        )
+    }
+
+    fun deleteStreamCachesForTask(taskId: Long) {
+        streamCacheDirsForTask(taskId).forEach { cacheDir ->
+            if (cacheDir.exists()) runCatching { cacheDir.deleteRecursively() }
+        }
+    }
+
     fun confinedTargetFile(fileName: String): File {
         val dir = getDownloadsDirectory()
         val safeName = UrlParser.sanitizeFileName(fileName)
@@ -194,7 +208,8 @@ class StorageHelper(private val context: Context) {
     fun purgeOrphanedPrivateFiles(
         retainedCanonicalPaths: Set<String>,
         activePartCanonicalPaths: Set<String>,
-        hasActiveDownloads: Boolean
+        hasActiveDownloads: Boolean,
+        retainedStreamCacheCanonicalPaths: Set<String> = emptySet()
     ): Pair<Int, Long> {
         var deletedCount = 0
         var reclaimedBytes = 0L
@@ -211,6 +226,7 @@ class StorageHelper(private val context: Context) {
             dir.listFiles()?.forEach { file ->
                 val canon = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
                 val isPart = file.name.endsWith(".veloxpart")
+                val isResumableStreamCache = file.name.startsWith(".hls_task_") || file.name.startsWith(".dash_task_")
                 val isStreamTmp = file.name.startsWith(".hls_") ||
                     file.name.startsWith(".dash_") ||
                     file.name.startsWith(".audio_") ||
@@ -218,6 +234,7 @@ class StorageHelper(private val context: Context) {
 
                 val shouldDelete = when {
                     isPart -> canon !in activePartCanonicalPaths
+                    isResumableStreamCache -> canon !in retainedStreamCacheCanonicalPaths
                     isStreamTmp -> !hasActiveDownloads
                     else -> canon !in retainedCanonicalPaths && canon !in activePartCanonicalPaths
                 }

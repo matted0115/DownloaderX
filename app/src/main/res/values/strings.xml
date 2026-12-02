@@ -101,7 +101,7 @@
     <string name="settings_default_segments">Connections per File</string>
     <string name="settings_max_concurrent">Concurrent Downloads</string>
     <string name="settings_work_stealing">Continuous Tail Work-Stealing</string>
-    <string name="settings_work_stealing_desc">Finished threads split remaining chunks down to 48 KB to hold peak speed until 100%</string>
+    <string name="settings_work_stealing_desc">Finished threads split remaining chunks down to 64 KB to hold peak speed until 100%</string>
     <string name="settings_buffer_size">Coalesced Disk Buffer</string>
     <string name="settings_wifi_only">Wi-Fi Only</string>
     <string name="settings_wifi_only_desc">Pause automatically on cellular and resume when Wi-Fi returns</string>

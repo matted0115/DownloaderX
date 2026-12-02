@@ -49,11 +49,14 @@ import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import java.io.File
 import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -87,6 +90,20 @@ class VeloxDownloadEngine(
     private val muxer = MediaMuxerEngine()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
+    private val dnsHealthEventListenerFactory = EventListener.Factory {
+        object : EventListener() {
+            override fun connectFailed(
+                call: Call,
+                inetSocketAddress: InetSocketAddress,
+                proxy: Proxy,
+                protocol: Protocol?,
+                ioe: IOException
+            ) {
+                fastDns.reportFailedAddress(call.request().url.host, inetSocketAddress.address)
+            }
+        }
+    }
+
     /** Standard HTTP/2 + HTTP/1.1 client for probing, redirects, single-stream, and HLS. */
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .dispatcher(
@@ -96,6 +113,7 @@ class VeloxDownloadEngine(
             }
         )
         .dns(fastDns)
+        .eventListenerFactory(dnsHealthEventListenerFactory)
         .socketFactory(socketFactory)
         .connectionPool(ConnectionPool(32, 4, TimeUnit.MINUTES))
         .connectTimeout(18, TimeUnit.SECONDS)
@@ -120,6 +138,7 @@ class VeloxDownloadEngine(
             }
         )
         .dns(fastDns)
+        .eventListenerFactory(dnsHealthEventListenerFactory)
         .socketFactory(socketFactory)
         .connectionPool(ConnectionPool(64, 5, TimeUnit.MINUTES))
         .connectTimeout(16, TimeUnit.SECONDS)
@@ -174,7 +193,6 @@ class VeloxDownloadEngine(
     private var currentSettings: VeloxSettings = VeloxSettings()
     private var telemetryJob: Job? = null
     private val appInForeground = AtomicBoolean(true)
-    private val foregroundServiceActive = AtomicBoolean(false)
 
     fun hasActiveTasks(): Boolean = activeHandles.isNotEmpty()
 
@@ -524,6 +542,10 @@ class VeloxDownloadEngine(
             var audioCodec = headerACodec
             var resolutionLabel = ""
             var durationSec = -1.0
+            var bitrateLabel = ""
+            var qualityBadge = ""
+            var containerFormat = suggestedName.substringAfterLast('.', "").uppercase()
+            var isHdr = false
 
             if (!isHtml && !isHls && !isDash && MediaInspector.isProbeableMedia(suggestedName, cleanMime)) {
                 val mediaInfo = MediaInspector.inspectRemoteMedia(
@@ -531,12 +553,25 @@ class VeloxDownloadEngine(
                     userAgent = userAgent,
                     referer = referer,
                     cookieHeader = cookieHeader,
-                    timeoutMs = 3_000L
+                    timeoutMs = 4_000L
                 )
                 if (mediaInfo.videoCodec.isNotBlank()) videoCodec = mediaInfo.videoCodec
                 if (mediaInfo.audioCodec.isNotBlank()) audioCodec = mediaInfo.audioCodec
                 if (mediaInfo.resolutionLabel.isNotBlank()) resolutionLabel = mediaInfo.resolutionLabel
                 if (mediaInfo.durationSeconds > 0.0) durationSec = mediaInfo.durationSeconds
+                if (mediaInfo.bitrateLabel.isNotBlank()) bitrateLabel = mediaInfo.bitrateLabel
+                if (mediaInfo.qualityBadge.isNotBlank()) qualityBadge = mediaInfo.qualityBadge
+                if (mediaInfo.containerFormat.isNotBlank()) containerFormat = mediaInfo.containerFormat
+                isHdr = mediaInfo.isHdr
+            }
+
+            if (bitrateLabel.isBlank() && contentLength > 0L && durationSec > 0.5) {
+                val estBps = ((contentLength.toDouble() * 8.0) / durationSec).toLong()
+                bitrateLabel = when {
+                    estBps >= 1_000_000L -> String.format(java.util.Locale.US, "%.1f Mbps", estBps / 1_000_000.0)
+                    estBps >= 1_000L -> "${estBps / 1_000L} kbps"
+                    else -> ""
+                }
             }
 
             val fileTypeLabel = when {
@@ -570,7 +605,11 @@ class VeloxDownloadEngine(
                 videoCodec = videoCodec,
                 audioCodec = audioCodec,
                 resolutionLabel = resolutionLabel,
-                durationSeconds = durationSec
+                durationSeconds = durationSec,
+                bitrateLabel = bitrateLabel,
+                qualityBadge = qualityBadge,
+                containerFormat = containerFormat,
+                isHdr = isHdr
             )
             if (probeCache.size > 120) probeCache.clear()
             probeCache[cacheKey] = now to result
@@ -1344,7 +1383,7 @@ class VeloxDownloadEngine(
         val currentStatus = dao.getTaskById(taskId)?.status
         val handle = activeHandles.remove(taskId)
         handle?.abortNow()
-        if (currentStatus == DownloadStatus.MUXING) muxer.cancelAllActive()
+        if (currentStatus == DownloadStatus.MUXING) muxer.cancelTask(taskId)
         speedTracker.clearTask(taskId)
         dao.updateTaskStatus(taskId, DownloadStatus.PAUSED, "")
         scheduleQueuedTasks()
@@ -1368,7 +1407,9 @@ class VeloxDownloadEngine(
     suspend fun retryTask(taskId: Long) {
         val task = dao.getTaskById(taskId) ?: return
         pauseTask(taskId)
+        probeCache.keys.removeIf { it.startsWith("${task.url}|") || it.startsWith("${task.finalUrl}|") }
         storage.partFileFor(task.savePath).delete()
+        storage.deleteStreamCachesForTask(taskId)
         dao.deleteSegmentsForTask(taskId)
         dao.updateTask(
             task.copy(
@@ -1388,7 +1429,12 @@ class VeloxDownloadEngine(
         runCatching {
             val clean = UrlParser.extractFirstUrl(newUrl)
                 ?: throw IllegalArgumentException("Enter a valid HTTP or HTTPS link")
+            val oldTask = dao.getTaskById(taskId)
             pauseTask(taskId)
+            if (oldTask != null) {
+                probeCache.keys.removeIf { it.startsWith("${oldTask.url}|") || it.startsWith("${oldTask.finalUrl}|") }
+            }
+            probeCache.keys.removeIf { it.startsWith("$clean|") }
             dao.updateTaskUrl(taskId, clean)
             resumeTask(taskId)
         }
@@ -1439,8 +1485,9 @@ class VeloxDownloadEngine(
         val task = dao.getTaskById(taskId)
         val handle = activeHandles.remove(taskId)
         handle?.abortNow()
-        if (task?.status == DownloadStatus.MUXING) muxer.cancelAllActive()
+        if (task?.status == DownloadStatus.MUXING) muxer.cancelTask(taskId)
         speedTracker.clearTask(taskId)
+        storage.deleteStreamCachesForTask(taskId)
         if (task != null) {
             if (task.savePath.isNotBlank()) {
                 storage.partFileFor(task.savePath).delete()
@@ -1463,7 +1510,9 @@ class VeloxDownloadEngine(
         for (id in taskIds) {
             val handle = activeHandles.remove(id)
             handle?.abortNow()
+            muxer.cancelTask(id)
             speedTracker.clearTask(id)
+            storage.deleteStreamCachesForTask(id)
             val task = dao.getTaskById(id)
             if (task != null) {
                 if (task.savePath.isNotBlank()) {
@@ -1532,9 +1581,15 @@ class VeloxDownloadEngine(
         val allTasks = dao.getAllTasksSnapshot()
         val retainedPaths = HashSet<String>()
         val activePartPaths = HashSet<String>()
+        val retainedStreamCaches = HashSet<String>()
 
         for (task in allTasks) {
             val isActiveOrIncomplete = task.status != DownloadStatus.COMPLETED
+            if (isActiveOrIncomplete) {
+                storage.streamCacheDirsForTask(task.id).forEach { dir ->
+                    runCatching { dir.canonicalPath }.getOrNull()?.let { retainedStreamCaches.add(it) }
+                }
+            }
             if (isActiveOrIncomplete && task.savePath.isNotBlank()) {
                 runCatching { File(task.savePath).canonicalPath }.getOrNull()?.let { retainedPaths.add(it) }
                 runCatching { storage.partFileFor(task.savePath).canonicalPath }.getOrNull()?.let { activePartPaths.add(it) }
@@ -1560,7 +1615,8 @@ class VeloxDownloadEngine(
         val (orphanCount, orphanBytes) = storage.purgeOrphanedPrivateFiles(
             retainedCanonicalPaths = retainedPaths,
             activePartCanonicalPaths = activePartPaths,
-            hasActiveDownloads = activeHandles.isNotEmpty()
+            hasActiveDownloads = activeHandles.isNotEmpty(),
+            retainedStreamCacheCanonicalPaths = retainedStreamCaches
         )
         totalDeletedFiles += orphanCount
         totalReclaimed += orphanBytes
@@ -1798,6 +1854,7 @@ class VeloxDownloadEngine(
             )
         } else if (task.isDashStream || CategoryClassifier.isDashUrlOrMime(task.finalUrl, task.mimeType)) {
             dashDownloader.downloadDashStream(
+                taskId = taskId,
                 mpdUrl = task.finalUrl,
                 outputFile = partFile,
                 selection = selection,
@@ -1819,6 +1876,7 @@ class VeloxDownloadEngine(
             )
         } else if (task.isHlsStream || CategoryClassifier.isHlsUrlOrMime(task.finalUrl, task.mimeType)) {
             hlsDownloader.downloadHlsStream(
+                taskId = taskId,
                 playlistUrl = task.finalUrl,
                 outputFile = partFile,
                 selection = selection,
@@ -1879,7 +1937,7 @@ class VeloxDownloadEngine(
                 dao.updateTaskStatus(taskId, DownloadStatus.MUXING, "")
                 val extractedTemp = File(finalFile.parentFile, ".audio_${System.currentTimeMillis()}.${selection.outputContainer.ifBlank { "m4a" }}")
                 try {
-                    muxer.extractAudio(partFile, extractedTemp, selection.outputContainer.ifBlank { "m4a" })
+                    muxer.extractAudio(partFile, extractedTemp, selection.outputContainer.ifBlank { "m4a" }, taskId = taskId)
                     partFile.delete()
                     if (!extractedTemp.renameTo(partFile)) {
                         extractedTemp.copyTo(partFile, overwrite = true)
@@ -1899,6 +1957,22 @@ class VeloxDownloadEngine(
         }
 
         val finalSize = finalFile.length()
+        if (finalSize <= 0L && task.totalBytes != 0L) {
+            runCatching { finalFile.delete() }
+            throw IllegalStateException("Server returned an empty file (0 B)")
+        }
+
+        // Automatic SHA-256 verification when an expected checksum was supplied
+        if (task.expectedChecksum.isNotBlank()) {
+            val expectedClean = task.expectedChecksum.trim().lowercase()
+            val computed = storage.computeSha256(finalFile.absolutePath, "")
+            dao.updateComputedSha256(taskId, computed)
+            if (computed != expectedClean) {
+                runCatching { finalFile.delete() }
+                throw IllegalStateException("SHA-256 checksum mismatch (got ${computed.take(12)}…)")
+            }
+        }
+
         val resolvedMime = storage.resolveCleanMimeType(task.fileName, task.mimeType)
         val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
             privateFile = finalFile,
@@ -1984,13 +2058,9 @@ class VeloxDownloadEngine(
 
     private fun syncForegroundService(activeCount: Int) {
         if (activeCount > 0) {
-            if (foregroundServiceActive.compareAndSet(false, true)) {
-                VeloxDownloadService.start(context)
-            }
+            VeloxDownloadService.start(context)
         } else {
-            if (foregroundServiceActive.compareAndSet(true, false)) {
-                VeloxDownloadService.stop(context)
-            }
+            VeloxDownloadService.stop(context)
         }
     }
 

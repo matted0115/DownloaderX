@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: "Release version name (e.g. 3.0.1). Leave empty to auto-generate."
+        description: "Release version name (e.g. 4.0.1). Leave empty to auto-generate."
         required: false
         default: ""
 
@@ -91,15 +91,15 @@ jobs:
         env:
           INPUT_VERSION_NAME: ${{ github.event.inputs.version_name }}
         run: |
-          # Base 300 + github.run_number guarantees every build has a strictly higher versionCode
-          # than any previous release so Android updates in-place without uninstalling.
-          VERSION_CODE=$((300 + GITHUB_RUN_NUMBER))
+          # Base 400 + github.run_number guarantees every build has a strictly higher versionCode
+          # than any previous 3.x or local build so Android updates in-place without uninstalling.
+          VERSION_CODE=$((400 + GITHUB_RUN_NUMBER))
           if [ -n "$INPUT_VERSION_NAME" ]; then
             VERSION_NAME="$INPUT_VERSION_NAME"
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION_NAME="${GITHUB_REF#refs/tags/v}"
           else
-            VERSION_NAME="3.0.${GITHUB_RUN_NUMBER}"
+            VERSION_NAME="4.0.${GITHUB_RUN_NUMBER}"
           fi
           echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
@@ -112,11 +112,15 @@ jobs:
             -PveloxVersionName=${{ steps.version.outputs.name }} \
             --no-daemon
 
-      - name: Prepare DownloaderX APK output
+      - name: Verify APK signature & prepare DownloaderX APK output
         id: apk
         shell: bash
         run: |
           SRC_APK="app/build/outputs/apk/release/app-release.apk"
+          APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/36.0.0/apksigner"
+          if [ -x "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$SRC_APK"
+          fi
           OUT_NAME="DownloaderX.apk"
           cp "$SRC_APK" "$OUT_NAME"
           echo "path=${OUT_NAME}" >> "$GITHUB_OUTPUT"

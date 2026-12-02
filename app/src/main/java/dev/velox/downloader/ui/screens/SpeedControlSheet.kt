@@ -25,6 +25,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -32,12 +33,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.velox.downloader.R
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.ui.VeloxUiState
 import dev.velox.downloader.ui.components.FormatUtils
 import dev.velox.downloader.ui.components.SpeedSparklineChart
 import dev.velox.downloader.ui.theme.VeloxColors
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToLong
 
 private val speedLimitPresetsKbps = listOf(
@@ -56,11 +59,12 @@ private val speedLimitPresetsKbps = listOf(
 @Composable
 fun SpeedControlSheet(
     uiState: VeloxUiState,
-    telemetry: EngineTelemetry,
+    telemetryFlow: StateFlow<EngineTelemetry>,
     onSetSpeedLimitKbps: (Long) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val telemetry by telemetryFlow.collectAsStateWithLifecycle()
     val limitKbps = uiState.settings.globalSpeedLimitKbps
 
     ModalBottomSheet(

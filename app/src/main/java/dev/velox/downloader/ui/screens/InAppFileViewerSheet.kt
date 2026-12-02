@@ -119,7 +119,7 @@ fun InAppFileViewerOverlay(
         ) {
             IconButton(
                 onClick = onDismiss,
-                modifier = Modifier.size(44.dp).testTag("in_app_viewer_close")
+                modifier = Modifier.size(48.dp).testTag("in_app_viewer_close")
             ) {
                 Icon(Icons.Rounded.Close, contentDescription = "Close viewer", tint = VeloxColors.TextPrimary)
             }
@@ -140,13 +140,13 @@ fun InAppFileViewerOverlay(
             }
             IconButton(
                 onClick = onOpenExternally,
-                modifier = Modifier.size(44.dp).testTag("in_app_viewer_external")
+                modifier = Modifier.size(48.dp).testTag("in_app_viewer_external")
             ) {
                 Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open with another app", tint = VeloxColors.CyanPrimary)
             }
             IconButton(
                 onClick = onShare,
-                modifier = Modifier.size(44.dp).testTag("in_app_viewer_share")
+                modifier = Modifier.size(48.dp).testTag("in_app_viewer_share")
             ) {
                 Icon(Icons.Rounded.Share, contentDescription = "Share file", tint = VeloxColors.TextPrimary)
             }
@@ -182,6 +182,15 @@ private fun NativePdfPreview(task: DownloadTaskEntity) {
     var scale by remember(task.id, pageIndex) { mutableFloatStateOf(1f) }
     var offset by remember(task.id, pageIndex) { mutableStateOf(Offset.Zero) }
 
+    DisposableEffect(task.id) {
+        onDispose {
+            renderedBitmap?.let { bmp ->
+                renderedBitmap = null
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+    }
+
     LaunchedEffect(task.id, pageIndex) {
         errorMsg = null
         val result = withContext(Dispatchers.IO) {
@@ -194,8 +203,16 @@ private fun NativePdfPreview(task: DownloadTaskEntity) {
                         if (count <= 0) error("PDF has no pages")
                         val safeIdx = pageIndex.coerceIn(0, count - 1)
                         renderer.openPage(safeIdx).use { page ->
-                            val targetW = (page.width * 2).coerceIn(720, 2048)
-                            val targetH = ((page.height.toFloat() / page.width.coerceAtLeast(1)) * targetW).toInt().coerceIn(720, 3200)
+                            val aspect = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                            var targetW = (page.width * 2).coerceIn(720, 1920)
+                            var targetH = (aspect * targetW).toInt().coerceIn(720, 2800)
+                            // Clamp total pixel count to prevent OOM on massive PDF pages
+                            val maxPixels = 1920L * 2560L
+                            if (targetW.toLong() * targetH.toLong() > maxPixels) {
+                                val factor = kotlin.math.sqrt(maxPixels.toDouble() / (targetW.toDouble() * targetH.toDouble()))
+                                targetW = (targetW * factor).toInt().coerceAtLeast(512)
+                                targetH = (targetH * factor).toInt().coerceAtLeast(512)
+                            }
                             val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
                             bmp.eraseColor(Color.WHITE)
                             page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -206,8 +223,12 @@ private fun NativePdfPreview(task: DownloadTaskEntity) {
             }
         }
         result.onSuccess { (count, bmp) ->
+            val old = renderedBitmap
             pageCount = count
             renderedBitmap = bmp
+            if (old != null && old !== bmp && !old.isRecycled) {
+                old.recycle()
+            }
         }.onFailure { err ->
             errorMsg = err.message ?: "Unable to render PDF"
         }
@@ -259,7 +280,7 @@ private fun NativePdfPreview(task: DownloadTaskEntity) {
                 IconButton(
                     onClick = { if (pageIndex > 0) pageIndex-- },
                     enabled = pageIndex > 0,
-                    modifier = Modifier.size(44.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         Icons.AutoMirrored.Rounded.ArrowBack,
@@ -275,7 +296,7 @@ private fun NativePdfPreview(task: DownloadTaskEntity) {
                 IconButton(
                     onClick = { if (pageIndex < pageCount - 1) pageIndex++ },
                     enabled = pageIndex < pageCount - 1,
-                    modifier = Modifier.size(44.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         Icons.AutoMirrored.Rounded.ArrowForward,
@@ -351,14 +372,16 @@ private fun NativeVideoPreview(task: DownloadTaskEntity) {
 @Composable
 private fun NativeAudioPreview(task: DownloadTaskEntity) {
     val context = LocalContext.current
-    var isPlaying by remember { mutableStateOf(false) }
-    var durationMs by remember { mutableIntStateOf(1) }
-    var positionMs by remember { mutableIntStateOf(0) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var isPrepared by remember(task.id) { mutableStateOf(false) }
+    var isPlaying by remember(task.id) { mutableStateOf(false) }
+    var durationMs by remember(task.id) { mutableIntStateOf(1) }
+    var positionMs by remember(task.id) { mutableIntStateOf(0) }
+    var errorMsg by remember(task.id) { mutableStateOf<String?>(null) }
 
     val player = remember(task.id) { MediaPlayer() }
 
     DisposableEffect(task.id) {
+        var released = false
         runCatching {
             val localFile = File(task.savePath)
             if (localFile.exists()) {
@@ -368,15 +391,32 @@ private fun NativeAudioPreview(task: DownloadTaskEntity) {
             } else {
                 error("Audio file not found")
             }
-            player.prepare()
-            durationMs = player.duration.coerceAtLeast(1)
-            player.start()
-            isPlaying = true
-            player.setOnCompletionListener { isPlaying = false }
+            player.setOnPreparedListener { mp ->
+                if (released) return@setOnPreparedListener
+                isPrepared = true
+                durationMs = mp.duration.coerceAtLeast(1)
+                mp.start()
+                isPlaying = true
+            }
+            player.setOnCompletionListener {
+                if (!released) {
+                    isPlaying = false
+                    positionMs = durationMs
+                }
+            }
+            player.setOnErrorListener { _, _, _ ->
+                if (!released) {
+                    isPlaying = false
+                    errorMsg = "Tap the external open icon above to play this audio codec"
+                }
+                true
+            }
+            player.prepareAsync()
         }.onFailure { err ->
             errorMsg = err.message ?: "Unable to play audio"
         }
         onDispose {
+            released = true
             runCatching {
                 if (player.isPlaying) player.stop()
                 player.release()
@@ -384,8 +424,8 @@ private fun NativeAudioPreview(task: DownloadTaskEntity) {
         }
     }
 
-    LaunchedEffect(isPlaying) {
-        while (isPlaying) {
+    LaunchedEffect(isPlaying, isPrepared) {
+        while (isPlaying && isPrepared) {
             positionMs = runCatching { player.currentPosition }.getOrDefault(positionMs)
             delay(250L)
         }
@@ -393,6 +433,11 @@ private fun NativeAudioPreview(task: DownloadTaskEntity) {
 
     if (errorMsg != null) {
         Text(errorMsg!!, color = VeloxColors.CoralError, modifier = Modifier.padding(24.dp))
+        return
+    }
+
+    if (!isPrepared) {
+        CircularProgressIndicator(color = VeloxColors.CyanPrimary)
         return
     }
 
@@ -472,6 +517,15 @@ private fun NativeImagePreview(task: DownloadTaskEntity) {
     var scale by remember(task.id) { mutableFloatStateOf(1f) }
     var offset by remember(task.id) { mutableStateOf(Offset.Zero) }
 
+    DisposableEffect(task.id) {
+        onDispose {
+            bitmap?.let { bmp ->
+                bitmap = null
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+    }
+
     LaunchedEffect(task.id) {
         val res = withContext(Dispatchers.IO) {
             runCatching {
@@ -488,7 +542,11 @@ private fun NativeImagePreview(task: DownloadTaskEntity) {
                 }
             }
         }
-        res.onSuccess { bitmap = it }.onFailure { errorMsg = it.message ?: "Unable to decode image" }
+        res.onSuccess { bmp ->
+            val old = bitmap
+            bitmap = bmp
+            if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+        }.onFailure { errorMsg = it.message ?: "Unable to decode image" }
     }
 
     Box(

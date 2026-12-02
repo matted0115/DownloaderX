@@ -72,6 +72,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.velox.downloader.R
 import dev.velox.downloader.data.model.CategoryClassifier
 import dev.velox.downloader.data.model.DownloadCategory
@@ -79,6 +80,7 @@ import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.TaskWithSegments
 import dev.velox.downloader.engine.ArchiveEngine
 import dev.velox.downloader.engine.ArchiveSummary
+import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.LiveSegmentSnapshot
 import dev.velox.downloader.engine.MediaCodecDetails
 import dev.velox.downloader.engine.TaskLiveMetrics
@@ -89,12 +91,15 @@ import dev.velox.downloader.ui.components.SegmentProgressStrip
 import dev.velox.downloader.ui.components.SpeedSparklineChart
 import dev.velox.downloader.ui.components.StatusPill
 import dev.velox.downloader.ui.theme.VeloxColors
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TaskDetailSheet(
     item: TaskWithSegments,
-    liveMetrics: TaskLiveMetrics?,
+    telemetryFlow: StateFlow<EngineTelemetry>,
     isHashing: Boolean,
     isExtractingAudio: Boolean,
     isRemuxing: Boolean,
@@ -158,6 +163,10 @@ fun TaskDetailSheet(
             }
         }
     }
+
+    val liveMetrics by remember(telemetryFlow, task.id) {
+        telemetryFlow.map { it.taskMetrics[task.id] }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = telemetryFlow.value.taskMetrics[task.id])
 
     val downloaded = liveMetrics?.downloadedBytes ?: task.downloadedBytes
     val total = liveMetrics?.totalBytes?.takeIf { it > 0L } ?: task.totalBytes
@@ -298,8 +307,23 @@ fun TaskDetailSheet(
                         InfoLine(label = "Codec", value = codecLine)
                     }
                     val resLine = localMediaDetails?.resolutionLabel.orEmpty()
-                    if (resLine.isNotBlank()) {
-                        InfoLine(label = "Resolution", value = resLine)
+                    val qualityBadge = localMediaDetails?.qualityBadge.orEmpty()
+                    if (resLine.isNotBlank() || qualityBadge.isNotBlank()) {
+                        InfoLine(
+                            label = "Quality",
+                            value = listOfNotNull(
+                                qualityBadge.takeIf { it.isNotBlank() },
+                                resLine.takeIf { it.isNotBlank() }
+                            ).joinToString(" • ")
+                        )
+                    }
+                    val bitrateLine = localMediaDetails?.bitrateLabel.orEmpty()
+                    if (bitrateLine.isNotBlank()) {
+                        InfoLine(label = "Bitrate", value = bitrateLine)
+                    }
+                    val containerLine = localMediaDetails?.containerFormat.orEmpty()
+                    if (containerLine.isNotBlank()) {
+                        InfoLine(label = "Container", value = containerLine)
                     }
                     InfoLine(label = "URL", value = task.url)
                     InfoLine(label = "MIME", value = task.mimeType)

@@ -6,19 +6,26 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * High-Speed Lossless Media Muxer Engine (FFmpeg + Android 15 Native MediaMuxer Fallback):
+ * - Always specifies explicit FFmpeg output muxer format (-f) so .veloxpart temp files never fail format detection
+ * - Tracks per-task FFmpeg session IDs so pausing/deleting one download never cancels unrelated tasks
  * - Combines separate DASH/HLS video + audio streams with zero re-encoding (-c copy -movflags +faststart)
- * - Remuxes raw MPEG-TS (.ts) and fragmented MP4 (.m4s) streams into clean, fully seekable MP4/MKV/WebM files
- * - Extracts audio tracks losslessly into M4A / Opus / MP3
- * - Always passes explicit argument arrays (never shell string interpolation) for safety
+ * - Remuxes raw MPEG-TS (.ts) and fragmented MP4 (.m4s) into clean, seekable MP4/MKV/WebM files
+ * - Extracts audio losslessly into M4A, FLAC, Opus, MP3, or WAV
  */
 class MediaMuxerEngine {
+
+    private val activeTaskSessions = ConcurrentHashMap<Long, Long>()
 
     /**
      * Combines separate video and audio files into a single high-quality container file.
@@ -28,18 +35,20 @@ class MediaMuxerEngine {
         videoFile: File,
         audioFile: File,
         outputFile: File,
-        outputContainer: String = "mp4"
+        outputContainer: String = "mp4",
+        taskId: Long = 0L
     ): Long = withContext(Dispatchers.IO) {
         require(videoFile.exists() && videoFile.length() > 0L) { "Video stream file is empty" }
         require(audioFile.exists() && audioFile.length() > 0L) { "Audio stream file is empty" }
         outputFile.parentFile?.mkdirs()
 
-        val ext = outputContainer.lowercase().removePrefix(".")
+        val ext = outputContainer.lowercase(Locale.US).removePrefix(".")
+        val muxerFmt = resolveFfmpegFormat(ext)
         val videoPath = videoFile.absolutePath
         val audioPath = audioFile.absolutePath
         val outPath = outputFile.absolutePath
 
-        // 1) Primary FFmpeg lossless stream-copy muxing
+        // 1) Primary FFmpeg lossless stream-copy muxing with explicit -f muxer
         val primaryArgs = when (ext) {
             "webm", "mkv" -> arrayOf(
                 "-y", "-hide_banner", "-loglevel", "error",
@@ -47,6 +56,8 @@ class MediaMuxerEngine {
                 "-i", audioPath,
                 "-map", "0:v:0", "-map", "1:a:0",
                 "-c", "copy",
+                "-ignore_unknown",
+                "-f", muxerFmt,
                 outPath
             )
             else -> arrayOf(
@@ -55,13 +66,15 @@ class MediaMuxerEngine {
                 "-i", audioPath,
                 "-map", "0:v:0", "-map", "1:a:0",
                 "-c", "copy",
+                "-ignore_unknown",
                 "-strict", "experimental",
                 "-movflags", "+faststart",
+                "-f", muxerFmt,
                 outPath
             )
         }
 
-        if (runFfmpegArgs(primaryArgs) && outputFile.exists() && outputFile.length() > 0L) {
+        if (runFfmpegArgs(primaryArgs, taskId) && outputFile.exists() && outputFile.length() > 0L) {
             return@withContext outputFile.length()
         }
 
@@ -75,9 +88,24 @@ class MediaMuxerEngine {
                 "-c:v", "copy",
                 "-c:a", "aac", "-b:a", "256k",
                 "-movflags", "+faststart",
+                "-f", "mp4",
                 outPath
             )
-            if (runFfmpegArgs(transcodeAudioArgs) && outputFile.exists() && outputFile.length() > 0L) {
+            if (runFfmpegArgs(transcodeAudioArgs, taskId) && outputFile.exists() && outputFile.length() > 0L) {
+                return@withContext outputFile.length()
+            }
+
+            // 2b) Matroska fallback if video codec itself (e.g., VP9/AV1 odd profile) fails MP4 muxing
+            val mkvFallbackArgs = arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", videoPath,
+                "-i", audioPath,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c", "copy",
+                "-f", "matroska",
+                outPath
+            )
+            if (runFfmpegArgs(mkvFallbackArgs, taskId) && outputFile.exists() && outputFile.length() > 0L) {
                 return@withContext outputFile.length()
             }
         }
@@ -102,12 +130,14 @@ class MediaMuxerEngine {
     suspend fun remuxToContainer(
         inputFile: File,
         outputFile: File,
-        outputContainer: String = "mp4"
+        outputContainer: String = "mp4",
+        taskId: Long = 0L
     ): Long = withContext(Dispatchers.IO) {
         require(inputFile.exists() && inputFile.length() > 0L) { "Input media file is empty" }
         outputFile.parentFile?.mkdirs()
 
-        val ext = outputContainer.lowercase().removePrefix(".")
+        val ext = outputContainer.lowercase(Locale.US).removePrefix(".")
+        val muxerFmt = resolveFfmpegFormat(ext)
         val inPath = inputFile.absolutePath
         val outPath = outputFile.absolutePath
 
@@ -120,15 +150,16 @@ class MediaMuxerEngine {
                 "-c", "copy",
                 "-bsf:a", "aac_adtstoasc",
                 "-movflags", "+faststart",
+                "-f", "mp4",
                 outPath
             )
-            if (runFfmpegArgs(tsToMp4Args) && outputFile.exists() && outputFile.length() > 0L) {
+            if (runFfmpegArgs(tsToMp4Args, taskId) && outputFile.exists() && outputFile.length() > 0L) {
                 return@withContext outputFile.length()
             }
         }
 
-        // 2) Standard FFmpeg stream-copy remux (ideal for fMP4 / WebM / MKV)
-        val genericCopyArgs = if (ext == "mp4") {
+        // 2) Standard FFmpeg stream-copy remux (ideal for fMP4 / WebM / MKV / audio containers)
+        val genericCopyArgs = if (ext in setOf("mp4", "m4a", "m4v", "mov")) {
             arrayOf(
                 "-y", "-hide_banner", "-loglevel", "error",
                 "-i", inPath,
@@ -136,6 +167,7 @@ class MediaMuxerEngine {
                 "-c", "copy",
                 "-strict", "experimental",
                 "-movflags", "+faststart",
+                "-f", muxerFmt,
                 outPath
             )
         } else {
@@ -144,10 +176,11 @@ class MediaMuxerEngine {
                 "-i", inPath,
                 "-map", "0:v?", "-map", "0:a?",
                 "-c", "copy",
+                "-f", muxerFmt,
                 outPath
             )
         }
-        if (runFfmpegArgs(genericCopyArgs) && outputFile.exists() && outputFile.length() > 0L) {
+        if (runFfmpegArgs(genericCopyArgs, taskId) && outputFile.exists() && outputFile.length() > 0L) {
             return@withContext outputFile.length()
         }
 
@@ -173,12 +206,14 @@ class MediaMuxerEngine {
     suspend fun extractAudio(
         inputFile: File,
         outputFile: File,
-        outputFormat: String = "m4a"
+        outputFormat: String = "m4a",
+        taskId: Long = 0L
     ): Long = withContext(Dispatchers.IO) {
         require(inputFile.exists() && inputFile.length() > 0L) { "Input media file is empty" }
         outputFile.parentFile?.mkdirs()
 
-        val ext = outputFormat.lowercase().removePrefix(".")
+        val ext = outputFormat.lowercase(Locale.US).removePrefix(".")
+        val muxerFmt = resolveFfmpegFormat(ext)
         val inPath = inputFile.absolutePath
         val outPath = outputFile.absolutePath
 
@@ -190,6 +225,7 @@ class MediaMuxerEngine {
                     "-i", inPath,
                     "-vn", "-c:a", "copy",
                     "-movflags", "+faststart",
+                    "-f", muxerFmt,
                     outPath
                 )
             } else {
@@ -197,10 +233,11 @@ class MediaMuxerEngine {
                     "-y", "-hide_banner", "-loglevel", "error",
                     "-i", inPath,
                     "-vn", "-c:a", "copy",
+                    "-f", muxerFmt,
                     outPath
                 )
             }
-            if (runFfmpegArgs(copyArgs) && outputFile.exists() && outputFile.length() > 0L) {
+            if (runFfmpegArgs(copyArgs, taskId) && outputFile.exists() && outputFile.length() > 0L) {
                 return@withContext outputFile.length()
             }
         }
@@ -211,18 +248,21 @@ class MediaMuxerEngine {
                 "-y", "-hide_banner", "-loglevel", "error",
                 "-i", inPath,
                 "-vn", "-c:a", "flac", "-compression_level", "5",
+                "-f", "flac",
                 outPath
             )
             "wav" -> arrayOf(
                 "-y", "-hide_banner", "-loglevel", "error",
                 "-i", inPath,
                 "-vn", "-c:a", "pcm_s16le",
+                "-f", "wav",
                 outPath
             )
             "opus" -> arrayOf(
                 "-y", "-hide_banner", "-loglevel", "error",
                 "-i", inPath,
                 "-vn", "-c:a", "opus", "-strict", "-2", "-b:a", "192k",
+                "-f", "ogg",
                 outPath
             )
             else -> arrayOf(
@@ -230,10 +270,11 @@ class MediaMuxerEngine {
                 "-i", inPath,
                 "-vn", "-c:a", "aac", "-b:a", "256k",
                 "-movflags", "+faststart",
+                "-f", "mp4",
                 outPath
             )
         }
-        if (runFfmpegArgs(encodeArgs) && outputFile.exists() && outputFile.length() > 0L) {
+        if (runFfmpegArgs(encodeArgs, taskId) && outputFile.exists() && outputFile.length() > 0L) {
             return@withContext outputFile.length()
         }
 
@@ -251,19 +292,33 @@ class MediaMuxerEngine {
      */
     suspend fun stripAudioFromVideo(
         inputFile: File,
-        outputFile: File
+        outputFile: File,
+        taskId: Long = 0L
     ): Long = withContext(Dispatchers.IO) {
         require(inputFile.exists() && inputFile.length() > 0L) { "Input video file is empty" }
         outputFile.parentFile?.mkdirs()
 
-        val args = arrayOf(
-            "-y", "-hide_banner", "-loglevel", "error",
-            "-i", inputFile.absolutePath,
-            "-an", "-c:v", "copy",
-            "-movflags", "+faststart",
-            outputFile.absolutePath
-        )
-        if (runFfmpegArgs(args) && outputFile.exists() && outputFile.length() > 0L) {
+        val ext = outputFile.extension.lowercase(Locale.US).ifBlank { "mp4" }
+        val muxerFmt = resolveFfmpegFormat(ext)
+        val args = if (ext in setOf("mp4", "m4v", "mov")) {
+            arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", inputFile.absolutePath,
+                "-an", "-c:v", "copy",
+                "-movflags", "+faststart",
+                "-f", muxerFmt,
+                outputFile.absolutePath
+            )
+        } else {
+            arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", inputFile.absolutePath,
+                "-an", "-c:v", "copy",
+                "-f", muxerFmt,
+                outputFile.absolutePath
+            )
+        }
+        if (runFfmpegArgs(args, taskId) && outputFile.exists() && outputFile.length() > 0L) {
             return@withContext outputFile.length()
         }
         throw IllegalStateException("Could not remove audio track from this video container")
@@ -277,16 +332,18 @@ class MediaMuxerEngine {
         inputFile: File,
         outputFile: File,
         startSeconds: Double,
-        endSeconds: Double
+        endSeconds: Double,
+        taskId: Long = 0L
     ): Long = withContext(Dispatchers.IO) {
         require(inputFile.exists() && inputFile.length() > 0L) { "Input media file is empty" }
         val safeStart = startSeconds.coerceAtLeast(0.0)
         val duration = (endSeconds - safeStart).coerceAtLeast(0.5)
         outputFile.parentFile?.mkdirs()
 
-        val ext = outputFile.extension.lowercase()
-        val startStr = String.format(java.util.Locale.US, "%.2f", safeStart)
-        val durStr = String.format(java.util.Locale.US, "%.2f", duration)
+        val ext = outputFile.extension.lowercase(Locale.US).ifBlank { "mp4" }
+        val muxerFmt = resolveFfmpegFormat(ext)
+        val startStr = String.format(Locale.US, "%.2f", safeStart)
+        val durStr = String.format(Locale.US, "%.2f", duration)
 
         val fastArgs = if (ext in setOf("mp4", "m4a", "m4v", "mov")) {
             arrayOf(
@@ -297,6 +354,7 @@ class MediaMuxerEngine {
                 "-c", "copy",
                 "-avoid_negative_ts", "make_zero",
                 "-movflags", "+faststart",
+                "-f", muxerFmt,
                 outputFile.absolutePath
             )
         } else {
@@ -307,10 +365,11 @@ class MediaMuxerEngine {
                 "-t", durStr,
                 "-c", "copy",
                 "-avoid_negative_ts", "make_zero",
+                "-f", muxerFmt,
                 outputFile.absolutePath
             )
         }
-        if (runFfmpegArgs(fastArgs) && outputFile.exists() && outputFile.length() > 0L) {
+        if (runFfmpegArgs(fastArgs, taskId) && outputFile.exists() && outputFile.length() > 0L) {
             return@withContext outputFile.length()
         }
         throw IllegalStateException("Could not trim this media container losslessly")
@@ -324,15 +383,16 @@ class MediaMuxerEngine {
         inputFile: File,
         outputFile: File,
         startSeconds: Double,
-        durationSeconds: Double
+        durationSeconds: Double,
+        taskId: Long = 0L
     ): Long = withContext(Dispatchers.IO) {
         require(inputFile.exists() && inputFile.length() > 0L) { "Input video file is empty" }
         val safeStart = startSeconds.coerceAtLeast(0.0)
         val safeDuration = durationSeconds.coerceIn(0.5, 15.0)
         outputFile.parentFile?.mkdirs()
 
-        val startStr = String.format(java.util.Locale.US, "%.2f", safeStart)
-        val durStr = String.format(java.util.Locale.US, "%.2f", safeDuration)
+        val startStr = String.format(Locale.US, "%.2f", safeStart)
+        val durStr = String.format(Locale.US, "%.2f", safeDuration)
         val filterGraph = "fps=14,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer"
 
         val args = arrayOf(
@@ -342,23 +402,63 @@ class MediaMuxerEngine {
             "-i", inputFile.absolutePath,
             "-vf", filterGraph,
             "-loop", "0",
+            "-f", "gif",
             outputFile.absolutePath
         )
-        if (runFfmpegArgs(args) && outputFile.exists() && outputFile.length() > 0L) {
+        if (runFfmpegArgs(args, taskId) && outputFile.exists() && outputFile.length() > 0L) {
             return@withContext outputFile.length()
         }
         throw IllegalStateException("Could not render animated GIF from this video")
     }
 
+    /**
+     * Cancels ONLY the active FFmpeg session belonging to [taskId] without disturbing other tasks.
+     */
+    fun cancelTask(taskId: Long) {
+        val sessionId = activeTaskSessions.remove(taskId) ?: return
+        runCatching { FFmpegKit.cancel(sessionId) }
+    }
+
     fun cancelAllActive() {
+        val ids = activeTaskSessions.values.toList()
+        activeTaskSessions.clear()
+        ids.forEach { sid -> runCatching { FFmpegKit.cancel(sid) } }
         runCatching { FFmpegKit.cancel() }
     }
 
-    private fun runFfmpegArgs(args: Array<String>): Boolean {
-        return runCatching {
-            val session = FFmpegKit.executeWithArguments(args)
+    private suspend fun runFfmpegArgs(args: Array<String>, taskId: Long): Boolean {
+        val session = runCatching { FFmpegKit.executeWithArgumentsAsync(args, {}) }.getOrNull()
+            ?: return false
+        if (taskId > 0L) {
+            activeTaskSessions[taskId] = session.sessionId
+        }
+        return try {
+            while (session.returnCode == null) {
+                delay(60L)
+            }
             ReturnCode.isSuccess(session.returnCode)
-        }.getOrDefault(false)
+        } catch (ce: CancellationException) {
+            runCatching { FFmpegKit.cancel(session.sessionId) }
+            throw ce
+        } finally {
+            if (taskId > 0L) {
+                activeTaskSessions.remove(taskId, session.sessionId)
+            }
+        }
+    }
+
+    private fun resolveFfmpegFormat(ext: String): String = when (ext.lowercase(Locale.US)) {
+        "mp4", "m4v", "m4a", "mov" -> "mp4"
+        "mkv" -> "matroska"
+        "webm" -> "webm"
+        "ts", "m2ts" -> "mpegts"
+        "flac" -> "flac"
+        "opus", "ogg" -> "ogg"
+        "wav" -> "wav"
+        "mp3" -> "mp3"
+        "aac" -> "adts"
+        "gif" -> "gif"
+        else -> "mp4"
     }
 
     private fun muxWithAndroidNative(

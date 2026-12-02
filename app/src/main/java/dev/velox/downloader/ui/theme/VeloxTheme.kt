@@ -21,31 +21,33 @@ import dev.velox.downloader.R
  */
 object VeloxColors {
     val PitchBlack = Color(0xFF000000)
-    val ObsidianSurface = Color(0xFF07090D)
-    val ObsidianCard = Color(0xFF0D1117)
-    val ObsidianElevated = Color(0xFF151B24)
-    val HairlineBorder = Color(0xFF1E2634)
-    val SubtleDivider = Color(0xFF151B24)
+    val ObsidianSurface = Color(0xFF070A0F)
+    val ObsidianCard = Color(0xFF0C1018)
+    val ObsidianElevated = Color(0xFF141B26)
+    val HairlineBorder = Color(0xFF1E2838)
+    val LuminousBorder = Color(0xFF2A384D)
+    val SubtleDivider = Color(0xFF151D29)
 
-    val CyanPrimary = Color(0xFF00D8FF)
+    val CyanPrimary = Color(0xFF00E0FF)
     val CyanMuted = Color(0xFF00A8CC)
-    val CyanContainer = Color(0xFF042530)
+    val CyanContainer = Color(0xFF042532)
     val SkyGlow = Color(0xFF38BDF8)
 
-    val EmeraldSuccess = Color(0xFF10D98A)
-    val EmeraldContainer = Color(0xFF05271B)
+    val EmeraldSuccess = Color(0xFF12E291)
+    val EmeraldContainer = Color(0xFF05291C)
 
-    val AmberPaused = Color(0xFFFFAB2E)
-    val AmberContainer = Color(0xFF2B1C05)
+    val AmberPaused = Color(0xFFFFB033)
+    val AmberContainer = Color(0xFF2D1D06)
 
-    val CoralError = Color(0xFFFF4D5E)
-    val CoralContainer = Color(0xFF2E0B10)
+    val CoralError = Color(0xFFFF5263)
+    val CoralContainer = Color(0xFF300B11)
 
     val VioletAccent = Color(0xFFA78BFA)
+    val VioletContainer = Color(0xFF1B1233)
 
     val TextPrimary = Color(0xFFFFFFFF)
-    val TextSecondary = Color(0xFF94A0B2)
-    val TextTertiary = Color(0xFF606C80)
+    val TextSecondary = Color(0xFF9AA8BC)
+    val TextTertiary = Color(0xFF647287)
 }
 
 private val VeloxAmoledColorScheme = darkColorScheme(
@@ -71,7 +73,7 @@ private val VeloxAmoledColorScheme = darkColorScheme(
     surfaceContainerLow = VeloxColors.ObsidianSurface,
     surfaceContainer = VeloxColors.ObsidianCard,
     surfaceContainerHigh = VeloxColors.ObsidianElevated,
-    surfaceContainerHighest = Color(0xFF1E2634),
+    surfaceContainerHighest = Color(0xFF1E2838),
     outline = VeloxColors.HairlineBorder,
     outlineVariant = VeloxColors.SubtleDivider,
     error = VeloxColors.CoralError,
@@ -104,17 +106,17 @@ val VeloxTypography = Typography(
     displaySmall = TextStyle(
         fontFamily = SpaceGroteskFont,
         fontWeight = FontWeight.Bold,
-        fontSize = 30.sp,
+        fontSize = 31.sp,
         lineHeight = 36.sp,
-        letterSpacing = (-0.7).sp,
+        letterSpacing = (-0.8).sp,
         fontFeatureSettings = "tnum"
     ),
     headlineLarge = TextStyle(
         fontFamily = SpaceGroteskFont,
         fontWeight = FontWeight.Bold,
-        fontSize = 26.sp,
-        lineHeight = 32.sp,
-        letterSpacing = (-0.5).sp
+        fontSize = 27.sp,
+        lineHeight = 33.sp,
+        letterSpacing = (-0.6).sp
     ),
     headlineMedium = TextStyle(
         fontFamily = SpaceGroteskFont,

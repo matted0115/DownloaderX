@@ -99,6 +99,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.velox.downloader.R
 import dev.velox.downloader.data.model.CategoryClassifier
 import dev.velox.downloader.data.model.DownloadStatus
@@ -119,11 +120,14 @@ import dev.velox.downloader.ui.components.SegmentProgressStrip
 import dev.velox.downloader.ui.components.SpeedSparklineChart
 import dev.velox.downloader.ui.components.StatusPill
 import dev.velox.downloader.ui.theme.VeloxColors
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 @Composable
 fun DownloadsScreen(
     uiState: VeloxUiState,
-    telemetry: EngineTelemetry,
+    telemetryFlow: StateFlow<EngineTelemetry>,
     isWideScreen: Boolean,
     clipboardUrl: String?,
     clipboardProbe: ProbeResult?,
@@ -162,7 +166,9 @@ fun DownloadsScreen(
     var deleteFilesOnBatch by remember { mutableStateOf(true) }
 
     val inSelectionMode = selectedIds.isNotEmpty()
-    val hasActive = telemetry.activeTaskCount > 0
+    val hasActive by remember(telemetryFlow) {
+        telemetryFlow.map { it.activeTaskCount > 0 }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = telemetryFlow.value.activeTaskCount > 0)
     val completedCount = remember(uiState.allTasks) {
         uiState.allTasks.count { it.task.status == DownloadStatus.COMPLETED }
     }
@@ -242,25 +248,14 @@ fun DownloadsScreen(
                 )
             }
 
-            // Live Peak-Speed Hero Card (appears exclusively while downloading)
+            // Live Peak-Speed Hero Card (appears exclusively while downloading; collects telemetry locally)
             AnimatedVisibility(
                 visible = hasActive && !inSelectionMode,
                 enter = expandVertically() + fadeIn(),
                 exit = shrinkVertically() + fadeOut()
             ) {
-                val aggregateEtaSec = remember(telemetry.taskMetrics, telemetry.aggregateSpeedBytesPerSec) {
-                    val totalAll = telemetry.taskMetrics.values.sumOf { it.totalBytes.coerceAtLeast(0L) }
-                    val doneAll = telemetry.taskMetrics.values.sumOf { it.downloadedBytes.coerceAtLeast(0L) }
-                    if (totalAll > 0L && telemetry.aggregateSpeedBytesPerSec > 0L && doneAll < totalAll) {
-                        ((totalAll - doneAll) / telemetry.aggregateSpeedBytesPerSec).coerceAtLeast(1L)
-                    } else -1L
-                }
                 ActiveThroughputBanner(
-                    speedBytesPerSec = telemetry.aggregateSpeedBytesPerSec,
-                    activeThreads = telemetry.activeThreadCount,
-                    activeCount = telemetry.activeTaskCount,
-                    etaSeconds = aggregateEtaSec,
-                    speedHistory = telemetry.aggregateSpeedHistory,
+                    telemetryFlow = telemetryFlow,
                     isWideScreen = isWideScreen,
                     onOpenSpeedSheet = onOpenSpeedSheet,
                     onPauseAll = {
@@ -405,7 +400,7 @@ fun DownloadsScreen(
                             }
                             IconButton(
                                 onClick = onDismissClipboard,
-                                modifier = Modifier.size(40.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
@@ -499,9 +494,9 @@ fun DownloadsScreen(
                         contentType = { "transfer_card" }
                     ) { item ->
                         val isSelected = item.task.id in selectedIds
-                        TransferCard(
+                        ScopedTransferCard(
                             item = item,
-                            liveMetrics = telemetry.taskMetrics[item.task.id],
+                            telemetryFlow = telemetryFlow,
                             isSelected = isSelected,
                             selectionMode = inSelectionMode,
                             onClick = {
@@ -536,9 +531,9 @@ fun DownloadsScreen(
                         contentType = { "transfer_card" }
                     ) { item ->
                         val isSelected = item.task.id in selectedIds
-                        TransferCard(
+                        ScopedTransferCard(
                             item = item,
-                            liveMetrics = telemetry.taskMetrics[item.task.id],
+                            telemetryFlow = telemetryFlow,
                             isSelected = isSelected,
                             selectionMode = inSelectionMode,
                             onClick = {
@@ -646,18 +641,27 @@ fun DownloadsScreen(
 
 @Composable
 private fun ActiveThroughputBanner(
-    speedBytesPerSec: Long,
-    activeThreads: Int,
-    activeCount: Int,
-    etaSeconds: Long,
-    speedHistory: List<Long>,
+    telemetryFlow: StateFlow<EngineTelemetry>,
     isWideScreen: Boolean,
     onOpenSpeedSheet: () -> Unit,
     onPauseAll: () -> Unit
 ) {
+    val telemetry by telemetryFlow.collectAsStateWithLifecycle()
+    val speedBytesPerSec = telemetry.aggregateSpeedBytesPerSec
+    val activeThreads = telemetry.activeThreadCount
+    val activeCount = telemetry.activeTaskCount
+    val speedHistory = telemetry.aggregateSpeedHistory
+    val etaSeconds = remember(telemetry.taskMetrics, speedBytesPerSec) {
+        val totalAll = telemetry.taskMetrics.values.sumOf { it.totalBytes.coerceAtLeast(0L) }
+        val doneAll = telemetry.taskMetrics.values.sumOf { it.downloadedBytes.coerceAtLeast(0L) }
+        if (totalAll > 0L && speedBytesPerSec > 0L && doneAll < totalAll) {
+            ((totalAll - doneAll) / speedBytesPerSec).coerceAtLeast(1L)
+        } else -1L
+    }
+
     OneUiSurfaceCard(
         containerColor = VeloxColors.ObsidianCard,
-        borderColor = VeloxColors.CyanPrimary.copy(alpha = 0.44f),
+        borderColor = VeloxColors.CyanPrimary.copy(alpha = 0.48f),
         cornerRadius = 24.dp,
         onClick = onOpenSpeedSheet,
         modifier = Modifier
@@ -670,7 +674,10 @@ private fun ActiveThroughputBanner(
                 .fillMaxWidth()
                 .background(
                     Brush.horizontalGradient(
-                        listOf(VeloxColors.CyanContainer.copy(alpha = 0.55f), VeloxColors.ObsidianCard)
+                        listOf(
+                            VeloxColors.CyanContainer.copy(alpha = 0.65f),
+                            VeloxColors.ObsidianCard
+                        )
                     )
                 )
                 .padding(horizontal = 16.dp, vertical = if (isWideScreen) 10.dp else 14.dp),
@@ -1044,6 +1051,48 @@ private fun MultiSelectHeader(
 }
 
 @Composable
+private fun ScopedTransferCard(
+    item: TaskWithSegments,
+    telemetryFlow: StateFlow<EngineTelemetry>,
+    isSelected: Boolean,
+    selectionMode: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onPause: () -> Unit,
+    onStopAndSaveLive: () -> Unit,
+    onResume: () -> Unit,
+    onRetry: () -> Unit,
+    onOpenFile: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    // Only subscribe to live telemetry while this specific task is actively running!
+    // Completed, paused, queued, and failed cards do ZERO recompositions at 120Hz.
+    val liveMetrics: TaskLiveMetrics? = if (item.task.status.isActive) {
+        val collected by remember(telemetryFlow, item.task.id) {
+            telemetryFlow.map { it.taskMetrics[item.task.id] }.distinctUntilChanged()
+        }.collectAsStateWithLifecycle(initialValue = telemetryFlow.value.taskMetrics[item.task.id])
+        collected
+    } else {
+        null
+    }
+
+    TransferCard(
+        item = item,
+        liveMetrics = liveMetrics,
+        isSelected = isSelected,
+        selectionMode = selectionMode,
+        onClick = onClick,
+        onLongClick = onLongClick,
+        onPause = onPause,
+        onStopAndSaveLive = onStopAndSaveLive,
+        onResume = onResume,
+        onRetry = onRetry,
+        onOpenFile = onOpenFile,
+        modifier = modifier
+    )
+}
+
+@Composable
 private fun TransferCard(
     item: TaskWithSegments,
     liveMetrics: TaskLiveMetrics?,
@@ -1387,7 +1436,32 @@ private fun EmptyTransfersState(
                 textAlign = TextAlign.Center
             )
 
-            Spacer(modifier = Modifier.height(if (isWideScreen) 16.dp else 22.dp))
+            Spacer(modifier = Modifier.height(if (isWideScreen) 14.dp else 18.dp))
+
+            if (!hasAnyTasks) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    listOf("16x TCP", "HLS / DASH", "FFmpeg 8", "ARM64").forEach { spec ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(percent = 50))
+                                .background(VeloxColors.ObsidianCard)
+                                .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(percent = 50))
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = spec,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.CyanPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(if (isWideScreen) 14.dp else 20.dp))
+            }
 
             if (hasAnyTasks) {
                 OutlinedButton(

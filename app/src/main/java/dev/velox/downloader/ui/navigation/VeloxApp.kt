@@ -38,6 +38,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.velox.downloader.data.model.DownloadTaskEntity
+import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.ui.VeloxViewModel
 import dev.velox.downloader.ui.components.FormatUtils
 import dev.velox.downloader.ui.components.OpenFileOutcome
@@ -54,6 +55,9 @@ import dev.velox.downloader.ui.screens.SpeedControlSheet
 import dev.velox.downloader.ui.screens.StreamQualitySheet
 import dev.velox.downloader.ui.screens.TaskDetailSheet
 import dev.velox.downloader.ui.theme.VeloxColors
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -72,7 +76,6 @@ fun VeloxApp(
     val context = LocalContext.current
     val navController = rememberNavController()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
     val probeState by viewModel.probeState.collectAsStateWithLifecycle()
     val batchProbeResults by viewModel.batchProbeResults.collectAsStateWithLifecycle()
     val isBatchProbing by viewModel.isBatchProbing.collectAsStateWithLifecycle()
@@ -213,10 +216,9 @@ fun VeloxApp(
 
         Row(modifier = Modifier.fillMaxSize()) {
             if (isWideScreen) {
-                VeloxNavigationRail(
+                ScopedNavigationRail(
                     selectedTab = currentTab,
-                    activeCount = telemetry.activeTaskCount,
-                    aggregateSpeedBytesPerSec = telemetry.aggregateSpeedBytesPerSec,
+                    telemetryFlow = viewModel.telemetry,
                     onSelectTab = ::navigateToTab,
                     onQuickAdd = {
                         addSheetInitialUrl = null
@@ -245,9 +247,9 @@ fun VeloxApp(
                 },
                 bottomBar = {
                     if (!isWideScreen) {
-                        VeloxBottomNavBar(
+                        ScopedBottomNavBar(
                             selectedTab = currentTab,
-                            activeCount = telemetry.activeTaskCount,
+                            telemetryFlow = viewModel.telemetry,
                             onSelectTab = ::navigateToTab
                         )
                     }
@@ -269,7 +271,7 @@ fun VeloxApp(
                         composable<DownloadsRoute> {
                             DownloadsScreen(
                                 uiState = uiState,
-                                telemetry = telemetry,
+                                telemetryFlow = viewModel.telemetry,
                                 isWideScreen = isWideScreen,
                                 clipboardUrl = clipboardBannerUrl,
                                 clipboardProbe = clipboardProbe,
@@ -412,7 +414,7 @@ fun VeloxApp(
     if (showSpeedSheet) {
         SpeedControlSheet(
             uiState = uiState,
-            telemetry = telemetry,
+            telemetryFlow = viewModel.telemetry,
             onSetSpeedLimitKbps = viewModel::setGlobalSpeedLimitKbps,
             onDismiss = { showSpeedSheet = false }
         )
@@ -492,7 +494,7 @@ fun VeloxApp(
     if (detailItem != null) {
         TaskDetailSheet(
             item = detailItem,
-            liveMetrics = telemetry.taskMetrics[detailItem.task.id],
+            telemetryFlow = viewModel.telemetry,
             isHashing = detailItem.task.id in hashingTaskIds,
             isExtractingAudio = detailItem.task.id in extractingAudioTaskIds,
             isRemuxing = detailItem.task.id in remuxingTaskIds,
@@ -528,4 +530,43 @@ fun VeloxApp(
             onDismiss = { selectedTaskId = null }
         )
     }
+}
+
+@Composable
+private fun ScopedBottomNavBar(
+    selectedTab: VeloxTab,
+    telemetryFlow: StateFlow<EngineTelemetry>,
+    onSelectTab: (VeloxTab) -> Unit
+) {
+    val activeCount by remember(telemetryFlow) {
+        telemetryFlow.map { it.activeTaskCount }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = telemetryFlow.value.activeTaskCount)
+
+    VeloxBottomNavBar(
+        selectedTab = selectedTab,
+        activeCount = activeCount,
+        onSelectTab = onSelectTab
+    )
+}
+
+@Composable
+private fun ScopedNavigationRail(
+    selectedTab: VeloxTab,
+    telemetryFlow: StateFlow<EngineTelemetry>,
+    onSelectTab: (VeloxTab) -> Unit,
+    onQuickAdd: () -> Unit
+) {
+    val railMetrics by remember(telemetryFlow) {
+        telemetryFlow.map { it.activeTaskCount to it.aggregateSpeedBytesPerSec }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(
+        initialValue = telemetryFlow.value.activeTaskCount to telemetryFlow.value.aggregateSpeedBytesPerSec
+    )
+
+    VeloxNavigationRail(
+        selectedTab = selectedTab,
+        activeCount = railMetrics.first,
+        aggregateSpeedBytesPerSec = railMetrics.second,
+        onSelectTab = onSelectTab,
+        onQuickAdd = onQuickAdd
+    )
 }
