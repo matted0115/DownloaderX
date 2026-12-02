@@ -21,6 +21,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.URI
 import java.nio.ByteBuffer
@@ -403,7 +404,7 @@ class HlsDownloader(
         val downloadedBytes = AtomicLong(0L)
         val completedCount = AtomicLong(0L)
         val totalSegments = parsed.segments.size
-        val workerCount = workers.coerceIn(2, 16).coerceAtMost(totalSegments)
+        val workerCount = workers.coerceIn(2, 24).coerceAtMost(totalSegments)
 
         val initFile = parsed.initMapUrl?.let { mapUrl ->
             val f = File(tempSubDir, "init.seg")
@@ -624,7 +625,7 @@ class HlsDownloader(
 
     private fun parseMediaPlaylist(baseUrl: String, playlistText: String): ParsedMediaPlaylist {
         val segments = mutableListOf<HlsSegmentSpec>()
-        val pendingLlParts = mutableListOf<HlsSegmentSpec>()
+        val pendingLlParts = mutableListOf<Pair<HlsSegmentSpec, Double>>()
         var initMapUrl: String? = null
         var initMapByteRange: ByteRangeSpec? = null
         var mediaSequence = 0L
@@ -649,7 +650,7 @@ class HlsDownloader(
                     isLowLatency = true
                 }
                 line.startsWith("#EXT-X-PART:") -> {
-                    // Low-Latency HLS partial segment: keep trailing parts if full segment hasn't arrived yet
+                    // Low-Latency HLS partial segment: only count duration if not superseded by full parent segment
                     isLowLatency = true
                     val attrs = parseAttributes(line.substringAfter(':'))
                     val partRel = attrs["URI"]
@@ -668,9 +669,8 @@ class HlsDownloader(
                                     url = resolved,
                                     keySpec = currentKey,
                                     byteRange = partBr
-                                )
+                                ) to partDur.coerceAtLeast(0.0)
                             )
-                            if (partDur > 0.0) totalDuration += partDur
                         }
                     }
                 }
@@ -750,9 +750,10 @@ class HlsDownloader(
 
         // Append any trailing LL-HLS partial segments that don't yet have a parent full segment
         if (pendingLlParts.isNotEmpty()) {
-            pendingLlParts.forEach { part ->
+            pendingLlParts.forEach { (part, partDur) ->
                 if (segments.size < MAX_SEGMENTS) {
                     segments.add(part.copy(index = segIdx++))
+                    totalDuration += partDur
                 }
             }
         }
@@ -798,16 +799,31 @@ class HlsDownloader(
     }
 
     private fun copyStream(src: File, out: FileOutputStream, buf: ByteArray): Long {
-        var total = 0L
-        src.inputStream().use { inp ->
-            while (true) {
-                val r = inp.read(buf)
-                if (r <= 0) break
-                out.write(buf, 0, r)
-                total += r
+        val len = src.length()
+        if (len <= 0L) return 0L
+        return runCatching {
+            val outCh = out.channel
+            var pos = 0L
+            FileInputStream(src).channel.use { inCh ->
+                while (pos < len) {
+                    val transferred = inCh.transferTo(pos, len - pos, outCh)
+                    if (transferred <= 0L) break
+                    pos += transferred
+                }
             }
+            pos
+        }.getOrElse {
+            var total = 0L
+            src.inputStream().use { inp ->
+                while (true) {
+                    val r = inp.read(buf)
+                    if (r <= 0) break
+                    out.write(buf, 0, r)
+                    total += r
+                }
+            }
+            total
         }
-        return total
     }
 
     private fun fetchText(

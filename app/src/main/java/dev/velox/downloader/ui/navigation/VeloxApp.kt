@@ -69,6 +69,7 @@ fun VeloxApp(
     val context = LocalContext.current
     val navController = rememberNavController()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
     val probeState by viewModel.probeState.collectAsStateWithLifecycle()
     val batchProbeResults by viewModel.batchProbeResults.collectAsStateWithLifecycle()
     val isBatchProbing by viewModel.isBatchProbing.collectAsStateWithLifecycle()
@@ -180,8 +181,8 @@ fun VeloxApp(
             if (isWideScreen) {
                 VeloxNavigationRail(
                     selectedTab = currentTab,
-                    activeCount = uiState.telemetry.activeTaskCount,
-                    aggregateSpeedBytesPerSec = uiState.telemetry.aggregateSpeedBytesPerSec,
+                    activeCount = telemetry.activeTaskCount,
+                    aggregateSpeedBytesPerSec = telemetry.aggregateSpeedBytesPerSec,
                     onSelectTab = ::navigateToTab,
                     onQuickAdd = {
                         addSheetInitialUrl = null
@@ -212,7 +213,7 @@ fun VeloxApp(
                     if (!isWideScreen) {
                         VeloxBottomNavBar(
                             selectedTab = currentTab,
-                            activeCount = uiState.telemetry.activeTaskCount,
+                            activeCount = telemetry.activeTaskCount,
                             onSelectTab = ::navigateToTab
                         )
                     }
@@ -234,6 +235,7 @@ fun VeloxApp(
                         composable<DownloadsRoute> {
                             DownloadsScreen(
                                 uiState = uiState,
+                                telemetry = telemetry,
                                 isWideScreen = isWideScreen,
                                 clipboardUrl = clipboardBannerUrl,
                                 clipboardProbe = clipboardProbe,
@@ -331,6 +333,7 @@ fun VeloxApp(
                                 onSetDefaultUserAgent = viewModel::setDefaultUserAgentPreset,
                                 onImportTxtFile = { importFileLauncher.launch(arrayOf("text/plain", "text/html", "application/xhtml+xml", "text/*")) },
                                 onClearTempFiles = viewModel::clearTempFiles,
+                                onClearHistory = viewModel::clearBrowserHistory,
                                 onShowBanner = viewModel::showBanner
                             )
                         }
@@ -343,6 +346,7 @@ fun VeloxApp(
     if (showSpeedSheet) {
         SpeedControlSheet(
             uiState = uiState,
+            telemetry = telemetry,
             onSetSpeedLimitKbps = viewModel::setGlobalSpeedLimitKbps,
             onDismiss = { showSpeedSheet = false }
         )
@@ -422,7 +426,7 @@ fun VeloxApp(
     if (detailItem != null) {
         TaskDetailSheet(
             item = detailItem,
-            liveMetrics = uiState.telemetry.taskMetrics[detailItem.task.id],
+            liveMetrics = telemetry.taskMetrics[detailItem.task.id],
             isHashing = detailItem.task.id in hashingTaskIds,
             isExtractingAudio = detailItem.task.id in extractingAudioTaskIds,
             onPause = { viewModel.pauseTask(detailItem.task.id) },

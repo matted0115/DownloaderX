@@ -30,6 +30,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material3.HorizontalDivider
@@ -91,6 +92,7 @@ fun SettingsScreen(
     onSetDefaultUserAgent: (UserAgentPreset) -> Unit,
     onImportTxtFile: () -> Unit,
     onClearTempFiles: () -> Unit,
+    onClearHistory: () -> Unit,
     onShowBanner: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -320,22 +322,34 @@ fun SettingsScreen(
                         testTag = "settings_desktop_browser_switch"
                     )
                     HorizontalDivider(color = VeloxColors.SubtleDivider)
-                    OutlinedButton(
-                        onClick = {
-                            runCatching {
-                                CookieManager.getInstance().removeAllCookies(null)
-                                CookieManager.getInstance().flush()
-                                WebStorage.getInstance().deleteAllData()
-                            }
-                            onShowBanner("Cleared browser cookies & site data")
-                        },
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
-                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_clear_browser_button")
-                    ) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(stringResource(R.string.settings_clear_browser_data), color = VeloxColors.TextPrimary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    CookieManager.getInstance().removeAllCookies(null)
+                                    CookieManager.getInstance().flush()
+                                    WebStorage.getInstance().deleteAllData()
+                                }
+                                onShowBanner("Cleared browser cookies & site data")
+                            },
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("settings_clear_browser_button")
+                        ) {
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Clear Cookies", color = VeloxColors.TextPrimary, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onClearHistory,
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                            modifier = Modifier.weight(1f).height(48.dp).testTag("settings_clear_history_button")
+                        ) {
+                            Icon(Icons.Rounded.History, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Clear History", color = VeloxColors.TextPrimary, maxLines = 1)
+                        }
                     }
                 }
             }

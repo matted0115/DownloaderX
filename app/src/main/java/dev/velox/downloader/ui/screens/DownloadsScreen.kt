@@ -89,7 +89,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -102,6 +104,7 @@ import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SortMode
 import dev.velox.downloader.data.model.TaskFilter
 import dev.velox.downloader.data.model.TaskWithSegments
+import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.LiveSegmentSnapshot
 import dev.velox.downloader.engine.TaskLiveMetrics
 import dev.velox.downloader.engine.UrlParser
@@ -117,6 +120,7 @@ import dev.velox.downloader.ui.theme.VeloxColors
 @Composable
 fun DownloadsScreen(
     uiState: VeloxUiState,
+    telemetry: EngineTelemetry,
     isWideScreen: Boolean,
     clipboardUrl: String?,
     clipboardProbe: ProbeResult?,
@@ -143,6 +147,7 @@ fun DownloadsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     var searchExpanded by rememberSaveable { mutableStateOf(false) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
     var moreMenuExpanded by remember { mutableStateOf(false) }
@@ -152,8 +157,13 @@ fun DownloadsScreen(
     var deleteFilesOnBatch by remember { mutableStateOf(true) }
 
     val inSelectionMode = selectedIds.isNotEmpty()
-    val hasActive = uiState.telemetry.activeTaskCount > 0
-    val completedCount = uiState.allTasks.count { it.task.status == DownloadStatus.COMPLETED }
+    val hasActive = telemetry.activeTaskCount > 0
+    val completedCount = remember(uiState.allTasks) {
+        uiState.allTasks.count { it.task.status == DownloadStatus.COMPLETED }
+    }
+    val resumableCount = remember(uiState.allTasks) {
+        uiState.allTasks.count { it.task.status == DownloadStatus.PAUSED || it.task.status == DownloadStatus.FAILED }
+    }
 
     BackHandler(enabled = inSelectionMode) {
         selectedIds = emptySet()
@@ -206,6 +216,7 @@ fun DownloadsScreen(
                     isWideScreen = isWideScreen,
                     hasActive = hasActive,
                     completedCount = completedCount,
+                    resumableCount = resumableCount,
                     searchExpanded = searchExpanded,
                     sortMenuExpanded = sortMenuExpanded,
                     moreMenuExpanded = moreMenuExpanded,
@@ -232,14 +243,25 @@ fun DownloadsScreen(
                 enter = expandVertically() + fadeIn(),
                 exit = shrinkVertically() + fadeOut()
             ) {
+                val aggregateEtaSec = remember(telemetry.taskMetrics, telemetry.aggregateSpeedBytesPerSec) {
+                    val totalAll = telemetry.taskMetrics.values.sumOf { it.totalBytes.coerceAtLeast(0L) }
+                    val doneAll = telemetry.taskMetrics.values.sumOf { it.downloadedBytes.coerceAtLeast(0L) }
+                    if (totalAll > 0L && telemetry.aggregateSpeedBytesPerSec > 0L && doneAll < totalAll) {
+                        ((totalAll - doneAll) / telemetry.aggregateSpeedBytesPerSec).coerceAtLeast(1L)
+                    } else -1L
+                }
                 ActiveThroughputBanner(
-                    speedBytesPerSec = uiState.telemetry.aggregateSpeedBytesPerSec,
-                    activeThreads = uiState.telemetry.activeThreadCount,
-                    activeCount = uiState.telemetry.activeTaskCount,
-                    speedHistory = uiState.telemetry.aggregateSpeedHistory,
+                    speedBytesPerSec = telemetry.aggregateSpeedBytesPerSec,
+                    activeThreads = telemetry.activeThreadCount,
+                    activeCount = telemetry.activeTaskCount,
+                    etaSeconds = aggregateEtaSec,
+                    speedHistory = telemetry.aggregateSpeedHistory,
                     isWideScreen = isWideScreen,
                     onOpenSpeedSheet = onOpenSpeedSheet,
-                    onPauseAll = onPauseAll
+                    onPauseAll = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onPauseAll()
+                    }
                 )
             }
 
@@ -466,11 +488,15 @@ fun DownloadsScreen(
                         .fillMaxSize()
                         .navigationBarsPadding()
                 ) {
-                    items(items = uiState.filteredTasks, key = { it.task.id }) { item ->
+                    items(
+                        items = uiState.filteredTasks,
+                        key = { it.task.id },
+                        contentType = { "transfer_card" }
+                    ) { item ->
                         val isSelected = item.task.id in selectedIds
                         TransferCard(
                             item = item,
-                            liveMetrics = uiState.telemetry.taskMetrics[item.task.id],
+                            liveMetrics = telemetry.taskMetrics[item.task.id],
                             isSelected = isSelected,
                             selectionMode = inSelectionMode,
                             onClick = {
@@ -481,12 +507,14 @@ fun DownloadsScreen(
                                 }
                             },
                             onLongClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 selectedIds = if (isSelected) selectedIds - item.task.id else selectedIds + item.task.id
                             },
                             onPause = { onPauseTask(item.task.id) },
                             onResume = { onResumeTask(item.task.id) },
                             onRetry = { onRetryTask(item.task.id) },
-                            onOpenFile = { FormatUtils.openDownloadedFile(context, item.task) }
+                            onOpenFile = { FormatUtils.openDownloadedFile(context, item.task) },
+                            modifier = Modifier.animateItem()
                         )
                     }
                 }
@@ -496,11 +524,15 @@ fun DownloadsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    items(items = uiState.filteredTasks, key = { it.task.id }) { item ->
+                    items(
+                        items = uiState.filteredTasks,
+                        key = { it.task.id },
+                        contentType = { "transfer_card" }
+                    ) { item ->
                         val isSelected = item.task.id in selectedIds
                         TransferCard(
                             item = item,
-                            liveMetrics = uiState.telemetry.taskMetrics[item.task.id],
+                            liveMetrics = telemetry.taskMetrics[item.task.id],
                             isSelected = isSelected,
                             selectionMode = inSelectionMode,
                             onClick = {
@@ -511,12 +543,14 @@ fun DownloadsScreen(
                                 }
                             },
                             onLongClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 selectedIds = if (isSelected) selectedIds - item.task.id else selectedIds + item.task.id
                             },
                             onPause = { onPauseTask(item.task.id) },
                             onResume = { onResumeTask(item.task.id) },
                             onRetry = { onRetryTask(item.task.id) },
-                            onOpenFile = { FormatUtils.openDownloadedFile(context, item.task) }
+                            onOpenFile = { FormatUtils.openDownloadedFile(context, item.task) },
+                            modifier = Modifier.animateItem()
                         )
                     }
                 }
@@ -608,6 +642,7 @@ private fun ActiveThroughputBanner(
     speedBytesPerSec: Long,
     activeThreads: Int,
     activeCount: Int,
+    etaSeconds: Long,
     speedHistory: List<Long>,
     isWideScreen: Boolean,
     onOpenSpeedSheet: () -> Unit,
@@ -615,8 +650,8 @@ private fun ActiveThroughputBanner(
 ) {
     OneUiSurfaceCard(
         containerColor = VeloxColors.ObsidianCard,
-        borderColor = VeloxColors.CyanPrimary.copy(alpha = 0.36f),
-        cornerRadius = 22.dp,
+        borderColor = VeloxColors.CyanPrimary.copy(alpha = 0.44f),
+        cornerRadius = 24.dp,
         onClick = onOpenSpeedSheet,
         modifier = Modifier
             .fillMaxWidth()
@@ -626,11 +661,16 @@ private fun ActiveThroughputBanner(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = if (isWideScreen) 10.dp else 13.dp),
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(VeloxColors.CyanContainer.copy(alpha = 0.55f), VeloxColors.ObsidianCard)
+                    )
+                )
+                .padding(horizontal = 16.dp, vertical = if (isWideScreen) 10.dp else 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Column(modifier = Modifier.weight(1.1f)) {
+            Column(modifier = Modifier.weight(1.15f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -639,12 +679,17 @@ private fun ActiveThroughputBanner(
                         imageVector = Icons.Rounded.Bolt,
                         contentDescription = null,
                         tint = VeloxColors.CyanPrimary,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                     Text(
-                        text = "${activeThreads}x Multi-TCP • $activeCount active",
+                        text = buildString {
+                            append("${activeThreads}x TCP • $activeCount active")
+                            if (etaSeconds > 0L) append(" • ${FormatUtils.formatEta(etaSeconds)}")
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = VeloxColors.SkyGlow
+                        color = VeloxColors.SkyGlow,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Spacer(modifier = Modifier.height(2.dp))
@@ -667,10 +712,10 @@ private fun ActiveThroughputBanner(
 
             Box(
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .background(VeloxColors.AmberContainer)
-                    .border(1.dp, VeloxColors.AmberPaused.copy(alpha = 0.4f), CircleShape)
+                    .border(1.dp, VeloxColors.AmberPaused.copy(alpha = 0.45f), CircleShape)
                     .clickable(onClick = onPauseAll)
                     .testTag("hero_pause_all_button"),
                 contentAlignment = Alignment.Center
@@ -679,7 +724,7 @@ private fun ActiveThroughputBanner(
                     imageVector = Icons.Rounded.Pause,
                     contentDescription = stringResource(R.string.downloads_pause_all),
                     tint = VeloxColors.AmberPaused,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.size(21.dp)
                 )
             }
         }
@@ -693,6 +738,7 @@ private fun DownloadsHeader(
     isWideScreen: Boolean,
     hasActive: Boolean,
     completedCount: Int,
+    resumableCount: Int,
     searchExpanded: Boolean,
     sortMenuExpanded: Boolean,
     moreMenuExpanded: Boolean,
@@ -777,7 +823,32 @@ private fun DownloadsHeader(
                                 color = if (hasActive || limitActive) VeloxColors.CyanPrimary else VeloxColors.TextSecondary
                             )
                         }
-                        if (uiState.allTasks.isNotEmpty()) {
+                        if (!hasActive && resumableCount > 0) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(percent = 50))
+                                    .background(VeloxColors.EmeraldContainer)
+                                    .border(1.dp, VeloxColors.EmeraldSuccess.copy(alpha = 0.4f), RoundedCornerShape(percent = 50))
+                                    .clickable(onClick = onResumeAll)
+                                    .testTag("header_resume_all_pill")
+                                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = stringResource(R.string.downloads_resume_all),
+                                    tint = VeloxColors.EmeraldSuccess,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "Resume ($resumableCount)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VeloxColors.EmeraldSuccess,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        } else if (uiState.allTasks.isNotEmpty()) {
                             Text(
                                 text = "${uiState.allTasks.size} • ${FormatUtils.formatBytes(uiState.localStorageBytes)}",
                                 style = MaterialTheme.typography.bodySmall,
@@ -976,7 +1047,8 @@ private fun TransferCard(
     onPause: () -> Unit,
     onResume: () -> Unit,
     onRetry: () -> Unit,
-    onOpenFile: () -> Unit
+    onOpenFile: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val task = item.task
     val downloaded = liveMetrics?.downloadedBytes ?: task.downloadedBytes
@@ -985,24 +1057,26 @@ private fun TransferCard(
     val eta = liveMetrics?.etaSeconds ?: -1L
     val activeThreads = liveMetrics?.activeThreads ?: 0
 
-    val segments = liveMetrics?.segments ?: item.segments
-        .sortedBy { it.startByte }
-        .map {
-            LiveSegmentSnapshot(
-                segmentId = it.id,
-                segmentIndex = it.segmentIndex,
-                startByte = it.startByte,
-                endByte = it.endByte,
-                currentByte = it.currentByte,
-                active = task.status == DownloadStatus.DOWNLOADING
-            )
-        }
+    val segments = remember(item.segments, liveMetrics?.segments, task.status) {
+        liveMetrics?.segments ?: item.segments
+            .sortedBy { it.startByte }
+            .map {
+                LiveSegmentSnapshot(
+                    segmentId = it.id,
+                    segmentIndex = it.segmentIndex,
+                    startByte = it.startByte,
+                    endByte = it.endByte,
+                    currentByte = it.currentByte,
+                    active = task.status == DownloadStatus.DOWNLOADING
+                )
+            }
+    }
 
     val cardBg = if (isSelected) VeloxColors.CyanContainer else VeloxColors.ObsidianCard
     val cardBorder = when {
         isSelected -> VeloxColors.CyanPrimary
         task.status == DownloadStatus.MUXING -> VeloxColors.VioletAccent.copy(alpha = 0.45f)
-        task.status == DownloadStatus.DOWNLOADING -> VeloxColors.CyanPrimary.copy(alpha = 0.42f)
+        task.status == DownloadStatus.DOWNLOADING -> VeloxColors.CyanPrimary.copy(alpha = 0.44f)
         else -> VeloxColors.HairlineBorder
     }
 
@@ -1012,7 +1086,7 @@ private fun TransferCard(
         cornerRadius = 22.dp,
         onClick = onClick,
         onLongClick = onLongClick,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .testTag("download_task_card_${task.id}")
     ) {

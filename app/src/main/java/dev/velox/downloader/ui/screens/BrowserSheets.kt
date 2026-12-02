@@ -28,18 +28,26 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Tab
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -47,6 +55,7 @@ import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -951,3 +960,252 @@ internal fun CapturedDownloadSheet(
         }
     }
 }
+
+internal data class BrowserTabState(
+    val id: String,
+    val url: String = "",
+    val title: String = "New Tab"
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun BrowserTabsSheet(
+    tabs: List<BrowserTabState>,
+    activeTabId: String,
+    onSelectTab: (String) -> Unit,
+    onNewTab: () -> Unit,
+    onCloseTab: (String) -> Unit,
+    onCloseAllTabs: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = VeloxColors.ObsidianSurface,
+        contentColor = VeloxColors.TextPrimary,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Rounded.Tab, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(22.dp))
+                    Text(
+                        text = "Open Tabs (${tabs.size})",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = VeloxColors.TextPrimary
+                    )
+                }
+                if (tabs.size > 1) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onCloseAllTabs)
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag("browser_tabs_close_all"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.Rounded.DeleteSweep, contentDescription = "Close all tabs", tint = VeloxColors.CoralError, modifier = Modifier.size(16.dp))
+                        Text("Close All", style = MaterialTheme.typography.labelMedium, color = VeloxColors.CoralError)
+                    }
+                }
+            }
+
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+            ) {
+                items(tabs, key = { it.id }) { tab ->
+                    val isActive = tab.id == activeTabId
+                    OneUiSurfaceCard(
+                        containerColor = if (isActive) VeloxColors.CyanContainer else VeloxColors.ObsidianCard,
+                        borderColor = if (isActive) VeloxColors.CyanPrimary else VeloxColors.HairlineBorder,
+                        cornerRadius = 20.dp,
+                        onClick = { onSelectTab(tab.id) }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Public,
+                                contentDescription = null,
+                                tint = if (isActive) VeloxColors.CyanPrimary else VeloxColors.TextTertiary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = tab.title.ifBlank { if (tab.url.isBlank()) "Start Page" else FormatUtils.hostFromUrl(tab.url) },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = VeloxColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (tab.url.isBlank()) "Start Page" else FormatUtils.hostFromUrl(tab.url),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isActive) VeloxColors.CyanPrimary else VeloxColors.TextTertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = { onCloseTab(tab.id) },
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Close tab",
+                                    tint = VeloxColors.TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Button(
+                onClick = onNewTab,
+                shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.CyanPrimary,
+                    contentColor = VeloxColors.PitchBlack
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .testTag("browser_tabs_new_button")
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("New Tab", fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun BrowserLongPressSheet(
+    targetUrl: String,
+    isImage: Boolean,
+    onDownload: () -> Unit,
+    onOpenInNewTab: () -> Unit,
+    onCopyUrl: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = VeloxColors.ObsidianSurface,
+        contentColor = VeloxColors.TextPrimary,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(VeloxColors.CyanContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isImage) Icons.Rounded.Image else Icons.Rounded.Link,
+                        contentDescription = null,
+                        tint = VeloxColors.CyanPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isImage) "Image Options" else "Link Options",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = VeloxColors.TextPrimary
+                    )
+                    Text(
+                        text = targetUrl,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VeloxColors.TextTertiary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Button(
+                onClick = onDownload,
+                shape = RoundedCornerShape(18.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = VeloxColors.CyanPrimary,
+                    contentColor = VeloxColors.PitchBlack
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .testTag("browser_longpress_download")
+            ) {
+                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(19.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isImage) "Download Full Image" else "Download Link Directly",
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = onOpenInNewTab,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("browser_longpress_new_tab")
+                ) {
+                    Icon(Icons.Rounded.OpenInNew, contentDescription = null, tint = VeloxColors.TextPrimary, modifier = Modifier.size(17.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("New Tab", color = VeloxColors.TextPrimary, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = onCopyUrl,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("browser_longpress_copy")
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = VeloxColors.TextPrimary, modifier = Modifier.size(17.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Copy URL", color = VeloxColors.TextPrimary, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+

@@ -1,6 +1,7 @@
 package dev.velox.downloader.engine
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,7 +11,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -23,21 +26,27 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
- * Android 15-compliant dataSync Foreground Service:
- * - Resets running state cleanly onDestroy()
+ * Android 15-compliant dataSync Foreground Service engineered for zero idle battery drain:
+ * - Fixes the startup race condition where initial 0-task telemetry could prematurely stop the FGS
+ * - Holds a scoped PARTIAL_WAKE_LOCK + WIFI_MODE_FULL_LOW_LATENCY strictly while bytes are actively
+ *   transferring, with a safety timeout and instant release on pause, idle, timeout, or destroy
  * - Handles Android 15 6-hour dataSync onTimeout() gracefully without crashing
- * - Throttles progress notifications to 1 Hz to save SystemUI CPU & battery
- * - Posts completion alerts on a separate channel
+ * - Throttles progress notifications to ~1 Hz (and avoids unnecessary wakeups when speed is stable)
  */
 class VeloxDownloadService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var telemetryJob: Job? = null
     private var lastNotifyMs: Long = 0L
+    private var lastWakeLockRenewMs: Long = 0L
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -57,8 +66,8 @@ class VeloxDownloadService : Service() {
         }
 
         val initialNotification = buildProgressNotification(
-            headline = "Preparing downloads…",
-            subtitle = "Starting connections",
+            headline = "DownloaderX Active",
+            subtitle = "Starting multi-connection transfer…",
             progressPercent = -1
         )
         ServiceCompat.startForeground(
@@ -67,16 +76,28 @@ class VeloxDownloadService : Service() {
             initialNotification,
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         )
+        running = true
+
+        if (app.downloadEngine.hasActiveTasks()) {
+            acquireTransferLocks()
+        }
 
         if (telemetryJob == null) {
             val manager = getSystemService(NotificationManager::class.java)
             telemetryJob = serviceScope.launch {
                 app.downloadEngine.telemetry.collectLatest { state ->
                     if (state.activeTaskCount == 0) {
-                        stopSelfSafely()
+                        // Guard against startup race before first telemetry tick or between queued tasks
+                        if (app.downloadEngine.hasActiveTasks()) return@collectLatest
+                        delay(450L)
+                        if (!app.downloadEngine.hasActiveTasks()) {
+                            stopSelfSafely()
+                        }
                     } else {
+                        acquireTransferLocks()
+
                         val now = System.currentTimeMillis()
-                        if (now - lastNotifyMs < 950L) return@collectLatest
+                        if (now - lastNotifyMs < NOTIFY_INTERVAL_MS) return@collectLatest
                         lastNotifyMs = now
 
                         val totalAll = state.taskMetrics.values.sumOf { it.totalBytes.coerceAtLeast(0L) }
@@ -90,16 +111,27 @@ class VeloxDownloadService : Service() {
                             "${state.activeTaskCount} active downloads"
                         }
 
+                        val etaSec = if (totalAll > 0L && state.aggregateSpeedBytesPerSec > 0L && doneAll < totalAll) {
+                            ((totalAll - doneAll) / state.aggregateSpeedBytesPerSec).coerceAtLeast(1L)
+                        } else {
+                            -1L
+                        }
+
                         val subtitle = buildString {
                             append(speedText)
                             if (pct >= 0) append(" • $pct%")
+                            if (etaSec > 0L) append(" • ${FormatUtils.formatEta(etaSec)} left")
                             if (state.activeThreadCount > 1) append(" • ${state.activeThreadCount}x")
                         }
 
-                        manager.notify(
-                            NOTIFICATION_ID,
-                            buildProgressNotification(headline, subtitle, pct)
-                        )
+                        if (canPostNotifications()) {
+                            runCatching {
+                                manager.notify(
+                                    NOTIFICATION_ID,
+                                    buildProgressNotification(headline, subtitle, pct)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -114,20 +146,62 @@ class VeloxDownloadService : Service() {
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         val app = application as VeloxApplication
+        releaseTransferLocks()
         serviceScope.launch {
             app.downloadEngine.pauseAll("Paused by Android background limit")
             stopSelfSafely()
         }
     }
 
+    @SuppressLint("WakelockTimeout")
+    private fun acquireTransferLocks() {
+        val now = System.currentTimeMillis()
+        // Renew bounded wake lock periodically while active downloads run (never held indefinitely)
+        runCatching {
+            val wl = wakeLock ?: (getSystemService(PowerManager::class.java)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DownloaderX::ActiveTransferLock")
+                ?.apply { setReferenceCounted(false) }
+                ?.also { wakeLock = it })
+            if (wl != null && (!wl.isHeld || now - lastWakeLockRenewMs > WAKELOCK_RENEW_MS)) {
+                wl.acquire(WAKELOCK_SAFETY_TIMEOUT_MS)
+                lastWakeLockRenewMs = now
+            }
+        }
+        runCatching {
+            val wifi = wifiLock ?: (applicationContext.getSystemService(WifiManager::class.java)
+                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "DownloaderX::WifiTransferLock")
+                ?.apply { setReferenceCounted(false) }
+                ?.also { wifiLock = it })
+            if (wifi != null && !wifi.isHeld) {
+                wifi.acquire()
+            }
+        }
+    }
+
+    private fun releaseTransferLocks() {
+        runCatching {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        }
+        runCatching {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        }
+    }
+
+    private fun canPostNotifications(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
     private fun stopSelfSafely() {
         running = false
+        releaseTransferLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
         running = false
+        releaseTransferLocks()
         telemetryJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
@@ -161,6 +235,7 @@ class VeloxDownloadService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openIntent)
             .setProgress(100, progressPercent.coerceAtLeast(0), progressPercent < 0)
             .addAction(
@@ -176,6 +251,9 @@ class VeloxDownloadService : Service() {
         private const val CHANNEL_COMPLETE_ID = "downloaderx_completed"
         private const val NOTIFICATION_ID = 7001
         private const val ACTION_PAUSE_ALL = "dev.velox.downloader.ACTION_PAUSE_ALL"
+        private const val NOTIFY_INTERVAL_MS = 1_050L
+        private const val WAKELOCK_SAFETY_TIMEOUT_MS = 15L * 60L * 1000L // 15 min bounded safety timeout
+        private const val WAKELOCK_RENEW_MS = 10L * 60L * 1000L
 
         @Volatile
         private var running = false

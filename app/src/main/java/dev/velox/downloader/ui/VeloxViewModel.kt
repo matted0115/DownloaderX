@@ -68,7 +68,6 @@ data class VeloxUiState(
     val sortMode: SortMode = SortMode.NEWEST,
     val searchQuery: String = "",
     val settings: VeloxSettings = VeloxSettings(),
-    val telemetry: EngineTelemetry = EngineTelemetry(),
     val localStorageBytes: Long = 0L,
     val availableStorageBytes: Long = -1L
 )
@@ -129,6 +128,8 @@ class VeloxViewModel(
         FilterControls(filter, sort, query, storage.first, storage.second)
     }
 
+    val telemetry: StateFlow<EngineTelemetry> = repository.telemetry
+
     val browserHistory: StateFlow<List<BrowserHistoryEntity>> = repository.browserHistory.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
@@ -138,9 +139,8 @@ class VeloxViewModel(
     val uiState: StateFlow<VeloxUiState> = combine(
         repository.allTasks,
         repository.settings,
-        repository.telemetry,
         filterControls
-    ) { tasks, settings, telemetry, controls ->
+    ) { tasks, settings, controls ->
         val counts = computeFilterCounts(tasks)
         val filtered = applyFilterAndSort(tasks, controls.filter, controls.sortMode, controls.query)
         VeloxUiState(
@@ -151,7 +151,6 @@ class VeloxViewModel(
             sortMode = controls.sortMode,
             searchQuery = controls.query,
             settings = settings,
-            telemetry = telemetry,
             localStorageBytes = controls.localBytes,
             availableStorageBytes = controls.availableBytes
         )

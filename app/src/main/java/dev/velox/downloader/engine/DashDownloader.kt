@@ -20,6 +20,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.xmlpull.v1.XmlPullParser
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.io.StringReader
@@ -390,7 +391,7 @@ class DashDownloader(
                 f
             } else null
 
-            val workerCount = workers.coerceIn(2, 16).coerceAtMost(segmentJobs.size)
+            val workerCount = workers.coerceIn(2, 24).coerceAtMost(segmentJobs.size)
             val channel = Channel<DashSegmentJob>(Channel.UNLIMITED)
             segmentJobs.forEach { channel.trySend(it) }
             channel.close()
@@ -956,11 +957,27 @@ class DashDownloader(
     }
 
     private fun copyFileToStream(src: File, out: FileOutputStream, buf: ByteArray) {
-        src.inputStream().use { inp ->
-            while (true) {
-                val r = inp.read(buf)
-                if (r <= 0) break
-                out.write(buf, 0, r)
+        val len = src.length()
+        if (len <= 0L) return
+        val copied = runCatching {
+            val outCh = out.channel
+            var pos = 0L
+            FileInputStream(src).channel.use { inCh ->
+                while (pos < len) {
+                    val transferred = inCh.transferTo(pos, len - pos, outCh)
+                    if (transferred <= 0L) break
+                    pos += transferred
+                }
+            }
+            pos >= len
+        }.getOrDefault(false)
+        if (!copied) {
+            src.inputStream().use { inp ->
+                while (true) {
+                    val r = inp.read(buf)
+                    if (r <= 0) break
+                    out.write(buf, 0, r)
+                }
             }
         }
     }

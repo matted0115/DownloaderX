@@ -38,6 +38,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as VeloxApplication).downloadEngine.setAppInForeground(true)
+    }
+
+    override fun onStop() {
+        (application as VeloxApplication).downloadEngine.setAppInForeground(false)
+        super.onStop()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {

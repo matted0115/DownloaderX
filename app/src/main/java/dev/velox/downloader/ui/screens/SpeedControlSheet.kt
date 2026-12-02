@@ -33,6 +33,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.velox.downloader.R
+import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.ui.VeloxUiState
 import dev.velox.downloader.ui.components.FormatUtils
 import dev.velox.downloader.ui.components.SpeedSparklineChart
@@ -55,6 +56,7 @@ private val speedLimitPresetsKbps = listOf(
 @Composable
 fun SpeedControlSheet(
     uiState: VeloxUiState,
+    telemetry: EngineTelemetry,
     onSetSpeedLimitKbps: (Long) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -90,14 +92,14 @@ fun SpeedControlSheet(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = FormatUtils.formatSpeed(uiState.telemetry.aggregateSpeedBytesPerSec),
+                        text = FormatUtils.formatSpeed(telemetry.aggregateSpeedBytesPerSec),
                         style = MaterialTheme.typography.displaySmall,
-                        color = if (uiState.telemetry.activeTaskCount > 0) VeloxColors.CyanPrimary else VeloxColors.TextPrimary
+                        color = if (telemetry.activeTaskCount > 0) VeloxColors.CyanPrimary else VeloxColors.TextPrimary
                     )
                 }
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = "${uiState.telemetry.activeThreadCount} active TCP threads",
+                        text = "${telemetry.activeThreadCount} active TCP threads",
                         style = MaterialTheme.typography.labelMedium,
                         color = VeloxColors.SkyGlow
                     )
@@ -110,7 +112,7 @@ fun SpeedControlSheet(
             }
 
             SpeedSparklineChart(
-                samples = uiState.telemetry.aggregateSpeedHistory,
+                samples = telemetry.aggregateSpeedHistory,
                 showPeakLabel = true,
                 modifier = Modifier.height(116.dp)
             )

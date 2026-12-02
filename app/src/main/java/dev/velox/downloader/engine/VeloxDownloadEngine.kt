@@ -7,6 +7,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
+import dev.velox.downloader.data.db.SegmentCheckpoint
 import dev.velox.downloader.data.db.VeloxDao
 import dev.velox.downloader.data.model.ArticleExportFormat
 import dev.velox.downloader.data.model.ArticleExportOptions
@@ -50,9 +51,11 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -166,17 +169,32 @@ class VeloxDownloadEngine(
     @Volatile
     private var currentSettings: VeloxSettings = VeloxSettings()
     private var telemetryJob: Job? = null
+    private val appInForeground = AtomicBoolean(true)
+    private val foregroundServiceActive = AtomicBoolean(false)
+
+    fun hasActiveTasks(): Boolean = activeHandles.isNotEmpty()
+
+    fun setAppInForeground(inForeground: Boolean) {
+        appInForeground.set(inForeground)
+    }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            engineScope.launch {
+                val unmetered = isOnUnmeteredWifi()
+                resumeNetworkWaitingTasks(allowWifiTasks = !currentSettings.wifiOnly || unmetered)
+            }
+        }
+
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            if (!currentSettings.wifiOnly) return
             val unmetered = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             engineScope.launch {
-                if (!unmetered && activeHandles.isNotEmpty()) {
+                if (currentSettings.wifiOnly && !unmetered && activeHandles.isNotEmpty()) {
                     pauseAllInternal(WIFI_WAIT_REASON)
-                } else if (unmetered) {
-                    resumeWifiWaitingTasks()
+                } else if (hasInternet) {
+                    resumeNetworkWaitingTasks(allowWifiTasks = !currentSettings.wifiOnly || unmetered)
                 }
             }
         }
@@ -233,23 +251,30 @@ class VeloxDownloadEngine(
 
     /**
      * Runs strictly while active downloads exist; sleeps completely when queue is idle.
+     * Adapts sampling cadence to 300ms in foreground (silky 120Hz UI) and 1200ms in background/screen-off
+     * to slash CPU wakeups & battery usage, while batching Room writes into a single @Transaction every ~4s.
      */
     private suspend fun CoroutineScope.runTelemetryLoop() {
         var lastSampleMs = System.currentTimeMillis()
-        var dbFlushCounter = 0
+        var lastDbFlushMs = lastSampleMs
+        var lastBatteryCheckMs = 0L
 
         while (isActive && activeHandles.isNotEmpty()) {
-            delay(250L)
+            val tickMs = if (appInForeground.get()) FOREGROUND_TELEMETRY_MS else BACKGROUND_TELEMETRY_MS
+            delay(tickMs)
             if (activeHandles.isEmpty()) break
 
             val now = System.currentTimeMillis()
             val elapsed = (now - lastSampleMs).coerceAtLeast(100L)
             lastSampleMs = now
 
-            // Check low battery periodically (~3s cadence)
-            if (dbFlushCounter == 0 && currentSettings.pauseOnLowBattery && isBatteryCriticallyLow()) {
-                pauseAllInternal(LOW_BATTERY_REASON)
-                break
+            // Check low battery calmly (~10s cadence) to avoid redundant BroadcastReceiver queries
+            if (currentSettings.pauseOnLowBattery && now - lastBatteryCheckMs >= BATTERY_CHECK_INTERVAL_MS) {
+                lastBatteryCheckMs = now
+                if (isBatteryCriticallyLow()) {
+                    pauseAllInternal(LOW_BATTERY_REASON)
+                    break
+                }
             }
 
             val activeIds = activeHandles.keys.toSet()
@@ -257,8 +282,8 @@ class VeloxDownloadEngine(
 
             var totalActiveThreads = 0
             val metricsMap = HashMap<Long, TaskLiveMetrics>(activeHandles.size)
-            dbFlushCounter++
-            val shouldFlushDb = dbFlushCounter >= 4 // ~1s Room checkpoint cadence
+            val shouldFlushDb = (now - lastDbFlushMs) >= DB_CHECKPOINT_INTERVAL_MS
+            if (shouldFlushDb) lastDbFlushMs = now
 
             for ((taskId, handle) in activeHandles) {
                 val total = handle.totalBytes.get()
@@ -306,19 +331,22 @@ class VeloxDownloadEngine(
                 )
 
                 if (shouldFlushDb) {
-                    dao.updateTaskProgress(taskId, downloaded, taskSpeed)
-                    for (seg in segments) {
+                    val checkpoints = segments.map { seg ->
                         val state = when {
                             seg.done.get() -> SegmentState.DONE
                             seg.active.get() -> SegmentState.ACTIVE
                             else -> SegmentState.PENDING
                         }
-                        dao.updateSegmentProgress(seg.id, seg.currentByte.get(), seg.endByte.get(), state)
+                        SegmentCheckpoint(
+                            segmentId = seg.id,
+                            currentByte = seg.currentByte.get(),
+                            endByte = seg.endByte.get(),
+                            state = state
+                        )
                     }
+                    dao.checkpointTaskAndSegments(taskId, downloaded, taskSpeed, checkpoints)
                 }
             }
-
-            if (shouldFlushDb) dbFlushCounter = 0
 
             _telemetry.value = EngineTelemetry(
                 aggregateSpeedBytesPerSec = globalSpeed,
@@ -327,7 +355,6 @@ class VeloxDownloadEngine(
                 aggregateSpeedHistory = speedTracker.globalHistorySnapshot(),
                 taskMetrics = metricsMap
             )
-            syncForegroundService(activeHandles.size)
         }
 
         // Clean idle reset -> zero further emissions until next active download
@@ -1196,11 +1223,13 @@ class VeloxDownloadEngine(
         syncForegroundService(0)
     }
 
-    private suspend fun resumeWifiWaitingTasks() {
+    private suspend fun resumeNetworkWaitingTasks(allowWifiTasks: Boolean) {
         val paused = dao.getTasksByStatus(DownloadStatus.PAUSED)
         var resumedAny = false
         for (task in paused) {
-            if (task.errorMessage == WIFI_WAIT_REASON) {
+            val shouldResume = (allowWifiTasks && task.errorMessage == WIFI_WAIT_REASON) ||
+                (currentSettings.autoRetry && task.errorMessage == NETWORK_WAIT_REASON && allowWifiTasks)
+            if (shouldResume) {
                 dao.updateTaskStatus(task.id, DownloadStatus.QUEUED, "")
                 resumedAny = true
             }
@@ -1253,8 +1282,13 @@ class VeloxDownloadEngine(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                val msg = t.message?.take(220) ?: "Transfer interrupted"
-                dao.updateTaskStatus(taskId, DownloadStatus.FAILED, msg)
+                val isNetworkDrop = (t is IOException || t.cause is IOException) && !hasActiveInternet()
+                if (isNetworkDrop && currentSettings.autoRetry) {
+                    dao.updateTaskStatus(taskId, DownloadStatus.PAUSED, NETWORK_WAIT_REASON)
+                } else {
+                    val msg = t.message?.take(220) ?: "Transfer interrupted"
+                    dao.updateTaskStatus(taskId, DownloadStatus.FAILED, msg)
+                }
             } finally {
                 activeHandles.remove(taskId)
                 speedTracker.clearTask(taskId)
@@ -1370,7 +1404,7 @@ class VeloxDownloadEngine(
                 userAgent = task.userAgent,
                 referer = task.referer,
                 cookieHeader = task.cookieHeader,
-                maxParallelWorkers = task.segmentCount.coerceIn(6, 20),
+                maxParallelWorkers = task.segmentCount.coerceIn(6, 24),
                 autoRetry = settings.autoRetry,
                 registerCall = registerCall,
                 unregisterCall = unregisterCall,
@@ -1391,7 +1425,7 @@ class VeloxDownloadEngine(
                 userAgent = task.userAgent,
                 referer = task.referer,
                 cookieHeader = task.cookieHeader,
-                maxParallelWorkers = task.segmentCount.coerceIn(6, 20),
+                maxParallelWorkers = task.segmentCount.coerceIn(6, 24),
                 autoRetry = settings.autoRetry,
                 registerCall = registerCall,
                 unregisterCall = unregisterCall,
@@ -1495,6 +1529,13 @@ class VeloxDownloadEngine(
             }
     }
 
+    private fun hasActiveInternet(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
     private fun isOnUnmeteredWifi(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
         val network = cm.activeNetwork ?: return false
@@ -1517,15 +1558,24 @@ class VeloxDownloadEngine(
 
     private fun syncForegroundService(activeCount: Int) {
         if (activeCount > 0) {
-            VeloxDownloadService.start(context)
+            if (foregroundServiceActive.compareAndSet(false, true)) {
+                VeloxDownloadService.start(context)
+            }
         } else {
-            VeloxDownloadService.stop(context)
+            if (foregroundServiceActive.compareAndSet(true, false)) {
+                VeloxDownloadService.stop(context)
+            }
         }
     }
 
     companion object {
         private const val WIFI_WAIT_REASON = "Waiting for Wi-Fi connection"
+        private const val NETWORK_WAIT_REASON = "Waiting for network to return"
         private const val LOW_BATTERY_REASON = "Paused — low battery (<15%)"
+        private const val FOREGROUND_TELEMETRY_MS = 300L
+        private const val BACKGROUND_TELEMETRY_MS = 1_200L
+        private const val DB_CHECKPOINT_INTERVAL_MS = 4_000L
+        private const val BATTERY_CHECK_INTERVAL_MS = 10_000L
         private const val PROBE_CACHE_TTL_MS = 90_000L
         private const val MAX_HTML_FETCH_BYTES = 6 * 1024 * 1024
     }

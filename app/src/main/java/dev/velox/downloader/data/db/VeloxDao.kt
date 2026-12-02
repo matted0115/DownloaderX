@@ -15,6 +15,13 @@ import dev.velox.downloader.data.model.SegmentState
 import dev.velox.downloader.data.model.TaskWithSegments
 import kotlinx.coroutines.flow.Flow
 
+data class SegmentCheckpoint(
+    val segmentId: Long,
+    val currentByte: Long,
+    val endByte: Long,
+    val state: SegmentState
+)
+
 @Dao
 interface VeloxDao {
 
@@ -70,6 +77,23 @@ interface VeloxDao {
         "UPDATE download_tasks SET downloadedBytes = :downloadedBytes, peakSpeedBytesPerSec = CASE WHEN :speed > peakSpeedBytesPerSec THEN :speed ELSE peakSpeedBytesPerSec END WHERE id = :taskId"
     )
     suspend fun updateTaskProgress(taskId: Long, downloadedBytes: Long, speed: Long)
+
+    /**
+     * Commits task progress and all segment offsets in a single atomic SQLite transaction
+     * to avoid 32+ separate invalidations per checkpoint (massive smoothness & battery win).
+     */
+    @Transaction
+    suspend fun checkpointTaskAndSegments(
+        taskId: Long,
+        downloadedBytes: Long,
+        speed: Long,
+        segments: List<SegmentCheckpoint>
+    ) {
+        updateTaskProgress(taskId, downloadedBytes, speed)
+        for (seg in segments) {
+            updateSegmentProgress(seg.segmentId, seg.currentByte, seg.endByte, seg.state)
+        }
+    }
 
     @Query("UPDATE download_tasks SET status = :status, errorMessage = :errorMessage WHERE id = :taskId")
     suspend fun updateTaskStatus(taskId: Long, status: DownloadStatus, errorMessage: String = "")

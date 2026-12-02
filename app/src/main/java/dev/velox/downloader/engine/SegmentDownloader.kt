@@ -1,5 +1,6 @@
 package dev.velox.downloader.engine
 
+import dev.velox.downloader.data.db.SegmentCheckpoint
 import dev.velox.downloader.data.db.VeloxDao
 import dev.velox.downloader.data.model.DownloadSegmentEntity
 import dev.velox.downloader.data.model.DownloadTaskEntity
@@ -219,16 +220,17 @@ internal class SegmentDownloader(
                                     lastWorkerSpeed = segment.recentBytesPerSec.get()
                                     rateLimitStrikes = 0
                                 } catch (_: RateLimitedWorkerException) {
-                                    // Put unfinished segment back for surviving peers; retry twice with jittered backoff before shedding worker
-                                    if (!segment.done.get()) {
-                                        stealMutex.withLock { pendingQueue.addLast(segment) }
+                                    // Put unfinished segment back for surviving peers; never shed if pending work remains and peers are low
+                                    val stillHasPending = stealMutex.withLock {
+                                        if (!segment.done.get()) pendingQueue.addLast(segment)
+                                        pendingQueue.isNotEmpty()
                                     }
                                     rateLimitStrikes++
-                                    if (rateLimitStrikes >= 3 && activeWorkersCount.get() > minRetainedWorkers) {
+                                    if (rateLimitStrikes >= 3 && activeWorkersCount.get() > minRetainedWorkers && !stillHasPending) {
                                         break
                                     } else {
                                         val jitter = ((workerIdx * 97) % 350).toLong()
-                                        delay((650L * rateLimitStrikes).coerceAtMost(2_200L) + jitter)
+                                        delay((650L * rateLimitStrikes).coerceAtMost(2_400L) + jitter)
                                     }
                                 }
                             }
@@ -239,14 +241,39 @@ internal class SegmentDownloader(
                 }
                 workers.awaitAll()
             }
+
+            // Bulletproof recovery sweep: if any segment remained unfinished due to transient 429/503 shedding, finish it cleanly
+            val stranded = segmentsList.filter { !it.done.get() }
+            if (stranded.isNotEmpty()) {
+                coroutineContext.ensureActive()
+                delay(500L)
+                for (seg in stranded) {
+                    coroutineContext.ensureActive()
+                    if (!seg.done.get()) {
+                        downloadSegmentRange(
+                            task = task,
+                            partFile = partFile,
+                            segment = seg,
+                            allSegments = segmentsList,
+                            bufferSizeBytes = bufferSizeBytes,
+                            registerCall = registerCall,
+                            unregisterCall = unregisterCall
+                        )
+                    }
+                }
+            }
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
                 val totalDone = segmentsList.sumOf { it.downloadedBytes() }
-                dao.updateTaskProgress(task.id, totalDone, 0L)
-                for (seg in segmentsList) {
-                    val state = if (seg.done.get()) SegmentState.DONE else SegmentState.PENDING
-                    dao.updateSegmentProgress(seg.id, seg.currentByte.get(), seg.endByte.get(), state)
+                val checkpoints = segmentsList.map { seg ->
+                    SegmentCheckpoint(
+                        segmentId = seg.id,
+                        currentByte = seg.currentByte.get(),
+                        endByte = seg.endByte.get(),
+                        state = if (seg.done.get()) SegmentState.DONE else SegmentState.PENDING
+                    )
                 }
+                dao.checkpointTaskAndSegments(task.id, totalDone, 0L, checkpoints)
             }
         }
 

@@ -1,9 +1,11 @@
 package dev.velox.downloader.ui.screens
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Message
 import android.util.Base64
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
@@ -38,6 +40,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Close
@@ -45,13 +48,17 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FiberManualRecord
+import androidx.compose.material.icons.rounded.FindInPage
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.DropdownMenu
@@ -159,6 +166,32 @@ fun BrowserScreen(
     var canGoForward by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
+    // Multi-Tab Lightweight State (single active WebView for near-zero background RAM & battery drain)
+    val tabs = remember {
+        mutableStateListOf(
+            BrowserTabState(
+                id = UUID.randomUUID().toString(),
+                url = initialUrl.orEmpty(),
+                title = if (initialUrl.isNullOrBlank()) "New Tab" else FormatUtils.hostFromUrl(initialUrl)
+            )
+        )
+    }
+    var activeTabId by remember { mutableStateOf(tabs.first().id) }
+    var showTabsSheet by remember { mutableStateOf(false) }
+
+    // Find-in-Page state
+    var findBarVisible by remember { mutableStateOf(false) }
+    var findQuery by remember { mutableStateOf("") }
+    var findActiveMatch by remember { mutableIntStateOf(0) }
+    var findTotalMatches by remember { mutableIntStateOf(0) }
+
+    // Fullscreen HTML5 Video state
+    var customVideoView by remember { mutableStateOf<View?>(null) }
+    var customViewCallback by remember { mutableStateOf<WebChromeClient.CustomViewCallback?>(null) }
+
+    // Long-press Link / Image context sheet state (url to isImage)
+    var longPressTarget by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
     // Interactive Pop-up Window state
     var activePopupView by remember { mutableStateOf<WebView?>(null) }
     var popupUrlDisplay by remember { mutableStateOf("") }
@@ -175,6 +208,34 @@ fun BrowserScreen(
     val stagedBlobs = remember { ConcurrentHashMap<String, StagedBlobTransfer>() }
 
     val isBookmarked = currentUrl.isNotBlank() && bookmarks.any { it.url.equals(currentUrl, ignoreCase = true) }
+
+    fun syncActiveTab(url: String, title: String) {
+        val idx = tabs.indexOfFirst { it.id == activeTabId }
+        if (idx >= 0) {
+            val existing = tabs[idx]
+            val resolvedTitle = title.ifBlank {
+                if (url.isBlank()) "New Tab" else FormatUtils.hostFromUrl(url)
+            }
+            if (existing.url != url || existing.title != resolvedTitle) {
+                tabs[idx] = existing.copy(url = url, title = resolvedTitle)
+            }
+        }
+    }
+
+    fun closeFindBar() {
+        findBarVisible = false
+        findQuery = ""
+        findActiveMatch = 0
+        findTotalMatches = 0
+        runCatching { webViewRef?.clearMatches() }
+    }
+
+    fun exitFullscreenVideo() {
+        val cb = customViewCallback
+        customVideoView = null
+        customViewCallback = null
+        runCatching { cb?.onCustomViewHidden() }
+    }
 
     fun addSniffedUnique(resource: SniffedResource) {
         if (sniffedList.none { it.url == resource.url }) {
@@ -207,12 +268,67 @@ fun BrowserScreen(
             else -> "https://duckduckgo.com/?q=${URLEncoder.encode(trimmed, "UTF-8")}"
         }
         closeActivePopup()
+        closeFindBar()
         addressText = target
         currentUrl = target
+        pageTitle = FormatUtils.hostFromUrl(target)
+        syncActiveTab(target, pageTitle)
         onUrlChanged(target)
         sniffedList.clear()
         webViewRef?.loadUrl(target)
         focusManager.clearFocus()
+    }
+
+    fun selectTab(tabId: String) {
+        val targetTab = tabs.firstOrNull { it.id == tabId } ?: return
+        activeTabId = targetTab.id
+        showTabsSheet = false
+        closeActivePopup()
+        closeFindBar()
+        exitFullscreenVideo()
+        sniffedList.clear()
+        currentUrl = targetTab.url
+        addressText = targetTab.url
+        pageTitle = targetTab.title
+        canGoBack = false
+        canGoForward = false
+        onUrlChanged(targetTab.url.ifBlank { null })
+        if (targetTab.url.isNotBlank()) {
+            webViewRef?.loadUrl(targetTab.url)
+        }
+    }
+
+    fun openNewTab(url: String = "") {
+        val cleanUrl = url.trim()
+        val newTab = BrowserTabState(
+            id = UUID.randomUUID().toString(),
+            url = cleanUrl,
+            title = if (cleanUrl.isBlank()) "New Tab" else FormatUtils.hostFromUrl(cleanUrl)
+        )
+        tabs.add(0, newTab)
+        if (tabs.size > 20) tabs.removeAt(tabs.lastIndex)
+        selectTab(newTab.id)
+    }
+
+    fun closeTab(tabId: String) {
+        val idx = tabs.indexOfFirst { it.id == tabId }
+        if (idx < 0) return
+        tabs.removeAt(idx)
+        if (tabs.isEmpty()) {
+            val fresh = BrowserTabState(id = UUID.randomUUID().toString())
+            tabs.add(fresh)
+            selectTab(fresh.id)
+        } else if (tabId == activeTabId) {
+            val next = tabs[idx.coerceAtMost(tabs.lastIndex)]
+            selectTab(next.id)
+        }
+    }
+
+    fun closeAllTabs() {
+        tabs.clear()
+        val fresh = BrowserTabState(id = UUID.randomUUID().toString())
+        tabs.add(fresh)
+        selectTab(fresh.id)
     }
 
     fun handleBlobOrDataDownload(webView: WebView?, url: String, contentDisposition: String?, mimeType: String?) {
@@ -485,8 +601,12 @@ fun BrowserScreen(
         }
     }
 
-    BackHandler(enabled = popupVisible || canGoBack || currentUrl.isNotBlank()) {
-        if (popupVisible) {
+    BackHandler(enabled = customVideoView != null || findBarVisible || popupVisible || canGoBack || currentUrl.isNotBlank()) {
+        if (customVideoView != null) {
+            exitFullscreenVideo()
+        } else if (findBarVisible) {
+            closeFindBar()
+        } else if (popupVisible) {
             val pop = activePopupView
             if (pop != null && pop.canGoBack()) {
                 pop.goBack()
@@ -498,6 +618,8 @@ fun BrowserScreen(
         } else {
             currentUrl = ""
             addressText = ""
+            pageTitle = "New Tab"
+            syncActiveTab("", "New Tab")
             onUrlChanged(null)
             sniffedList.clear()
         }
@@ -505,6 +627,7 @@ fun BrowserScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            exitFullscreenVideo()
             stagedBlobs.values.forEach {
                 runCatching { it.outStream.close() }
                 runCatching { it.tempFile.delete() }
@@ -522,12 +645,13 @@ fun BrowserScreen(
         }
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(VeloxColors.PitchBlack)
-            .statusBarsPadding()
-    ) {
+    Box(modifier = modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(VeloxColors.PitchBlack)
+                .statusBarsPadding()
+        ) {
         // Clean Slim Top Address Bar (gives maximum space to webpage reading)
         Row(
             modifier = Modifier
@@ -585,6 +709,29 @@ fun BrowserScreen(
                 }
             }
 
+            // Tab Switcher Counter Pill
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(VeloxColors.ObsidianCard)
+                    .border(
+                        1.5.dp,
+                        if (tabs.size > 1) VeloxColors.CyanPrimary.copy(alpha = 0.7f) else VeloxColors.HairlineBorder,
+                        RoundedCornerShape(12.dp)
+                    )
+                    .clickable { showTabsSheet = true }
+                    .testTag("browser_tabs_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (tabs.size > 99) "99" else tabs.size.toString(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (tabs.size > 1) VeloxColors.CyanPrimary else VeloxColors.TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
             IconButton(
                 onClick = {
                     val wv = webViewRef
@@ -592,7 +739,7 @@ fun BrowserScreen(
                     else if (currentUrl.isNotBlank()) wv?.reload()
                     else navigateToInput(addressText)
                 },
-                modifier = Modifier.size(40.dp).testTag("browser_reload_button")
+                modifier = Modifier.size(38.dp).testTag("browser_reload_button")
             ) {
                 Icon(
                     imageVector = if (isLoading) Icons.Rounded.Close else Icons.Rounded.Refresh,
@@ -605,7 +752,7 @@ fun BrowserScreen(
             Box {
                 IconButton(
                     onClick = { showToolsMenu = true },
-                    modifier = Modifier.size(40.dp).testTag("browser_tools_menu_button")
+                    modifier = Modifier.size(38.dp).testTag("browser_tools_menu_button")
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.MoreVert,
@@ -619,7 +766,23 @@ fun BrowserScreen(
                     onDismissRequest = { showToolsMenu = false },
                     containerColor = VeloxColors.ObsidianElevated
                 ) {
+                    DropdownMenuItem(
+                        text = { Text("New Tab", color = VeloxColors.TextPrimary) },
+                        leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null, tint = VeloxColors.CyanPrimary) },
+                        onClick = {
+                            showToolsMenu = false
+                            openNewTab()
+                        }
+                    )
                     if (currentUrl.isNotBlank()) {
+                        DropdownMenuItem(
+                            text = { Text("Find in Page", color = VeloxColors.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Rounded.FindInPage, contentDescription = null, tint = VeloxColors.CyanPrimary) },
+                            onClick = {
+                                showToolsMenu = false
+                                findBarVisible = true
+                            }
+                        )
                         DropdownMenuItem(
                             text = { Text("Scan Gallery & Media", color = VeloxColors.TextPrimary) },
                             leadingIcon = { Icon(Icons.Rounded.Radar, contentDescription = null, tint = VeloxColors.CyanPrimary) },
@@ -662,6 +825,21 @@ fun BrowserScreen(
                             }
                         )
                         DropdownMenuItem(
+                            text = { Text("Share Page", color = VeloxColors.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null, tint = VeloxColors.TextSecondary) },
+                            onClick = {
+                                showToolsMenu = false
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, pageTitle.ifBlank { currentUrl })
+                                    putExtra(Intent.EXTRA_TEXT, currentUrl)
+                                }
+                                runCatching {
+                                    context.startActivity(Intent.createChooser(shareIntent, "Share webpage"))
+                                }
+                            }
+                        )
+                        DropdownMenuItem(
                             text = { Text("Copy Current URL", color = VeloxColors.TextPrimary) },
                             leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = VeloxColors.TextSecondary) },
                             onClick = {
@@ -693,6 +871,85 @@ fun BrowserScreen(
                             showHistorySheet = true
                         }
                     )
+                }
+            }
+        }
+
+        // Inline Find-in-Page Bar (docked strictly outside webpage viewport)
+        if (findBarVisible && currentUrl.isNotBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(VeloxColors.ObsidianSurface)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(VeloxColors.ObsidianCard)
+                        .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.FindInPage, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (findQuery.isEmpty()) {
+                            Text("Find in page…", style = MaterialTheme.typography.bodySmall, color = VeloxColors.TextTertiary)
+                        }
+                        BasicTextField(
+                            value = findQuery,
+                            onValueChange = { q ->
+                                findQuery = q
+                                if (q.isBlank()) {
+                                    findActiveMatch = 0
+                                    findTotalMatches = 0
+                                    webViewRef?.clearMatches()
+                                } else {
+                                    webViewRef?.findAllAsync(q)
+                                }
+                            },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(color = VeloxColors.TextPrimary),
+                            cursorBrush = SolidColor(VeloxColors.CyanPrimary),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = {
+                                if (findQuery.isNotBlank()) webViewRef?.findNext(true)
+                            }),
+                            modifier = Modifier.fillMaxWidth().testTag("browser_find_input")
+                        )
+                    }
+                    if (findQuery.isNotBlank()) {
+                        Text(
+                            text = "$findActiveMatch/$findTotalMatches",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (findTotalMatches > 0) VeloxColors.CyanPrimary else VeloxColors.TextTertiary
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = { webViewRef?.findNext(false) },
+                    enabled = findTotalMatches > 0,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Previous match", tint = if (findTotalMatches > 0) VeloxColors.TextPrimary else VeloxColors.TextTertiary, modifier = Modifier.size(20.dp))
+                }
+                IconButton(
+                    onClick = { webViewRef?.findNext(true) },
+                    enabled = findTotalMatches > 0,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Next match", tint = if (findTotalMatches > 0) VeloxColors.TextPrimary else VeloxColors.TextTertiary, modifier = Modifier.size(20.dp))
+                }
+                IconButton(
+                    onClick = { closeFindBar() },
+                    modifier = Modifier.size(36.dp).testTag("browser_find_close")
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close find", tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -764,6 +1021,28 @@ fun BrowserScreen(
 
                             addJavascriptInterface(createCaptureBridge(this@main, isPopup = false), "DownloaderXBridge")
 
+                            setFindListener { activeMatchOrdinal, numberOfMatches, _ ->
+                                post {
+                                    findActiveMatch = if (numberOfMatches > 0) activeMatchOrdinal + 1 else 0
+                                    findTotalMatches = numberOfMatches
+                                }
+                            }
+
+                            setOnLongClickListener {
+                                val result = hitTestResult
+                                val extra = result.extra
+                                if (!extra.isNullOrBlank() && (extra.startsWith("http://", true) || extra.startsWith("https://", true))) {
+                                    val isImg = result.type == WebView.HitTestResult.IMAGE_TYPE ||
+                                        result.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+                                    val isLink = result.type == WebView.HitTestResult.SRC_ANCHOR_TYPE || isImg
+                                    if (isLink) {
+                                        longPressTarget = extra to isImg
+                                        return@setOnLongClickListener true
+                                    }
+                                }
+                                false
+                            }
+
                             setDownloadListener(
                                 DownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
                                     post {
@@ -797,6 +1076,7 @@ fun BrowserScreen(
                                     if (!url.isNullOrBlank()) {
                                         currentUrl = url
                                         addressText = url
+                                        syncActiveTab(url, pageTitle)
                                         onUrlChanged(url)
                                     }
                                     canGoBack = view?.canGoBack() == true
@@ -812,6 +1092,7 @@ fun BrowserScreen(
                                     }
                                     val resolvedTitle = view?.title.orEmpty()
                                     pageTitle = resolvedTitle
+                                    syncActiveTab(url.orEmpty().ifBlank { currentUrl }, resolvedTitle)
                                     canGoBack = view?.canGoBack() == true
                                     canGoForward = view?.canGoForward() == true
                                     if (!url.isNullOrBlank() && (url.startsWith("http://", true) || url.startsWith("https://", true))) {
@@ -848,10 +1129,24 @@ fun BrowserScreen(
                                 override fun onReceivedTitle(view: WebView?, title: String?) {
                                     if (!title.isNullOrBlank()) {
                                         pageTitle = title
+                                        syncActiveTab(currentUrl, title)
                                         if (currentUrl.startsWith("http://", true) || currentUrl.startsWith("https://", true)) {
                                             onRecordHistory(currentUrl, title)
                                         }
                                     }
+                                }
+
+                                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                                    if (customVideoView != null) {
+                                        callback?.onCustomViewHidden()
+                                        return
+                                    }
+                                    customVideoView = view
+                                    customViewCallback = callback
+                                }
+
+                                override fun onHideCustomView() {
+                                    exitFullscreenVideo()
                                 }
 
                                 override fun onCreateWindow(
@@ -988,6 +1283,14 @@ fun BrowserScreen(
                             webViewRef = this@main
                             loadUrl(currentUrl)
                         }
+                    },
+                    onRelease = { wv ->
+                        runCatching {
+                            wv.stopLoading()
+                            wv.removeJavascriptInterface("DownloaderXBridge")
+                            wv.destroy()
+                        }
+                        if (webViewRef === wv) webViewRef = null
                     }
                 )
             }
@@ -1114,6 +1417,8 @@ fun BrowserScreen(
                             } else {
                                 currentUrl = ""
                                 addressText = ""
+                                pageTitle = "New Tab"
+                                syncActiveTab("", "New Tab")
                                 onUrlChanged(null)
                                 sniffedList.clear()
                             }
@@ -1217,6 +1522,80 @@ fun BrowserScreen(
                 }
             }
         }
+        }
+
+        // Fullscreen HTML5 Video Overlay
+        val fsVideo = customVideoView
+        if (fsVideo != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(VeloxColors.PitchBlack)
+            ) {
+                AndroidView(
+                    factory = {
+                        (fsVideo.parent as? ViewGroup)?.removeView(fsVideo)
+                        fsVideo
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+                IconButton(
+                    onClick = { exitFullscreenVideo() },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(12.dp)
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(VeloxColors.PitchBlack.copy(alpha = 0.65f))
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Exit fullscreen video", tint = VeloxColors.TextPrimary)
+                }
+            }
+        }
+    }
+
+    if (showTabsSheet) {
+        BrowserTabsSheet(
+            tabs = tabs.toList(),
+            activeTabId = activeTabId,
+            onSelectTab = { selectTab(it) },
+            onNewTab = { openNewTab() },
+            onCloseTab = { closeTab(it) },
+            onCloseAllTabs = { closeAllTabs() },
+            onDismiss = { showTabsSheet = false }
+        )
+    }
+
+    longPressTarget?.let { (targetUrl, isImg) ->
+        BrowserLongPressSheet(
+            targetUrl = targetUrl,
+            isImage = isImg,
+            onDownload = {
+                longPressTarget = null
+                val ua = runCatching { webViewRef?.settings?.userAgentString }.getOrNull()
+                handleCapturedHttpDownload(
+                    sourceWebView = webViewRef,
+                    url = targetUrl,
+                    userAgent = ua,
+                    contentDisposition = null,
+                    mimeType = if (isImg) "image/*" else null,
+                    contentLength = -1L,
+                    refererOverride = currentUrl,
+                    isPopup = false
+                )
+            },
+            onOpenInNewTab = {
+                longPressTarget = null
+                openNewTab(targetUrl)
+            },
+            onCopyUrl = {
+                longPressTarget = null
+                FormatUtils.copyToClipboard(context, "Link URL", targetUrl)
+                onBannerMessage("Link copied")
+            },
+            onDismiss = { longPressTarget = null }
+        )
     }
 
     if (showHistorySheet) {
