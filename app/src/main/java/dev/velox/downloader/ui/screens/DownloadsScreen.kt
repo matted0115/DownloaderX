@@ -1136,9 +1136,36 @@ private fun TransferCard(
                     Spacer(modifier = Modifier.height(3.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         StatusPill(status = task.status)
+                        val engineBadge = remember(task.isDashStream, task.isHlsStream, isLiveProtocol, task.fileName) {
+                            when {
+                                isLiveProtocol -> "LIVE"
+                                task.isDashStream -> "DASH"
+                                task.isHlsStream -> "HLS"
+                                else -> task.fileName.substringAfterLast('.', "")
+                                    .takeIf { it.length in 2..5 && it.all { ch -> ch.isLetterOrDigit() } }
+                                    ?.uppercase()
+                                    .orEmpty()
+                            }
+                        }
+                        if (engineBadge.isNotBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(VeloxColors.ObsidianElevated)
+                                    .border(0.5.dp, VeloxColors.HairlineBorder, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            ) {
+                                Text(
+                                    text = engineBadge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (task.isDashStream || task.isHlsStream || isLiveProtocol) VeloxColors.VioletAccent else VeloxColors.TextSecondary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
                         Text(
                             text = FormatUtils.hostFromUrl(task.url),
                             style = MaterialTheme.typography.bodySmall,

@@ -13,7 +13,12 @@ import java.nio.charset.StandardCharsets
 object UrlParser {
 
     private val rangePattern = Regex("""\[(\d+)-(\d+)]""")
+    private val alphaRangePattern = Regex("""\[([a-zA-Z])-([a-zA-Z])]""")
     private val inlineUrlPattern = Regex("""(?:https?|rtmps?|rtsps?|mmsh?|srt|udp)://[^\s<>"{}|\\^`']+""", RegexOption.IGNORE_CASE)
+    private val trackingParamNames = setOf(
+        "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
+        "fbclid", "gclid", "dclid", "msclkid", "igshid", "mc_cid", "mc_eid", "ref_src", "si"
+    )
     private val filenameStarPattern = Regex("""filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)""")
     private val filenameQuotedPattern = Regex("""filename\s*=\s*"([^"]+)"""")
     private val filenameBarePattern = Regex("""filename\s*=\s*([^;\r\n]+)""")
@@ -113,18 +118,49 @@ object UrlParser {
     }
 
     fun expandUrlRange(url: String, maxExpansion: Int = 100): List<String> {
-        val match = rangePattern.find(url) ?: return listOf(url)
-        val startStr = match.groupValues[1]
-        val endStr = match.groupValues[2]
-        val start = startStr.toIntOrNull() ?: return listOf(url)
-        val end = endStr.toIntOrNull() ?: return listOf(url)
-        if (end < start || (end - start + 1) > maxExpansion) return listOf(url)
+        val numMatch = rangePattern.find(url)
+        if (numMatch != null) {
+            val startStr = numMatch.groupValues[1]
+            val endStr = numMatch.groupValues[2]
+            val start = startStr.toIntOrNull() ?: return listOf(url)
+            val end = endStr.toIntOrNull() ?: return listOf(url)
+            if (end < start || (end - start + 1) > maxExpansion) return listOf(url)
 
-        val padWidth = if (startStr.startsWith("0") && startStr.length > 1) startStr.length else 0
-        return (start..end).map { num ->
-            val formatted = if (padWidth > 0) num.toString().padStart(padWidth, '0') else num.toString()
-            url.replaceRange(match.range, formatted)
+            val padWidth = if (startStr.startsWith("0") && startStr.length > 1) startStr.length else 0
+            return (start..end).map { num ->
+                val formatted = if (padWidth > 0) num.toString().padStart(padWidth, '0') else num.toString()
+                url.replaceRange(numMatch.range, formatted)
+            }
         }
+        val alphaMatch = alphaRangePattern.find(url)
+        if (alphaMatch != null) {
+            val startCh = alphaMatch.groupValues[1].firstOrNull() ?: return listOf(url)
+            val endCh = alphaMatch.groupValues[2].firstOrNull() ?: return listOf(url)
+            val sameCase = (startCh.isLowerCase() && endCh.isLowerCase()) || (startCh.isUpperCase() && endCh.isUpperCase())
+            if (sameCase && endCh >= startCh && (endCh - startCh + 1) <= maxExpansion) {
+                return (startCh..endCh).map { ch -> url.replaceRange(alphaMatch.range, ch.toString()) }
+            }
+        }
+        return listOf(url)
+    }
+
+    /**
+     * Strips passive analytics/tracking query parameters (utm_*, fbclid, gclid, etc.)
+     * while preserving authentication tokens, signatures, and content parameters untouched.
+     */
+    fun stripTrackingParameters(url: String): String {
+        val qIdx = url.indexOf('?')
+        if (qIdx < 0) return url
+        val hashIdx = url.indexOf('#', startIndex = qIdx)
+        val base = url.substring(0, qIdx)
+        val query = if (hashIdx >= 0) url.substring(qIdx + 1, hashIdx) else url.substring(qIdx + 1)
+        val fragment = if (hashIdx >= 0) url.substring(hashIdx) else ""
+        if (query.isBlank()) return url
+        val kept = query.split('&').filter { pair ->
+            val key = pair.substringBefore('=').lowercase()
+            key.isNotBlank() && key !in trackingParamNames && !key.startsWith("utm_")
+        }
+        return if (kept.isEmpty()) "$base$fragment" else "$base?${kept.joinToString("&")}$fragment"
     }
 
     fun extractFileName(

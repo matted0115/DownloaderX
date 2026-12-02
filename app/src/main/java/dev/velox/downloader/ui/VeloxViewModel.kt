@@ -585,7 +585,6 @@ class VeloxViewModel(
     suspend fun inspectLocalMedia(taskId: Long): MediaCodecDetails = repository.inspectLocalMedia(taskId)
 
     fun recordBrowserVisit(url: String, title: String) {
-        if (uiState.value.settings.ephemeralBrowserMode) return
         viewModelScope.launch { repository.recordBrowserVisit(url, title) }
     }
 
@@ -666,6 +665,38 @@ class VeloxViewModel(
                 }
                 .onFailure { err ->
                     _statusBanner.value = err.message ?: "Failed to mute video"
+                }
+            _remuxingTaskIds.value = _remuxingTaskIds.value - taskId
+        }
+    }
+
+    fun trimMediaTask(taskId: Long, startSeconds: Double, endSeconds: Double) {
+        if (taskId in _remuxingTaskIds.value) return
+        viewModelScope.launch {
+            _remuxingTaskIds.value = _remuxingTaskIds.value + taskId
+            repository.trimMediaTask(taskId, startSeconds, endSeconds)
+                .onSuccess { clipTask ->
+                    refreshStorageUsage()
+                    _statusBanner.value = "Saved lossless clip ${clipTask.fileName}"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "Clip trim failed"
+                }
+            _remuxingTaskIds.value = _remuxingTaskIds.value - taskId
+        }
+    }
+
+    fun exportGifFromTask(taskId: Long, startSeconds: Double, durationSeconds: Double) {
+        if (taskId in _remuxingTaskIds.value) return
+        viewModelScope.launch {
+            _remuxingTaskIds.value = _remuxingTaskIds.value + taskId
+            repository.exportGifFromTask(taskId, startSeconds, durationSeconds)
+                .onSuccess { gifTask ->
+                    refreshStorageUsage()
+                    _statusBanner.value = "Created animated GIF ${gifTask.fileName}"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "GIF export failed"
                 }
             _remuxingTaskIds.value = _remuxingTaskIds.value - taskId
         }

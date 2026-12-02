@@ -205,7 +205,7 @@ internal fun BrowserStartPage(
                         )
                         Text(
                             text = if (ephemeralMode) {
-                                "No disk cache • Auto-shreds on exit • ${FormatUtils.formatBytes(browserDataBytes)}"
+                                "No cache or cookies • Lightweight history kept • ${FormatUtils.formatBytes(browserDataBytes)}"
                             } else {
                                 "Session data: ${FormatUtils.formatBytes(browserDataBytes)}"
                             },

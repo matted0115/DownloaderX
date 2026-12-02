@@ -269,6 +269,87 @@ class MediaMuxerEngine {
         throw IllegalStateException("Could not remove audio track from this video container")
     }
 
+    /**
+     * Losslessly trims any video or audio file between [startSeconds] and [endSeconds]
+     * using stream copy (-c copy -avoid_negative_ts make_zero) in milliseconds.
+     */
+    suspend fun trimMediaLossless(
+        inputFile: File,
+        outputFile: File,
+        startSeconds: Double,
+        endSeconds: Double
+    ): Long = withContext(Dispatchers.IO) {
+        require(inputFile.exists() && inputFile.length() > 0L) { "Input media file is empty" }
+        val safeStart = startSeconds.coerceAtLeast(0.0)
+        val duration = (endSeconds - safeStart).coerceAtLeast(0.5)
+        outputFile.parentFile?.mkdirs()
+
+        val ext = outputFile.extension.lowercase()
+        val startStr = String.format(java.util.Locale.US, "%.2f", safeStart)
+        val durStr = String.format(java.util.Locale.US, "%.2f", duration)
+
+        val fastArgs = if (ext in setOf("mp4", "m4a", "m4v", "mov")) {
+            arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", startStr,
+                "-i", inputFile.absolutePath,
+                "-t", durStr,
+                "-c", "copy",
+                "-avoid_negative_ts", "make_zero",
+                "-movflags", "+faststart",
+                outputFile.absolutePath
+            )
+        } else {
+            arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", startStr,
+                "-i", inputFile.absolutePath,
+                "-t", durStr,
+                "-c", "copy",
+                "-avoid_negative_ts", "make_zero",
+                outputFile.absolutePath
+            )
+        }
+        if (runFfmpegArgs(fastArgs) && outputFile.exists() && outputFile.length() > 0L) {
+            return@withContext outputFile.length()
+        }
+        throw IllegalStateException("Could not trim this media container losslessly")
+    }
+
+    /**
+     * Converts a video clip (up to 15 seconds) into a crisp, palette-optimized animated GIF
+     * using FFmpeg's built-in palettegen + paletteuse filtergraph.
+     */
+    suspend fun exportAnimatedGif(
+        inputFile: File,
+        outputFile: File,
+        startSeconds: Double,
+        durationSeconds: Double
+    ): Long = withContext(Dispatchers.IO) {
+        require(inputFile.exists() && inputFile.length() > 0L) { "Input video file is empty" }
+        val safeStart = startSeconds.coerceAtLeast(0.0)
+        val safeDuration = durationSeconds.coerceIn(0.5, 15.0)
+        outputFile.parentFile?.mkdirs()
+
+        val startStr = String.format(java.util.Locale.US, "%.2f", safeStart)
+        val durStr = String.format(java.util.Locale.US, "%.2f", safeDuration)
+        val filterGraph = "fps=14,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer"
+
+        val args = arrayOf(
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", startStr,
+            "-t", durStr,
+            "-i", inputFile.absolutePath,
+            "-vf", filterGraph,
+            "-loop", "0",
+            outputFile.absolutePath
+        )
+        if (runFfmpegArgs(args) && outputFile.exists() && outputFile.length() > 0L) {
+            return@withContext outputFile.length()
+        }
+        throw IllegalStateException("Could not render animated GIF from this video")
+    }
+
     fun cancelAllActive() {
         runCatching { FFmpegKit.cancel() }
     }

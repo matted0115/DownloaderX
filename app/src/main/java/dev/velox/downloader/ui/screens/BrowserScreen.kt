@@ -42,6 +42,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.CleaningServices
@@ -63,6 +64,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -208,12 +210,39 @@ fun BrowserScreen(
     var showHistorySheet by remember { mutableStateOf(false) }
     var showToolsMenu by remember { mutableStateOf(false) }
     var isRecordingVideo by remember { mutableStateOf(false) }
+    var readerModeActive by remember { mutableStateOf(false) }
+    var addressBarFocused by remember { mutableStateOf(false) }
     var pendingCapture by remember { mutableStateOf<Pair<SniffedResource, ProbeResult?>?>(null) }
 
     // Active chunked Blob transfers staged on disk in cacheDir
     val stagedBlobs = remember { ConcurrentHashMap<String, StagedBlobTransfer>() }
 
     val isBookmarked = currentUrl.isNotBlank() && bookmarks.any { it.url.equals(currentUrl, ignoreCase = true) }
+
+    val urlSuggestions = remember(addressText, currentUrl, addressBarFocused, bookmarks, browserHistory) {
+        val q = addressText.trim().lowercase()
+        if (!addressBarFocused || q.length < 2 || addressText.equals(currentUrl, ignoreCase = true)) {
+            emptyList()
+        } else {
+            val seen = LinkedHashSet<String>()
+            val matches = mutableListOf<Triple<String, String, Boolean>>() // title, url, isBookmark
+            for (bm in bookmarks) {
+                if (bm.title.lowercase().contains(q) || bm.url.lowercase().contains(q)) {
+                    if (seen.add(bm.url)) matches.add(Triple(bm.title, bm.url, true))
+                }
+                if (matches.size >= 5) break
+            }
+            if (matches.size < 5) {
+                for (item in browserHistory) {
+                    if (item.title.lowercase().contains(q) || item.url.lowercase().contains(q) || item.host.lowercase().contains(q)) {
+                        if (seen.add(item.url)) matches.add(Triple(item.title, item.url, false))
+                    }
+                    if (matches.size >= 5) break
+                }
+            }
+            matches
+        }
+    }
 
     fun syncActiveTab(url: String, title: String) {
         val idx = tabs.indexOfFirst { it.id == activeTabId }
@@ -275,6 +304,8 @@ fun BrowserScreen(
         }
         closeActivePopup()
         closeFindBar()
+        readerModeActive = false
+        addressBarFocused = false
         addressText = target
         currentUrl = target
         pageTitle = FormatUtils.hostFromUrl(target)
@@ -592,6 +623,39 @@ fun BrowserScreen(
         targetView.evaluateJavascript(WebDownloadSniffer.buildHtmlDumpScript(bridgeToken), null)
     }
 
+    fun toggleReaderMode() {
+        val wv = webViewRef
+        if (wv == null || currentUrl.isBlank()) {
+            onBannerMessage("Open an article webpage first")
+            return
+        }
+        val enable = !readerModeActive
+        readerModeActive = enable
+        val js = if (enable) {
+            """
+            (function() {
+                var id = 'dx_reader_style';
+                if (document.getElementById(id)) return;
+                var style = document.createElement('style');
+                style.id = id;
+                style.textContent =
+                    'header, footer, nav, aside, [role="banner"], [role="navigation"], [role="complementary"], ' +
+                    '[class*="cookie"], [id*="cookie"], [class*="popup"], [class*="modal"], [class*="banner"], ' +
+                    '[class*="subscribe"], [class*="newsletter"], [class*="sidebar"], [class*="advert"], [id*="ad-"] { display: none !important; }' +
+                    'html, body { background: #FAF9F6 !important; color: #1A1A1A !important; margin: 0 auto !important; padding: 14px 16px !important; max-width: 720px !important; font-family: Georgia, serif !important; font-size: 19px !important; line-height: 1.72 !important; }' +
+                    'article, main { max-width: 100% !important; width: 100% !important; margin: 0 !important; padding: 0 !important; }' +
+                    'img, video, figure { max-width: 100% !important; height: auto !important; border-radius: 10px !important; }' +
+                    'pre, code { overflow-x: auto !important; max-width: 100% !important; }';
+                document.head.appendChild(style);
+            })();
+            """.trimIndent()
+        } else {
+            "(function(){ var el = document.getElementById('dx_reader_style'); if (el) el.remove(); })();"
+        }
+        wv.evaluateJavascript(js, null)
+        onBannerMessage(if (enable) "Clean Reader View enabled" else "Restored original page layout")
+    }
+
     fun startOrStopVideoRecorder() {
         val targetView = if (popupVisible && activePopupView != null) activePopupView else webViewRef
         if (targetView == null || currentUrl.isBlank()) {
@@ -746,7 +810,10 @@ fun BrowserScreen(
                         cursorBrush = SolidColor(VeloxColors.CyanPrimary),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(onGo = { navigateToInput(addressText) }),
-                        modifier = Modifier.fillMaxWidth().testTag("browser_url_input")
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { addressBarFocused = it.isFocused }
+                            .testTag("browser_url_input")
                     )
                 }
                 if (addressText.isNotEmpty()) {
@@ -875,14 +942,34 @@ fun BrowserScreen(
                             }
                         )
                         DropdownMenuItem(
-                            text = { Text("Share Page", color = VeloxColors.TextPrimary) },
+                            text = {
+                                Text(
+                                    text = if (readerModeActive) "Exit Clean Reader View" else "Clean Reader View",
+                                    color = if (readerModeActive) VeloxColors.CyanPrimary else VeloxColors.TextPrimary
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoStories,
+                                    contentDescription = null,
+                                    tint = if (readerModeActive) VeloxColors.CyanPrimary else VeloxColors.VioletAccent
+                                )
+                            },
+                            onClick = {
+                                showToolsMenu = false
+                                toggleReaderMode()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Share Clean Link", color = VeloxColors.TextPrimary) },
                             leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null, tint = VeloxColors.TextSecondary) },
                             onClick = {
                                 showToolsMenu = false
+                                val cleanUrl = UrlParser.stripTrackingParameters(currentUrl)
                                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
-                                    putExtra(Intent.EXTRA_SUBJECT, pageTitle.ifBlank { currentUrl })
-                                    putExtra(Intent.EXTRA_TEXT, currentUrl)
+                                    putExtra(Intent.EXTRA_SUBJECT, pageTitle.ifBlank { cleanUrl })
+                                    putExtra(Intent.EXTRA_TEXT, cleanUrl)
                                 }
                                 runCatching {
                                     context.startActivity(Intent.createChooser(shareIntent, "Share webpage"))
@@ -890,12 +977,13 @@ fun BrowserScreen(
                             }
                         )
                         DropdownMenuItem(
-                            text = { Text("Copy Current URL", color = VeloxColors.TextPrimary) },
+                            text = { Text("Copy Clean URL", color = VeloxColors.TextPrimary) },
                             leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = VeloxColors.TextSecondary) },
                             onClick = {
                                 showToolsMenu = false
-                                FormatUtils.copyToClipboard(context, "Website URL", currentUrl)
-                                onBannerMessage("URL copied")
+                                val cleanUrl = UrlParser.stripTrackingParameters(currentUrl)
+                                FormatUtils.copyToClipboard(context, "Website URL", cleanUrl)
+                                onBannerMessage(if (cleanUrl != currentUrl) "Clean URL copied (trackers stripped)" else "URL copied")
                             }
                         )
                     }
@@ -929,6 +1017,53 @@ fun BrowserScreen(
                             shredSessionData(silent = false, resetToStartPage = true)
                         }
                     )
+                }
+            }
+        }
+
+        // Smart Address Bar Autocomplete (Bookmarks + History, shown strictly while editing URL)
+        if (urlSuggestions.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(VeloxColors.ObsidianSurface)
+                    .border(0.5.dp, VeloxColors.HairlineBorder)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                urlSuggestions.forEach { (title, url, isBm) ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { navigateToInput(url) }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isBm) Icons.Rounded.Bookmark else Icons.Rounded.History,
+                            contentDescription = null,
+                            tint = if (isBm) VeloxColors.CyanPrimary else VeloxColors.TextTertiary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = title.ifBlank { FormatUtils.hostFromUrl(url) },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = VeloxColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = url,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.TextTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1136,21 +1271,47 @@ fun BrowserScreen(
 
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                     isLoading = true
+                                    readerModeActive = false
                                     if (!url.isNullOrBlank()) {
                                         currentUrl = url
                                         addressText = url
-                                        syncActiveTab(url, pageTitle)
+                                        val fallbackTitle = pageTitle.ifBlank { FormatUtils.hostFromUrl(url) }
+                                        syncActiveTab(url, fallbackTitle)
                                         onUrlChanged(url)
+                                        if (url.startsWith("http://", true) || url.startsWith("https://", true)) {
+                                            onRecordHistory(url, fallbackTitle)
+                                        }
                                     }
                                     canGoBack = view?.canGoBack() == true
                                     canGoForward = view?.canGoForward() == true
+                                }
+
+                                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                    super.doUpdateVisitedHistory(view, url, isReload)
+                                    if (!url.isNullOrBlank() && (url.startsWith("http://", true) || url.startsWith("https://", true))) {
+                                        currentUrl = url
+                                        if (!addressBarFocused) {
+                                            addressText = url
+                                        }
+                                        val resolvedTitle = view?.title.orEmpty().ifBlank { FormatUtils.hostFromUrl(url) }
+                                        pageTitle = resolvedTitle
+                                        syncActiveTab(url, resolvedTitle)
+                                        onUrlChanged(url)
+                                        canGoBack = view?.canGoBack() == true
+                                        canGoForward = view?.canGoForward() == true
+                                        if (!isReload) {
+                                            onRecordHistory(url, resolvedTitle)
+                                        }
+                                    }
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     isLoading = false
                                     if (!url.isNullOrBlank()) {
                                         currentUrl = url
-                                        addressText = url
+                                        if (!addressBarFocused) {
+                                            addressText = url
+                                        }
                                         onUrlChanged(url)
                                     }
                                     val resolvedTitle = view?.title.orEmpty()
@@ -1672,6 +1833,11 @@ fun BrowserScreen(
         BrowserHistorySheet(
             history = browserHistory,
             onOpenUrl = { url -> navigateToInput(url) },
+            onCopyUrl = { url ->
+                val cleanUrl = UrlParser.stripTrackingParameters(url)
+                FormatUtils.copyToClipboard(context, "Website URL", cleanUrl)
+                onBannerMessage("URL copied")
+            },
             onDeleteEntry = onDeleteHistoryEntry,
             onClearAll = onClearHistory,
             onDismiss = { showHistorySheet = false }

@@ -21,11 +21,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DriveFileRenameOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.GifBox
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MovieFilter
 import androidx.compose.material.icons.rounded.MusicNote
@@ -50,6 +52,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RangeSlider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -106,6 +110,8 @@ fun TaskDetailSheet(
     onExtractAudio: (format: String) -> Unit,
     onRemuxToMp4: () -> Unit,
     onMuteVideo: () -> Unit,
+    onTrimMedia: (startSec: Double, endSec: Double) -> Unit,
+    onExportGif: (startSec: Double, durationSec: Double) -> Unit,
     onInspectArchive: suspend (Long) -> ArchiveSummary,
     onExtractArchive: () -> Unit,
     onUpdateUrl: (String) -> Unit,
@@ -552,93 +558,200 @@ fun TaskDetailSheet(
                 }
             }
 
-            // FFmpeg Media Studio for Completed Videos (Multi-Format Audio Extract + Lossless MP4 Remux + Mute)
-            if (task.status == DownloadStatus.COMPLETED && task.category == DownloadCategory.VIDEO) {
+            // FFmpeg Media Studio for Completed Video & Audio (Extract Audio, Remux MP4, Mute, Lossless Clip Trimmer, Animated GIF)
+            val isCompletedMedia = task.status == DownloadStatus.COMPLETED &&
+                (task.category == DownloadCategory.VIDEO || task.category == DownloadCategory.AUDIO)
+            val mediaDurationSec = localMediaDetails?.durationSeconds?.takeIf { it > 2.0 } ?: 0.0
+            if (isCompletedMedia && (task.category == DownloadCategory.VIDEO || mediaDurationSec > 2.0)) {
                 OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, borderColor = VeloxColors.VioletAccent.copy(alpha = 0.35f), cornerRadius = 20.dp) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("FFmpeg Media Toolkit", style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("m4a" to "M4A", "flac" to "FLAC", "opus" to "Opus", "wav" to "WAV").forEach { (fmt, label) ->
-                                val selected = selectedAudioFormat == fmt
-                                Row(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (selected) VeloxColors.VioletAccent else VeloxColors.ObsidianElevated)
-                                        .clickable { selectedAudioFormat = fmt }
-                                        .padding(vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.Center,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (selected) VeloxColors.PitchBlack else VeloxColors.TextSecondary,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                    )
+
+                        if (task.category == DownloadCategory.VIDEO) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf("m4a" to "M4A", "flac" to "FLAC", "opus" to "Opus", "wav" to "WAV").forEach { (fmt, label) ->
+                                    val selected = selectedAudioFormat == fmt
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (selected) VeloxColors.VioletAccent else VeloxColors.ObsidianElevated)
+                                            .clickable { selectedAudioFormat = fmt }
+                                            .padding(vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (selected) VeloxColors.PitchBlack else VeloxColors.TextSecondary,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                        )
+                                    }
                                 }
                             }
-                        }
-                        OutlinedButton(
-                            onClick = { onExtractAudio(selectedAudioFormat) },
-                            enabled = !isExtractingAudio,
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.55f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("detail_extract_audio_button")
-                        ) {
-                            if (isExtractingAudio) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.VioletAccent)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Extracting ${selectedAudioFormat.uppercase()} audio…", color = VeloxColors.VioletAccent)
-                            } else {
-                                Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = VeloxColors.VioletAccent, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Extract Audio (${selectedAudioFormat.uppercase()})", color = VeloxColors.VioletAccent, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                        if (isNonMp4Video) {
                             OutlinedButton(
-                                onClick = onRemuxToMp4,
-                                enabled = !isRemuxing,
+                                onClick = { onExtractAudio(selectedAudioFormat) },
+                                enabled = !isExtractingAudio,
                                 shape = RoundedCornerShape(16.dp),
-                                border = BorderStroke(1.dp, VeloxColors.CyanPrimary.copy(alpha = 0.45f)),
+                                border = BorderStroke(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.55f)),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
-                                    .testTag("detail_remux_mp4_button")
+                                    .testTag("detail_extract_audio_button")
+                            ) {
+                                if (isExtractingAudio) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.VioletAccent)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Extracting ${selectedAudioFormat.uppercase()} audio…", color = VeloxColors.VioletAccent)
+                                } else {
+                                    Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = VeloxColors.VioletAccent, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Extract Audio (${selectedAudioFormat.uppercase()})", color = VeloxColors.VioletAccent, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            if (isNonMp4Video) {
+                                OutlinedButton(
+                                    onClick = onRemuxToMp4,
+                                    enabled = !isRemuxing,
+                                    shape = RoundedCornerShape(16.dp),
+                                    border = BorderStroke(1.dp, VeloxColors.CyanPrimary.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("detail_remux_mp4_button")
+                                ) {
+                                    if (isRemuxing) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.CyanPrimary)
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Processing media stream…", color = VeloxColors.CyanPrimary)
+                                    } else {
+                                        Icon(Icons.Rounded.MovieFilter, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Remux Losslessly to MP4", color = VeloxColors.CyanPrimary, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onMuteVideo,
+                                enabled = !isRemuxing,
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("detail_mute_video_button")
                             ) {
                                 if (isRemuxing) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.CyanPrimary)
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.TextSecondary)
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Processing video stream…", color = VeloxColors.CyanPrimary)
+                                    Text("Processing…", color = VeloxColors.TextSecondary)
                                 } else {
-                                    Icon(Icons.Rounded.MovieFilter, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.AutoMirrored.Rounded.VolumeOff, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Remux Losslessly to MP4", color = VeloxColors.CyanPrimary, fontWeight = FontWeight.SemiBold)
+                                    Text("Mute Video Losslessly (Strip Audio)", color = VeloxColors.TextPrimary, fontWeight = FontWeight.Medium)
                                 }
                             }
                         }
-                        OutlinedButton(
-                            onClick = onMuteVideo,
-                            enabled = !isRemuxing,
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("detail_mute_video_button")
-                        ) {
-                            if (isRemuxing) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.TextSecondary)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Stripping audio track…", color = VeloxColors.TextSecondary)
-                            } else {
-                                Icon(Icons.AutoMirrored.Rounded.VolumeOff, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Mute Video Losslessly (Strip Audio)", color = VeloxColors.TextPrimary, fontWeight = FontWeight.Medium)
+
+                        // Lossless Clip Trimmer & Animated GIF Studio (shown when duration > 2s)
+                        if (mediaDurationSec > 2.0) {
+                            val totalFloat = mediaDurationSec.toFloat()
+                            var trimRange by remember(task.id, totalFloat) { mutableStateOf(0f..totalFloat) }
+                            val startSec = trimRange.start.toDouble()
+                            val endSec = trimRange.endInclusive.toDouble()
+                            val clipLen = (endSec - startSec).coerceAtLeast(0.0)
+                            val gifDur = clipLen.coerceIn(0.5, 15.0)
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(VeloxColors.ObsidianElevated)
+                                    .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(16.dp))
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (task.category == DownloadCategory.VIDEO) "Clip Trimmer & GIF Studio" else "Lossless Audio Trimmer",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = VeloxColors.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "${formatTrimClock(startSec)} – ${formatTrimClock(endSec)} (${formatTrimClock(clipLen)})",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = VeloxColors.CyanPrimary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                RangeSlider(
+                                    value = trimRange,
+                                    onValueChange = { next ->
+                                        if (next.endInclusive - next.start >= 0.5f) {
+                                            trimRange = next
+                                        }
+                                    },
+                                    valueRange = 0f..totalFloat,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = VeloxColors.CyanPrimary,
+                                        activeTrackColor = VeloxColors.CyanPrimary,
+                                        inactiveTrackColor = VeloxColors.HairlineBorder
+                                    ),
+                                    modifier = Modifier.fillMaxWidth().testTag("detail_trim_range_slider")
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = { onTrimMedia(startSec, endSec) },
+                                        enabled = !isRemuxing && clipLen >= 0.5,
+                                        shape = RoundedCornerShape(14.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = VeloxColors.CyanPrimary,
+                                            contentColor = VeloxColors.PitchBlack
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(46.dp)
+                                            .testTag("detail_trim_clip_button")
+                                    ) {
+                                        if (isRemuxing) {
+                                            CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = VeloxColors.PitchBlack)
+                                        } else {
+                                            Icon(Icons.Rounded.ContentCut, contentDescription = null, modifier = Modifier.size(17.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Save Clip", fontWeight = FontWeight.Bold, maxLines = 1)
+                                        }
+                                    }
+                                    if (task.category == DownloadCategory.VIDEO) {
+                                        OutlinedButton(
+                                            onClick = { onExportGif(startSec, gifDur) },
+                                            enabled = !isRemuxing && clipLen >= 0.5,
+                                            shape = RoundedCornerShape(14.dp),
+                                            border = BorderStroke(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.6f)),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(46.dp)
+                                                .testTag("detail_export_gif_button")
+                                        ) {
+                                            Icon(Icons.Rounded.GifBox, contentDescription = null, tint = VeloxColors.VioletAccent, modifier = Modifier.size(17.dp))
+                                            Spacer(modifier = Modifier.width(5.dp))
+                                            Text(
+                                                text = "GIF (${gifDur.toInt().coerceAtLeast(1)}s)",
+                                                color = VeloxColors.VioletAccent,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -872,3 +985,16 @@ private fun InfoLine(label: String, value: String, isError: Boolean = false) {
         )
     }
 }
+
+private fun formatTrimClock(seconds: Double): String {
+    val total = seconds.toInt().coerceAtLeast(0)
+    val hrs = total / 3600
+    val mins = (total % 3600) / 60
+    val secs = total % 60
+    return if (hrs > 0) {
+        String.format(java.util.Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+    } else {
+        String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+    }
+}
+

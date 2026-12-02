@@ -511,6 +511,8 @@ fun VeloxApp(
             onExtractAudio = { fmt -> viewModel.extractAudioFromTask(detailItem.task.id, fmt) },
             onRemuxToMp4 = { viewModel.remuxTaskToMp4(detailItem.task.id) },
             onMuteVideo = { viewModel.muteVideoTask(detailItem.task.id) },
+            onTrimMedia = { start, end -> viewModel.trimMediaTask(detailItem.task.id, start, end) },
+            onExportGif = { start, dur -> viewModel.exportGifFromTask(detailItem.task.id, start, dur) },
             onInspectArchive = viewModel::inspectArchiveTask,
             onExtractArchive = { viewModel.extractArchiveTask(detailItem.task.id) },
             onUpdateUrl = { newUrl -> viewModel.updateTaskUrl(detailItem.task.id, newUrl) },

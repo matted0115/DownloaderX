@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Public
@@ -63,6 +64,7 @@ import java.util.Locale
 internal fun BrowserHistorySheet(
     history: List<BrowserHistoryEntity>,
     onOpenUrl: (String) -> Unit,
+    onCopyUrl: (String) -> Unit,
     onDeleteEntry: (Long) -> Unit,
     onClearAll: () -> Unit,
     onDismiss: () -> Unit
@@ -238,6 +240,13 @@ internal fun BrowserHistorySheet(
                             style = MaterialTheme.typography.titleMedium,
                             color = VeloxColors.TextSecondary
                         )
+                        if (history.isEmpty()) {
+                            Text(
+                                text = "Visited sites are saved automatically while WebView cache & cookies stay zeroed.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VeloxColors.TextTertiary
+                            )
+                        }
                     }
                 }
             } else {
@@ -312,8 +321,19 @@ internal fun BrowserHistorySheet(
                                         )
                                     }
                                     IconButton(
+                                        onClick = { onCopyUrl(entry.url) },
+                                        modifier = Modifier.size(38.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ContentCopy,
+                                            contentDescription = "Copy website URL",
+                                            tint = VeloxColors.TextSecondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    IconButton(
                                         onClick = { onDeleteEntry(entry.id) },
-                                        modifier = Modifier.size(40.dp)
+                                        modifier = Modifier.size(38.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.DeleteOutline,

@@ -137,6 +137,10 @@ class DownloadRepository(
         engine.extractAudioFromTask(taskId, format)
     suspend fun remuxTaskToMp4(taskId: Long): Result<DownloadTaskEntity> = engine.remuxTaskToMp4(taskId)
     suspend fun muteVideoTask(taskId: Long): Result<DownloadTaskEntity> = engine.muteVideoTask(taskId)
+    suspend fun trimMediaTask(taskId: Long, startSeconds: Double, endSeconds: Double): Result<DownloadTaskEntity> =
+        engine.trimMediaTask(taskId, startSeconds, endSeconds)
+    suspend fun exportGifFromTask(taskId: Long, startSeconds: Double, durationSeconds: Double): Result<DownloadTaskEntity> =
+        engine.exportGifFromTask(taskId, startSeconds, durationSeconds)
     suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = engine.inspectArchiveTask(taskId)
     suspend fun extractArchiveTask(taskId: Long): Result<ArchiveExtractResult> = engine.extractArchiveTask(taskId)
     fun stopAndSaveLiveTask(taskId: Long): Boolean = engine.stopAndSaveLiveTask(taskId)

@@ -112,7 +112,7 @@
     <string name="settings_clipboard_detect">Clipboard Link Banner</string>
     <string name="settings_clipboard_detect_desc">Offer one-tap download when a URL is copied</string>
     <string name="settings_ephemeral_browser">Zero-Data Ephemeral Browser</string>
-    <string name="settings_ephemeral_browser_desc">Never save HTTP disk cache or history; auto-shred cookies, WebView storage, and site caches on exit</string>
+    <string name="settings_ephemeral_browser_desc">Never save WebView disk cache, cookies, or site data; auto-shreds on exit while keeping lightweight URL history</string>
     <string name="settings_ad_block">Safe Tracker Shield</string>
     <string name="settings_ad_block_desc">Filter passive tracking pixels while never blocking download redirects or pop-ups</string>
     <string name="settings_desktop_browser">Request Desktop Sites</string>

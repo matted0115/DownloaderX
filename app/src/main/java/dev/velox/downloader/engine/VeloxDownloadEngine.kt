@@ -906,6 +906,114 @@ class VeloxDownloadEngine(
         }
     }
 
+    /**
+     * Losslessly trims any completed video or audio file into a new clip with zero private duplication.
+     */
+    suspend fun trimMediaTask(
+        taskId: Long,
+        startSeconds: Double,
+        endSeconds: Double
+    ): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val sourceTask = dao.getTaskById(taskId) ?: error("Download not found")
+            val ext = sourceTask.fileName.substringAfterLast('.', "").lowercase()
+                .takeIf { it in setOf("mp4", "mkv", "webm", "mov", "m4a", "mp3", "opus", "flac", "wav") }
+                ?: if (sourceTask.category == DownloadCategory.AUDIO) "m4a" else "mp4"
+            val stem = sourceTask.fileName.substringBeforeLast('.').ifBlank { "media_clip" }
+            val uniqueName = storage.resolveUniqueFileName("${stem}_clip.$ext")
+            val targetFile = storage.confinedTargetFile(uniqueName)
+
+            val outBytes = try {
+                storage.withReadableLocalFile(sourceTask.savePath, sourceTask.mediaStoreUri, sourceTask.fileName) { srcFile ->
+                    muxer.trimMediaLossless(srcFile, targetFile, startSeconds, endSeconds)
+                }
+            } catch (t: Throwable) {
+                runCatching { targetFile.delete() }
+                throw t
+            }
+            val mime = storage.resolveCleanMimeType(uniqueName, sourceTask.mimeType)
+            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
+                privateFile = targetFile,
+                displayName = uniqueName,
+                mimeType = mime,
+                exportToPublicDownloads = currentSettings.exportToPublicDownloads
+            )
+
+            val now = System.currentTimeMillis()
+            val entity = DownloadTaskEntity(
+                url = sourceTask.url,
+                finalUrl = sourceTask.finalUrl,
+                fileName = uniqueName,
+                category = sourceTask.category,
+                status = DownloadStatus.COMPLETED,
+                totalBytes = outBytes,
+                downloadedBytes = outBytes,
+                segmentCount = 1,
+                supportsRanges = false,
+                mimeType = mime,
+                savePath = finalSavePath,
+                mediaStoreUri = mediaUri,
+                createdAt = now,
+                completedAt = now
+            )
+            val id = dao.insertTask(entity)
+            VeloxDownloadService.notifyCompleted(context, id, uniqueName, outBytes)
+            entity.copy(id = id)
+        }
+    }
+
+    /**
+     * Converts a clip (up to 15s) of any completed video into a smooth palette-optimized animated GIF.
+     */
+    suspend fun exportGifFromTask(
+        taskId: Long,
+        startSeconds: Double,
+        durationSeconds: Double
+    ): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val sourceTask = dao.getTaskById(taskId) ?: error("Download not found")
+            val stem = sourceTask.fileName.substringBeforeLast('.').ifBlank { "animated_clip" }
+            val uniqueName = storage.resolveUniqueFileName("${stem}.gif")
+            val targetFile = storage.confinedTargetFile(uniqueName)
+
+            val outBytes = try {
+                storage.withReadableLocalFile(sourceTask.savePath, sourceTask.mediaStoreUri, sourceTask.fileName) { srcFile ->
+                    muxer.exportAnimatedGif(srcFile, targetFile, startSeconds, durationSeconds)
+                }
+            } catch (t: Throwable) {
+                runCatching { targetFile.delete() }
+                throw t
+            }
+            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
+                privateFile = targetFile,
+                displayName = uniqueName,
+                mimeType = "image/gif",
+                exportToPublicDownloads = currentSettings.exportToPublicDownloads
+            )
+
+            val now = System.currentTimeMillis()
+            val entity = DownloadTaskEntity(
+                url = sourceTask.url,
+                finalUrl = sourceTask.finalUrl,
+                fileName = uniqueName,
+                category = DownloadCategory.IMAGE,
+                status = DownloadStatus.COMPLETED,
+                totalBytes = outBytes,
+                downloadedBytes = outBytes,
+                segmentCount = 1,
+                supportsRanges = false,
+                mimeType = "image/gif",
+                savePath = finalSavePath,
+                mediaStoreUri = mediaUri,
+                createdAt = now,
+                completedAt = now
+            )
+            val id = dao.insertTask(entity)
+            VeloxDownloadService.notifyCompleted(context, id, uniqueName, outBytes)
+            entity.copy(id = id)
+        }
+    }
+
     suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = withContext(Dispatchers.IO) {
         val task = dao.getTaskById(taskId) ?: return@withContext ArchiveSummary()
         runCatching {
