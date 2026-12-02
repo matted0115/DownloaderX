@@ -13,7 +13,7 @@ import java.nio.charset.StandardCharsets
 object UrlParser {
 
     private val rangePattern = Regex("""\[(\d+)-(\d+)]""")
-    private val inlineUrlPattern = Regex("""https?://[^\s<>"{}|\\^`']+""", RegexOption.IGNORE_CASE)
+    private val inlineUrlPattern = Regex("""(?:https?|rtmps?|rtsps?|mmsh?|srt|udp)://[^\s<>"{}|\\^`']+""", RegexOption.IGNORE_CASE)
     private val filenameStarPattern = Regex("""filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)""")
     private val filenameQuotedPattern = Regex("""filename\s*=\s*"([^"]+)"""")
     private val filenameBarePattern = Regex("""filename\s*=\s*([^;\r\n]+)""")
@@ -96,9 +96,19 @@ object UrlParser {
     fun isSupportedHttpUrl(candidate: String): Boolean {
         val trimmed = candidate.trim()
         val lower = trimmed.lowercase()
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
+        val validScheme = lower.startsWith("http://") ||
+            lower.startsWith("https://") ||
+            lower.startsWith("rtmp://") ||
+            lower.startsWith("rtmps://") ||
+            lower.startsWith("rtsp://") ||
+            lower.startsWith("rtsps://") ||
+            lower.startsWith("mms://") ||
+            lower.startsWith("mmsh://") ||
+            lower.startsWith("srt://") ||
+            lower.startsWith("udp://")
+        if (!validScheme) return false
         val afterScheme = trimmed.substringAfter("://")
-        val host = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+        val host = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#').substringBefore(':')
         return host.length >= 3 && (host.contains('.') || host.startsWith("localhost"))
     }
 

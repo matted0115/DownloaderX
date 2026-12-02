@@ -554,9 +554,9 @@ fun AddDownloadSheet(
                             }
                         }
                     } else {
-                        // Direct File / HLS / DASH Pre-Download Size & Info Card
+                        // Direct File / HLS / LL-HLS / DASH / Live Protocol Detailed Pre-Download Inspector Card
                         val lowSpace = availableStorageBytes > 0L && res.contentLength > 0L && res.contentLength > availableStorageBytes
-                        val isStreamOrVideo = res.isAdaptiveStream || res.category == DownloadCategory.VIDEO
+                        val isStreamOrVideo = res.isAdaptiveStream || res.isLiveProtocol || res.category == DownloadCategory.VIDEO
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -566,13 +566,14 @@ fun AddDownloadSheet(
                                     1.dp,
                                     when {
                                         lowSpace -> VeloxColors.CoralError.copy(alpha = 0.6f)
+                                        res.isLiveProtocol -> VeloxColors.VioletAccent.copy(alpha = 0.48f)
                                         res.supportsRanges || res.isAdaptiveStream -> VeloxColors.EmeraldSuccess.copy(alpha = 0.42f)
                                         else -> VeloxColors.CyanPrimary.copy(alpha = 0.35f)
                                     },
                                     RoundedCornerShape(20.dp)
                                 )
                                 .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -585,20 +586,31 @@ fun AddDownloadSheet(
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Icon(
-                                        imageVector = if (res.supportsRanges || res.isAdaptiveStream) Icons.Rounded.Bolt else Icons.Rounded.CheckCircle,
+                                        imageVector = if (res.supportsRanges || res.isAdaptiveStream || res.isLiveProtocol) Icons.Rounded.Bolt else Icons.Rounded.CheckCircle,
                                         contentDescription = null,
-                                        tint = if (res.supportsRanges || res.isAdaptiveStream) VeloxColors.EmeraldSuccess else VeloxColors.SkyGlow,
+                                        tint = when {
+                                            res.isLiveProtocol -> VeloxColors.VioletAccent
+                                            res.supportsRanges || res.isAdaptiveStream -> VeloxColors.EmeraldSuccess
+                                            else -> VeloxColors.SkyGlow
+                                        },
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
-                                        text = when {
-                                            res.isDashStream -> "DASH stream ready (FFmpeg A+V)"
-                                            res.isHlsStream -> "HLS stream ready (FFmpeg)"
-                                            res.supportsRanges -> stringResource(R.string.add_range_ready)
-                                            else -> stringResource(R.string.add_single_stream)
+                                        text = res.protocolLabel.ifBlank {
+                                            when {
+                                                res.isLiveProtocol -> "Live Protocol • FFmpeg"
+                                                res.isDashStream -> "DASH • FFmpeg Mux"
+                                                res.isHlsStream -> "HLS / LL-HLS • FFmpeg"
+                                                res.supportsRanges -> stringResource(R.string.add_range_ready)
+                                                else -> stringResource(R.string.add_single_stream)
+                                            }
                                         },
                                         style = MaterialTheme.typography.titleSmall,
-                                        color = if (res.supportsRanges || res.isAdaptiveStream) VeloxColors.EmeraldSuccess else VeloxColors.SkyGlow,
+                                        color = when {
+                                            res.isLiveProtocol -> VeloxColors.VioletAccent
+                                            res.supportsRanges || res.isAdaptiveStream -> VeloxColors.EmeraldSuccess
+                                            else -> VeloxColors.SkyGlow
+                                        },
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -616,9 +628,10 @@ fun AddDownloadSheet(
                                     Text(
                                         text = when {
                                             res.contentLength > 0L -> FormatUtils.formatBytes(res.contentLength)
+                                            res.isLiveProtocol -> "LIVE"
                                             res.isDashStream -> "DASH"
                                             res.isHlsStream -> "HLS"
-                                            else -> "Size unknown"
+                                            else -> "Unknown size"
                                         },
                                         style = MaterialTheme.typography.labelMedium,
                                         color = VeloxColors.CyanPrimary,
@@ -626,13 +639,67 @@ fun AddDownloadSheet(
                                     )
                                 }
                             }
+
+                            // Detailed Pre-Download Spec Grid (File Type, Size, Codec, Resolution/Duration)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                ProbeSpecPill(
+                                    label = "File Type",
+                                    value = res.fileTypeLabel.ifBlank { res.category.label },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                ProbeSpecPill(
+                                    label = "Codec",
+                                    value = res.codecSummary.ifBlank {
+                                        when {
+                                            res.isAdaptiveStream -> "Inspect qualities"
+                                            res.isLiveProtocol -> "Stream copy"
+                                            else -> res.mimeType.substringAfter('/').uppercase().take(18)
+                                        }
+                                    },
+                                    accent = res.codecSummary.isNotBlank(),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            if (res.resolutionLabel.isNotBlank() || res.durationSeconds > 0.0) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (res.resolutionLabel.isNotBlank()) {
+                                        ProbeSpecPill(
+                                            label = "Resolution",
+                                            value = res.resolutionLabel,
+                                            accent = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    if (res.durationSeconds > 0.0) {
+                                        val totalSec = res.durationSeconds.toLong().coerceAtLeast(0L)
+                                        val hrs = totalSec / 3600
+                                        val mins = (totalSec % 3600) / 60
+                                        val secs = totalSec % 60
+                                        val durText = if (hrs > 0) "%d:%02d:%02d".format(hrs, mins, secs) else "%d:%02d".format(mins, secs)
+                                        ProbeSpecPill(
+                                            label = "Duration",
+                                            value = durText,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+
                             Text(
                                 text = "${res.category.label} • ${res.mimeType}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = VeloxColors.TextSecondary,
+                                color = VeloxColors.TextTertiary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+
                             if (isStreamOrVideo) {
                                 Button(
                                     onClick = {
@@ -652,7 +719,11 @@ fun AddDownloadSheet(
                                     Icon(Icons.Rounded.HighQuality, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = if (res.isAdaptiveStream) "Choose Quality, Audio & Format" else "Format & Audio Options",
+                                        text = when {
+                                            res.isAdaptiveStream -> "Choose Quality, Audio & Format"
+                                            res.isLiveProtocol -> "Choose Output Format (MP4 / MKV)"
+                                            else -> "Format & Audio Options"
+                                        },
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
@@ -870,5 +941,37 @@ fun AddDownloadSheet(
                 )
             }
         }
+    }
+}
+
+@Composable
+internal fun ProbeSpecPill(
+    label: String,
+    value: String,
+    accent: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(VeloxColors.ObsidianElevated)
+            .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(14.dp))
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = VeloxColors.TextTertiary,
+            maxLines = 1
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (accent) VeloxColors.SkyGlow else VeloxColors.TextPrimary,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }

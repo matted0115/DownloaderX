@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import dev.velox.downloader.data.model.ArticleExportOptions
+import dev.velox.downloader.data.model.BrowserHistoryEntity
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.ExtractedArticle
@@ -19,7 +20,9 @@ import dev.velox.downloader.data.model.UserAgentPreset
 import dev.velox.downloader.data.prefs.VeloxSettings
 import dev.velox.downloader.data.repository.DownloadRepository
 import dev.velox.downloader.engine.EngineTelemetry
+import dev.velox.downloader.engine.MediaCodecDetails
 import dev.velox.downloader.engine.UrlParser
+import java.io.File
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -125,6 +128,12 @@ class VeloxViewModel(
     private val filterControls = combine(_selectedFilter, _sortMode, _searchQuery, _storageMetrics) { filter, sort, query, storage ->
         FilterControls(filter, sort, query, storage.first, storage.second)
     }
+
+    val browserHistory: StateFlow<List<BrowserHistoryEntity>> = repository.browserHistory.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = emptyList()
+    )
 
     val uiState: StateFlow<VeloxUiState> = combine(
         repository.allTasks,
@@ -547,6 +556,36 @@ class VeloxViewModel(
                 .onFailure { err ->
                     _statusBanner.value = err.message ?: "Failed to save file"
                 }
+        }
+    }
+
+    fun importBlobFile(fileName: String, mimeType: String, sourceUrl: String, tempFile: File) {
+        viewModelScope.launch {
+            repository.importBlobFile(fileName, mimeType, sourceUrl, tempFile)
+                .onSuccess {
+                    refreshStorageUsage()
+                    _statusBanner.value = "Saved $fileName"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "Failed to save captured stream"
+                }
+        }
+    }
+
+    suspend fun inspectLocalMedia(taskId: Long): MediaCodecDetails = repository.inspectLocalMedia(taskId)
+
+    fun recordBrowserVisit(url: String, title: String) {
+        viewModelScope.launch { repository.recordBrowserVisit(url, title) }
+    }
+
+    fun deleteBrowserHistoryEntry(id: Long) {
+        viewModelScope.launch { repository.deleteBrowserHistoryEntry(id) }
+    }
+
+    fun clearBrowserHistory() {
+        viewModelScope.launch {
+            repository.clearBrowserHistory()
+            _statusBanner.value = "Browser history cleared"
         }
     }
 

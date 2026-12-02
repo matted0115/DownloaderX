@@ -33,6 +33,9 @@
     <string name="browser_scan_page">Scan page for media, files &amp; images</string>
     <string name="browser_article_pdf">Save article as clean PDF</string>
     <string name="browser_popup_active">Pop-up Download Window</string>
+    <string name="browser_history_title">Browsing History</string>
+    <string name="browser_history_search_hint">Search visited websites</string>
+    <string name="browser_record_video">Record WebRTC / Live Video</string>
 
     <!-- Article Reader Studio -->
     <string name="article_studio_title">Article → PDF Studio</string>
@@ -45,8 +48,8 @@
 
     <!-- Add Download Sheet -->
     <string name="add_sheet_title">New Download</string>
-    <string name="add_url_label">URL, Article Link, cURL, or [01-05] Range</string>
-    <string name="add_url_placeholder">Paste any file URL, article link, cURL, or text list…</string>
+    <string name="add_url_label">HTTP, HLS, DASH, RTMP/RTSP, cURL, or [01-05]</string>
+    <string name="add_url_placeholder">Paste any file, video stream, RTMP/RTSP link, article, or cURL…</string>
     <string name="add_paste">Paste</string>
     <string name="add_inspect">Check Size</string>
     <string name="add_inspecting">Checking size…</string>

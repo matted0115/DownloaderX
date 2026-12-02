@@ -8,6 +8,7 @@ import androidx.room.TypeConverter
 import androidx.room.TypeConverters
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import dev.velox.downloader.data.model.BrowserHistoryEntity
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadSegmentEntity
 import dev.velox.downloader.data.model.DownloadStatus
@@ -38,8 +39,8 @@ class VeloxTypeConverters {
 }
 
 @Database(
-    entities = [DownloadTaskEntity::class, DownloadSegmentEntity::class],
-    version = 3,
+    entities = [DownloadTaskEntity::class, DownloadSegmentEntity::class, BrowserHistoryEntity::class],
+    version = 4,
     exportSchema = false
 )
 @TypeConverters(VeloxTypeConverters::class)
@@ -64,6 +65,24 @@ abstract class VeloxDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `browser_history` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `url` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `host` TEXT NOT NULL,
+                        `visitedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_browser_history_visitedAt` ON `browser_history` (`visitedAt`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_browser_history_url` ON `browser_history` (`url`)")
+            }
+        }
+
         fun getInstance(context: Context): VeloxDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -71,7 +90,7 @@ abstract class VeloxDatabase : RoomDatabase() {
                     VeloxDatabase::class.java,
                     "velox_engine.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                     .build()
                     .also { instance = it }

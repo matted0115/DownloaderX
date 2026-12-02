@@ -126,6 +126,7 @@ class VeloxDownloadEngine(
 
     private val hlsDownloader = HlsDownloader(okHttpClient, turboRangeClient, limiter, muxer)
     private val dashDownloader = DashDownloader(okHttpClient, turboRangeClient, limiter, muxer)
+    private val liveRecorder = LiveProtocolRecorder()
     private val articlePdfRenderer = ArticlePdfRenderer(okHttpClient)
     private val probeCache = ConcurrentHashMap<String, Pair<Long, ProbeResult>>()
     private val segmentDownloader = SegmentDownloader(
@@ -353,6 +354,33 @@ class VeloxDownloadEngine(
             }
         }
 
+        if (CategoryClassifier.isLiveStreamProtocolUrl(cleanUrl)) {
+            val protoBadge = CategoryClassifier.protocolBadgeForUrl(cleanUrl)
+            val baseName = UrlParser.extractFileName(cleanUrl, null, "video/mp4")
+            val mp4Name = if (baseName.endsWith(".mp4", ignoreCase = true) || baseName.endsWith(".mkv", ignoreCase = true)) {
+                baseName
+            } else {
+                baseName.substringBeforeLast('.') + ".mp4"
+            }
+            val liveProbe = ProbeResult(
+                originalUrl = cleanUrl,
+                finalUrl = cleanUrl,
+                suggestedFileName = mp4Name,
+                contentLength = -1L,
+                supportsRanges = false,
+                mimeType = "video/mp4",
+                etag = "",
+                category = DownloadCategory.VIDEO,
+                isHtmlPage = false,
+                isHlsStream = false,
+                isDashStream = false,
+                isLiveProtocol = true,
+                fileTypeLabel = "$protoBadge Live Stream",
+                protocolLabel = "$protoBadge • FFmpeg Capture"
+            )
+            return@withContext Result.success(liveProbe)
+        }
+
         runCatching {
             val headRequest = buildRequest(cleanUrl, userAgent, referer, cookieHeader).head().build()
             var finalUrl = cleanUrl
@@ -439,6 +467,39 @@ class VeloxDownloadEngine(
                 suggestedName = suggestedName.substringBeforeLast('.') + ".mp4"
             }
 
+            val (headerVCodec, headerACodec) = MediaInspector.parseCodecsFromContentType(contentType)
+            var videoCodec = headerVCodec
+            var audioCodec = headerACodec
+            var resolutionLabel = ""
+            var durationSec = -1.0
+
+            if (!isHtml && !isHls && !isDash && MediaInspector.isProbeableMedia(suggestedName, cleanMime)) {
+                val mediaInfo = MediaInspector.inspectRemoteMedia(
+                    url = finalUrl,
+                    userAgent = userAgent,
+                    referer = referer,
+                    cookieHeader = cookieHeader,
+                    timeoutMs = 3_000L
+                )
+                if (mediaInfo.videoCodec.isNotBlank()) videoCodec = mediaInfo.videoCodec
+                if (mediaInfo.audioCodec.isNotBlank()) audioCodec = mediaInfo.audioCodec
+                if (mediaInfo.resolutionLabel.isNotBlank()) resolutionLabel = mediaInfo.resolutionLabel
+                if (mediaInfo.durationSeconds > 0.0) durationSec = mediaInfo.durationSeconds
+            }
+
+            val fileTypeLabel = when {
+                isDash -> "MPEG-DASH Manifest"
+                isHls -> "HLS Adaptive Stream"
+                isHtml -> "HTML Webpage / Article"
+                else -> CategoryClassifier.describeFileType(suggestedName, cleanMime)
+            }
+            val protocolLabel = when {
+                isDash -> "DASH • FFmpeg Mux"
+                isHls -> "HLS / LL-HLS • FFmpeg"
+                supportsRanges && contentLength > 0L -> "Multi-TCP Range"
+                else -> "HTTP Direct"
+            }
+
             val result = ProbeResult(
                 originalUrl = cleanUrl,
                 finalUrl = finalUrl,
@@ -450,7 +511,14 @@ class VeloxDownloadEngine(
                 category = CategoryClassifier.classify(suggestedName, cleanMime),
                 isHtmlPage = isHtml,
                 isHlsStream = isHls,
-                isDashStream = isDash
+                isDashStream = isDash,
+                isLiveProtocol = false,
+                fileTypeLabel = fileTypeLabel,
+                protocolLabel = protocolLabel,
+                videoCodec = videoCodec,
+                audioCodec = audioCodec,
+                resolutionLabel = resolutionLabel,
+                durationSeconds = durationSec
             )
             if (probeCache.size > 120) probeCache.clear()
             probeCache[cacheKey] = now to result
@@ -459,8 +527,8 @@ class VeloxDownloadEngine(
     }
 
     /**
-     * Inspects an HLS (.m3u8), MPEG-DASH (.mpd), or direct media URL and returns all selectable
-     * video resolutions, codecs, audio tracks, duration, and estimated file sizes.
+     * Inspects an HLS / LL-HLS (.m3u8), MPEG-DASH (.mpd), RTMP/RTSP/SRT/UDP live stream, or direct media URL
+     * and returns selectable video resolutions, codecs, audio tracks, duration, and estimated file sizes.
      */
     suspend fun inspectStreamManifest(
         url: String,
@@ -472,6 +540,40 @@ class VeloxDownloadEngine(
         val ua = userAgent.ifBlank { currentSettings.defaultUserAgentPreset.value }
 
         when {
+            CategoryClassifier.isLiveStreamProtocolUrl(cleanUrl) -> {
+                val lower = cleanUrl.lowercase()
+                val proto = when {
+                    lower.startsWith("rtmp") -> StreamProtocol.RTMP
+                    lower.startsWith("rtsp") -> StreamProtocol.RTSP
+                    else -> StreamProtocol.LIVE_STREAM
+                }
+                val badge = CategoryClassifier.protocolBadgeForUrl(cleanUrl)
+                val title = UrlParser.extractFileName(cleanUrl, null, "video/mp4").substringBeforeLast('.').ifBlank { "live_capture" }
+                Result.success(
+                    StreamManifestInfo(
+                        sourceUrl = cleanUrl,
+                        protocol = proto,
+                        suggestedTitle = title,
+                        isLive = true,
+                        fileTypeLabel = "$badge Live Stream",
+                        videoVariants = listOf(
+                            StreamVideoVariant(
+                                id = "live_0",
+                                label = "Live Source Pass-Through",
+                                codecBadge = badge,
+                                estimatedBytes = -1L,
+                                mediaUrl = cleanUrl,
+                                mimeType = "video/mp4",
+                                hasEmbeddedAudio = true
+                            )
+                        ),
+                        audioTracks = emptyList(),
+                        userAgent = ua,
+                        referer = referer,
+                        cookieHeader = cookieHeader
+                    )
+                )
+            }
             CategoryClassifier.isDashUrlOrMime(cleanUrl) -> {
                 dashDownloader.inspectManifest(cleanUrl, ua, referer, cookieHeader)
             }
@@ -487,17 +589,22 @@ class VeloxDownloadEngine(
                             probe.isHlsStream -> hlsDownloader.inspectPlaylist(probe.finalUrl, ua, referer, cookieHeader)
                             else -> {
                                 val title = probe.suggestedFileName.substringBeforeLast('.').ifBlank { "media_download" }
-                                val extBadge = probe.suggestedFileName.substringAfterLast('.', "").uppercase().ifBlank { "MEDIA" }
+                                val codecBadge = probe.codecSummary.ifBlank {
+                                    probe.suggestedFileName.substringAfterLast('.', "").uppercase().ifBlank { "MEDIA" }
+                                }
+                                val label = probe.resolutionLabel.ifBlank { "Original Source Quality" }
                                 Result.success(
                                     StreamManifestInfo(
                                         sourceUrl = probe.finalUrl,
                                         protocol = StreamProtocol.DIRECT,
                                         suggestedTitle = title,
+                                        durationSeconds = probe.durationSeconds,
+                                        fileTypeLabel = probe.fileTypeLabel,
                                         videoVariants = listOf(
                                             StreamVideoVariant(
                                                 id = "direct_0",
-                                                label = "Original Source Quality",
-                                                codecBadge = extBadge,
+                                                label = label,
+                                                codecBadge = codecBadge,
                                                 estimatedBytes = probe.contentLength,
                                                 mediaUrl = probe.finalUrl,
                                                 mimeType = probe.mimeType,
@@ -520,7 +627,7 @@ class VeloxDownloadEngine(
     }
 
     /**
-     * Enqueues a quality/format-selected HLS, DASH, or direct media download task.
+     * Enqueues a quality/format-selected HLS, LL-HLS, DASH, Live Protocol, or direct media download task.
      */
     suspend fun enqueueStreamDownload(
         manifest: StreamManifestInfo,
@@ -548,6 +655,7 @@ class VeloxDownloadEngine(
         }
 
         val configJson = json.encodeToString(selection)
+        val isHlsProto = manifest.protocol == StreamProtocol.HLS || manifest.protocol == StreamProtocol.LL_HLS
         val entity = DownloadTaskEntity(
             url = manifest.sourceUrl,
             finalUrl = manifest.sourceUrl,
@@ -563,7 +671,7 @@ class VeloxDownloadEngine(
             userAgent = manifest.userAgent.ifBlank { currentSettings.defaultUserAgentPreset.value },
             referer = manifest.referer,
             cookieHeader = manifest.cookieHeader,
-            isHlsStream = manifest.protocol == StreamProtocol.HLS,
+            isHlsStream = isHlsProto,
             isDashStream = manifest.protocol == StreamProtocol.DASH,
             streamConfigJson = configJson
         )
@@ -779,12 +887,13 @@ class VeloxDownloadEngine(
         expectedChecksum: String = "",
         preProbed: ProbeResult? = null
     ): Long {
+        val isLiveProto = preProbed?.isLiveProtocol ?: CategoryClassifier.isLiveStreamProtocolUrl(url)
         val isHls = preProbed?.isHlsStream ?: CategoryClassifier.isHlsUrlOrMime(url, preProbed?.mimeType)
         val isDash = preProbed?.isDashStream ?: CategoryClassifier.isDashUrlOrMime(url, preProbed?.mimeType)
         val rawName = explicitFileName.trim().ifBlank {
             preProbed?.suggestedFileName ?: UrlParser.extractFileName(url, null, preProbed?.mimeType)
         }
-        val normalizedName = if ((isHls || isDash) && !rawName.endsWith(".mp4", ignoreCase = true) &&
+        val normalizedName = if ((isHls || isDash || isLiveProto) && !rawName.endsWith(".mp4", ignoreCase = true) &&
             !rawName.endsWith(".ts", ignoreCase = true) && !rawName.endsWith(".mkv", ignoreCase = true) &&
             !rawName.endsWith(".webm", ignoreCase = true)
         ) {
@@ -807,7 +916,7 @@ class VeloxDownloadEngine(
             segmentCount = segmentCount.coerceIn(1, 32),
             supportsRanges = preProbed?.supportsRanges ?: false,
             etag = preProbed?.etag.orEmpty(),
-            mimeType = preProbed?.mimeType ?: "application/octet-stream",
+            mimeType = preProbed?.mimeType ?: if (isLiveProto) "video/mp4" else "application/octet-stream",
             savePath = targetFile.absolutePath,
             userAgent = userAgent.ifBlank { currentSettings.defaultUserAgentPreset.value },
             referer = referer.trim(),
@@ -858,6 +967,62 @@ class VeloxDownloadEngine(
             VeloxDownloadService.notifyCompleted(context, id, safeName, bytes.size.toLong())
             id
         }
+    }
+
+    /**
+     * Imports a chunked Blob / MediaRecorder capture staged in a temporary cache file (up to 128 MB)
+     * without holding the payload in RAM.
+     */
+    suspend fun importBlobFile(
+        fileName: String,
+        mimeType: String,
+        sourceUrl: String,
+        tempFile: File
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(tempFile.exists() && tempFile.length() > 0L) { "Captured file is empty" }
+            val safeName = storage.resolveUniqueFileName(UrlParser.sanitizeFileName(fileName))
+            val targetFile = storage.confinedTargetFile(safeName)
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+            val finalBytes = targetFile.length()
+            val cleanMime = mimeType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
+            val mediaUri = if (currentSettings.exportToPublicDownloads) {
+                storage.exportToMediaStoreDownloads(targetFile, safeName, cleanMime).orEmpty()
+            } else ""
+            val now = System.currentTimeMillis()
+            val id = dao.insertTask(
+                DownloadTaskEntity(
+                    url = sourceUrl,
+                    finalUrl = sourceUrl,
+                    fileName = safeName,
+                    category = CategoryClassifier.classify(safeName, cleanMime),
+                    status = DownloadStatus.COMPLETED,
+                    totalBytes = finalBytes,
+                    downloadedBytes = finalBytes,
+                    segmentCount = 1,
+                    supportsRanges = false,
+                    mimeType = cleanMime,
+                    savePath = targetFile.absolutePath,
+                    mediaStoreUri = mediaUri,
+                    createdAt = now,
+                    completedAt = now
+                )
+            )
+            VeloxDownloadService.notifyCompleted(context, id, safeName, finalBytes)
+            id
+        }.also {
+            if (tempFile.exists()) runCatching { tempFile.delete() }
+        }
+    }
+
+    suspend fun inspectLocalMedia(taskId: Long): MediaCodecDetails = withContext(Dispatchers.IO) {
+        val task = dao.getTaskById(taskId) ?: return@withContext MediaCodecDetails()
+        val file = File(task.savePath)
+        if (!file.exists() || !storage.isInsideDownloadsDir(file)) return@withContext MediaCodecDetails()
+        MediaInspector.inspectLocalFile(file)
     }
 
     suspend fun pauseTask(taskId: Long) {
@@ -1123,7 +1288,8 @@ class VeloxDownloadEngine(
         var task = dao.getTaskById(taskId) ?: return
         val settings = currentSettings
 
-        if (!task.isHlsStream && !task.isDashStream && (task.totalBytes <= 0L || !task.supportsRanges)) {
+        val isLiveProtoUrl = CategoryClassifier.isLiveStreamProtocolUrl(task.finalUrl)
+        if (!isLiveProtoUrl && !task.isHlsStream && !task.isDashStream && (task.totalBytes <= 0L || !task.supportsRanges)) {
             dao.updateTaskStatus(taskId, DownloadStatus.PROBING, "")
             val probe = probeUrl(task.url, task.userAgent, task.referer, task.cookieHeader).getOrNull()
             if (probe != null) {
@@ -1178,7 +1344,25 @@ class VeloxDownloadEngine(
             runCatching { json.decodeFromString<StreamSelectionSpec>(task.streamConfigJson) }.getOrNull()
         } else null
 
-        if (task.isDashStream || CategoryClassifier.isDashUrlOrMime(task.finalUrl, task.mimeType)) {
+        if (CategoryClassifier.isLiveStreamProtocolUrl(task.finalUrl) ||
+            selection?.protocol == StreamProtocol.RTMP ||
+            selection?.protocol == StreamProtocol.RTSP ||
+            selection?.protocol == StreamProtocol.LIVE_STREAM
+        ) {
+            val container = selection?.outputContainer?.ifBlank { "mp4" }
+                ?: finalFile.extension.lowercase().ifBlank { "mp4" }
+            liveRecorder.recordStream(
+                streamUrl = task.finalUrl,
+                outputFile = partFile,
+                outputContainer = container,
+                audioOnly = selection?.audioOnly == true,
+                userAgent = task.userAgent,
+                referer = task.referer,
+                cookieHeader = task.cookieHeader,
+                onBytesDelta = { delta -> speedTracker.recordBytes(task.id, delta) },
+                onProgressBytes = { doneBytes -> downloadedAtomic.set(doneBytes) }
+            )
+        } else if (task.isDashStream || CategoryClassifier.isDashUrlOrMime(task.finalUrl, task.mimeType)) {
             dashDownloader.downloadDashStream(
                 mpdUrl = task.finalUrl,
                 outputFile = partFile,

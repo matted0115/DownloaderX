@@ -285,21 +285,32 @@ private fun StreamReadyContent(
                     )
                 }
                 Spacer(modifier = Modifier.height(4.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     val protoLabel = when (manifest.protocol) {
                         StreamProtocol.DASH -> "DASH • FFmpeg Mux"
+                        StreamProtocol.LL_HLS -> "LL-HLS • Low-Latency"
                         StreamProtocol.HLS -> "HLS • FFmpeg Mux"
+                        StreamProtocol.RTMP -> "RTMP • Live Capture"
+                        StreamProtocol.RTSP -> "RTSP • Live Capture"
+                        StreamProtocol.LIVE_STREAM -> "Live Protocol • FFmpeg"
                         StreamProtocol.DIRECT -> "Direct Media"
                     }
                     StreamMetaChip(label = protoLabel, accent = true)
+                    if (manifest.fileTypeLabel.isNotBlank()) {
+                        StreamMetaChip(label = manifest.fileTypeLabel, accent = false)
+                    }
                     if (manifest.durationSeconds > 0.0) {
                         StreamMetaChip(label = formatDuration(manifest.durationSeconds), accent = false)
                     }
-                    if (manifest.isLive) {
-                        StreamMetaChip(label = "LIVE", accent = false, isWarning = true)
+                    if (manifest.isLive || manifest.isLowLatency) {
+                        StreamMetaChip(
+                            label = if (manifest.isLowLatency) "LL-HLS" else "LIVE",
+                            accent = false,
+                            isWarning = true
+                        )
                     }
                 }
             }
@@ -594,6 +605,55 @@ private fun StreamReadyContent(
                             maxLines = 1
                         )
                     }
+                }
+            }
+            // Live Selection Summary (Exact Size, File Type, Video & Audio Codec)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(VeloxColors.ObsidianCard)
+                    .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(16.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Type", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
+                    Text(
+                        text = activeContainer.uppercase(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = VeloxColors.TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Column(modifier = Modifier.weight(1.6f)) {
+                    Text("Codec", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
+                    val codecLine = buildList {
+                        if (!audioOnly && !selectedVideo?.codecBadge.isNullOrBlank()) add(selectedVideo!!.codecBadge)
+                        if (!selectedAudio?.codecBadge.isNullOrBlank()) add(selectedAudio!!.codecBadge)
+                    }.joinToString(" + ").ifBlank { "Pass-through" }
+                    Text(
+                        text = codecLine,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = VeloxColors.SkyGlow,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Column(modifier = Modifier.weight(1.1f), horizontalAlignment = Alignment.End) {
+                    Text("Est. Size", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
+                    Text(
+                        text = when {
+                            combinedEstimatedBytes > 0L -> "~${FormatUtils.formatBytes(combinedEstimatedBytes)}"
+                            manifest.isLive -> "Live"
+                            else -> "Auto"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = VeloxColors.CyanPrimary,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
                 }
             }
         }

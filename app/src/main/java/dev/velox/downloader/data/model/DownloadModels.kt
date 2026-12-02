@@ -85,6 +85,22 @@ data class BrowserBookmark(
     val url: String
 )
 
+@Immutable
+@Entity(
+    tableName = "browser_history",
+    indices = [
+        Index(value = ["visitedAt"]),
+        Index(value = ["url"], unique = true)
+    ]
+)
+data class BrowserHistoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val url: String,
+    val title: String = "",
+    val host: String = "",
+    val visitedAt: Long = System.currentTimeMillis()
+)
+
 object CategoryClassifier {
     private val videoExts = setOf(
         "mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "m2ts", "flv", "wmv", "3gp",
@@ -145,6 +161,90 @@ object CategoryClassifier {
 
     fun isAdaptiveStream(url: String, mimeType: String? = null): Boolean =
         isHlsUrlOrMime(url, mimeType) || isDashUrlOrMime(url, mimeType)
+
+    fun isLiveStreamProtocolUrl(url: String): Boolean {
+        val lower = url.trim().lowercase()
+        return lower.startsWith("rtmp://") ||
+            lower.startsWith("rtmps://") ||
+            lower.startsWith("rtsp://") ||
+            lower.startsWith("rtsps://") ||
+            lower.startsWith("mms://") ||
+            lower.startsWith("mmsh://") ||
+            lower.startsWith("srt://") ||
+            lower.startsWith("udp://")
+    }
+
+    fun protocolBadgeForUrl(
+        url: String,
+        isHls: Boolean = false,
+        isDash: Boolean = false,
+        supportsRanges: Boolean = false
+    ): String {
+        val lower = url.trim().lowercase()
+        return when {
+            lower.startsWith("rtmps://") -> "RTMPS"
+            lower.startsWith("rtmp://") -> "RTMP"
+            lower.startsWith("rtsps://") -> "RTSPS"
+            lower.startsWith("rtsp://") -> "RTSP"
+            lower.startsWith("srt://") -> "SRT"
+            lower.startsWith("mms://") || lower.startsWith("mmsh://") -> "MMS"
+            lower.startsWith("udp://") -> "UDP"
+            isDash -> "MPEG-DASH"
+            isHls -> "HLS / LL-HLS"
+            supportsRanges -> "Multi-TCP"
+            else -> "HTTP Direct"
+        }
+    }
+
+    fun describeFileType(fileName: String, mimeType: String? = null): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val mime = mimeType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        return when (ext) {
+            "mp4", "m4v" -> "MP4 Video"
+            "mkv" -> "MKV Video"
+            "webm" -> "WebM Media"
+            "mov" -> "QuickTime Video"
+            "avi" -> "AVI Video"
+            "ts", "m2ts" -> "MPEG-TS Video"
+            "flv" -> "Flash Video"
+            "m3u8" -> "HLS Playlist"
+            "mpd" -> "DASH Manifest"
+            "mp3" -> "MP3 Audio"
+            "m4a", "aac" -> "M4A / AAC Audio"
+            "flac" -> "FLAC Lossless Audio"
+            "opus" -> "Opus Audio"
+            "ogg" -> "Ogg Audio"
+            "wav" -> "WAV Audio"
+            "zip" -> "ZIP Archive"
+            "rar" -> "RAR Archive"
+            "7z" -> "7-Zip Archive"
+            "tar", "gz", "tgz", "xz", "zst" -> "Compressed Archive"
+            "iso", "img" -> "Disk Image"
+            "apk", "apks", "xapk" -> "Android App (APK)"
+            "pdf" -> "PDF Document"
+            "epub" -> "EPUB eBook"
+            "docx", "doc" -> "Word Document"
+            "xlsx", "xls" -> "Spreadsheet"
+            "pptx", "ppt" -> "Presentation"
+            "jpg", "jpeg" -> "JPEG Image"
+            "png" -> "PNG Image"
+            "webp" -> "WebP Image"
+            "avif" -> "AVIF Image"
+            "gif" -> "GIF Animation"
+            "heic", "heif" -> "HEIF Image"
+            else -> when {
+                mime.startsWith("video/") -> "${mime.substringAfter('/').uppercase()} Video"
+                mime.startsWith("audio/") -> "${mime.substringAfter('/').uppercase()} Audio"
+                mime.startsWith("image/") -> "${mime.substringAfter('/').uppercase()} Image"
+                mime == "application/pdf" -> "PDF Document"
+                mime == "application/zip" -> "ZIP Archive"
+                mime == "application/dash+xml" -> "MPEG-DASH Stream"
+                mime.contains("mpegurl") -> "HLS Stream"
+                ext.isNotBlank() && ext.length <= 6 -> "${ext.uppercase()} File"
+                else -> "Binary File"
+            }
+        }
+    }
 
     private fun classifyByMime(contentType: String): DownloadCategory {
         val mime = contentType.substringBefore(';').trim().lowercase()
@@ -270,9 +370,18 @@ data class ProbeResult(
     val category: DownloadCategory,
     val isHtmlPage: Boolean = false,
     val isHlsStream: Boolean = false,
-    val isDashStream: Boolean = false
+    val isDashStream: Boolean = false,
+    val isLiveProtocol: Boolean = false,
+    val fileTypeLabel: String = "",
+    val protocolLabel: String = "",
+    val videoCodec: String = "",
+    val audioCodec: String = "",
+    val resolutionLabel: String = "",
+    val durationSeconds: Double = -1.0
 ) {
     val isAdaptiveStream: Boolean get() = isHlsStream || isDashStream
+    val codecSummary: String
+        get() = listOf(videoCodec, audioCodec).filter { it.isNotBlank() }.joinToString(" + ")
 }
 
 @Immutable
@@ -294,7 +403,9 @@ data class SniffedResource(
     val userAgent: String = "",
     val isStream: Boolean = false,
     val isDash: Boolean = false,
+    val isLiveProtocol: Boolean = false,
     val isPopupCapture: Boolean = false,
+    val mediaHint: String = "",
     val detectedAt: Long = System.currentTimeMillis()
 )
 
@@ -378,7 +489,11 @@ data class ExtractedArticle(
 
 enum class StreamProtocol(val label: String) {
     HLS("HLS"),
+    LL_HLS("LL-HLS"),
     DASH("DASH"),
+    RTMP("RTMP"),
+    RTSP("RTSP"),
+    LIVE_STREAM("Live Stream"),
     DIRECT("Direct")
 }
 
@@ -428,7 +543,9 @@ data class StreamManifestInfo(
     val videoVariants: List<StreamVideoVariant> = emptyList(),
     val audioTracks: List<StreamAudioTrack> = emptyList(),
     val isLive: Boolean = false,
+    val isLowLatency: Boolean = false,
     val isDrmProtected: Boolean = false,
+    val fileTypeLabel: String = "",
     val userAgent: String = "",
     val referer: String = "",
     val cookieHeader: String = ""

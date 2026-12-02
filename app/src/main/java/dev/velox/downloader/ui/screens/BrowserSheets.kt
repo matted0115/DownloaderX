@@ -35,8 +35,10 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -75,6 +77,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.velox.downloader.R
 import dev.velox.downloader.data.model.BrowserBookmark
+import dev.velox.downloader.data.model.BrowserHistoryEntity
+import dev.velox.downloader.data.model.CategoryClassifier
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SniffedResource
@@ -99,8 +103,10 @@ private enum class DetectedFilter(val label: String) {
 @Composable
 internal fun BrowserStartPage(
     bookmarks: List<BrowserBookmark>,
+    recentHistory: List<BrowserHistoryEntity>,
     isWideScreen: Boolean,
     onOpenUrl: (String) -> Unit,
+    onOpenHistorySheet: () -> Unit,
     onPasteAndGo: () -> Unit
 ) {
     Box(
@@ -139,7 +145,7 @@ internal fun BrowserStartPage(
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Browse any file host, video page, or article website in its true natural colors. Pop-up downloads, redirects, HLS/DASH streams, images, and PDF articles are captured seamlessly.",
+                text = "Read and browse websites cleanly without floating overlays. Capture direct files, LL-HLS, DASH, RTMP/RTSP, WebRTC streams, full-resolution galleries, Blobs, and PDF articles.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = VeloxColors.TextSecondary,
                 textAlign = TextAlign.Center
@@ -151,33 +157,121 @@ internal fun BrowserStartPage(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                BrowserCapabilityChip(Icons.Rounded.HighQuality, "HLS & DASH Mux", VeloxColors.CyanPrimary)
+                BrowserCapabilityChip(Icons.Rounded.HighQuality, "LL-HLS • DASH • RTMP", VeloxColors.CyanPrimary)
+                BrowserCapabilityChip(Icons.Rounded.PhotoLibrary, "Full-Res Gallery", VeloxColors.EmeraldSuccess)
                 BrowserCapabilityChip(Icons.Rounded.PictureAsPdf, "Article → PDF", VeloxColors.VioletAccent)
-                BrowserCapabilityChip(Icons.Rounded.PhotoLibrary, "Files & Media", VeloxColors.EmeraldSuccess)
             }
 
-            Spacer(modifier = Modifier.height(if (isWideScreen) 16.dp else 22.dp))
+            Spacer(modifier = Modifier.height(if (isWideScreen) 16.dp else 20.dp))
 
-            Button(
-                onClick = onPasteAndGo,
-                shape = RoundedCornerShape(18.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = VeloxColors.CyanPrimary,
-                    contentColor = VeloxColors.PitchBlack
-                ),
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .widthIn(max = 420.dp)
-                    .height(50.dp)
-                    .testTag("browser_paste_go_button")
+                    .widthIn(max = 440.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Paste URL & Open", fontWeight = FontWeight.Bold)
+                Button(
+                    onClick = onPasteAndGo,
+                    shape = RoundedCornerShape(18.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = VeloxColors.CyanPrimary,
+                        contentColor = VeloxColors.PitchBlack
+                    ),
+                    modifier = Modifier
+                        .weight(1.35f)
+                        .height(50.dp)
+                        .testTag("browser_paste_go_button")
+                ) {
+                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Paste & Go", fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = onOpenHistorySheet,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .height(50.dp)
+                        .testTag("browser_start_history_button")
+                ) {
+                    Icon(Icons.Rounded.History, contentDescription = null, tint = VeloxColors.TextPrimary, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("History", color = VeloxColors.TextPrimary, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            if (recentHistory.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(18.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Recent Sites",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = VeloxColors.TextSecondary
+                    )
+                    Text(
+                        text = "See all (${recentHistory.size})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VeloxColors.CyanPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onOpenHistorySheet)
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    recentHistory.take(4).forEach { item ->
+                        OneUiSurfaceCard(
+                            containerColor = VeloxColors.ObsidianCard,
+                            cornerRadius = 18.dp,
+                            onClick = { onOpenUrl(item.url) }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Public,
+                                    contentDescription = null,
+                                    tint = VeloxColors.TextTertiary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = VeloxColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = item.host.ifBlank { item.url },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = VeloxColors.TextTertiary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             if (bookmarks.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(if (isWideScreen) 14.dp else 22.dp))
+                Spacer(modifier = Modifier.height(if (isWideScreen) 14.dp else 18.dp))
                 val cols = if (isWideScreen) 4 else 2
                 Column(
                     modifier = Modifier.fillMaxWidth(),
@@ -461,13 +555,15 @@ internal fun DetectedResourcesSheet(
                                     // Pre-download File Size / Stream Type Pill
                                     val sizeTag = when {
                                         resolvedLength > 0L -> FormatUtils.formatBytes(resolvedLength)
+                                        resource.isLiveProtocol -> CategoryClassifier.protocolBadgeForUrl(resource.url)
                                         resource.isDash -> "DASH A+V"
-                                        resource.isStream -> "HLS Stream"
+                                        resource.isStream -> "HLS / LL-HLS"
                                         isChecking -> "Checking…"
                                         else -> "Unknown size"
                                     }
                                     val sizeColor = when {
                                         resolvedLength > 0L -> VeloxColors.CyanPrimary
+                                        resource.isLiveProtocol -> VeloxColors.VioletAccent
                                         resource.isStream -> VeloxColors.EmeraldSuccess
                                         else -> VeloxColors.TextTertiary
                                     }
@@ -477,18 +573,29 @@ internal fun DetectedResourcesSheet(
                                         color = sizeColor,
                                         fontWeight = FontWeight.SemiBold
                                     )
+                                    val typeOrCodec = probed?.codecSummary?.takeIf { it.isNotBlank() }
+                                        ?: resource.mediaHint.takeIf { it.isNotBlank() }
+                                        ?: probed?.fileTypeLabel?.takeIf { it.isNotBlank() }
+                                        ?: CategoryClassifier.describeFileType(displayName, resource.mimeType)
                                     Text("•", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
                                     Text(
-                                        text = buildString {
-                                            if (resource.isPopupCapture) append("Pop-up • ")
-                                            append(FormatUtils.hostFromUrl(resource.url))
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = VeloxColors.TextSecondary,
+                                        text = typeOrCodec,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (probed?.codecSummary?.isNotBlank() == true) VeloxColors.SkyGlow else VeloxColors.TextSecondary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                Text(
+                                    text = buildString {
+                                        if (resource.isPopupCapture) append("Pop-up • ")
+                                        append(FormatUtils.hostFromUrl(resource.url))
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VeloxColors.TextTertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                             Spacer(modifier = Modifier.width(8.dp))
                             Box(
@@ -623,68 +730,121 @@ internal fun CapturedDownloadSheet(
                 }
             }
 
-            // Pre-Download File Size & Capabilities Card
-            Row(
+            // Detailed Pre-Download File Inspector Card (Size, File Type, Protocol, Codec, Resolution)
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(20.dp))
                     .background(VeloxColors.ObsidianCard)
                     .border(
                         1.dp,
                         if (lowSpace) VeloxColors.CoralError.copy(alpha = 0.55f) else VeloxColors.CyanPrimary.copy(alpha = 0.32f),
-                        RoundedCornerShape(18.dp)
+                        RoundedCornerShape(20.dp)
                     )
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("File Size", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
-                    Spacer(modifier = Modifier.height(2.dp))
-                    if (isProbingSize) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = VeloxColors.CyanPrimary)
-                            Text("Checking size…", style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextSecondary)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("File Size", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
+                        Spacer(modifier = Modifier.height(2.dp))
+                        if (isProbingSize) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = VeloxColors.CyanPrimary)
+                                Text("Inspecting size & codec…", style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextSecondary)
+                            }
+                        } else {
+                            Text(
+                                text = when {
+                                    knownLength > 0L -> FormatUtils.formatBytes(knownLength)
+                                    captured.isLiveProtocol -> "Live Stream (${CategoryClassifier.protocolBadgeForUrl(captured.url)})"
+                                    captured.isDash -> "MPEG-DASH Stream (A+V)"
+                                    captured.isStream -> "HLS / LL-HLS Stream"
+                                    else -> "Size not reported by host"
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (knownLength > 0L) VeloxColors.CyanPrimary else VeloxColors.TextPrimary,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
-                    } else {
-                        Text(
-                            text = when {
-                                knownLength > 0L -> FormatUtils.formatBytes(knownLength)
-                                captured.isDash -> "MPEG-DASH Stream (A+V)"
-                                captured.isStream -> "HLS Media Stream"
-                                else -> "Size not reported by host"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            color = if (knownLength > 0L) VeloxColors.CyanPrimary else VeloxColors.TextPrimary,
-                            fontWeight = FontWeight.Bold
-                        )
+                    }
+                    if (supportsRanges || captured.isStream || captured.isLiveProtocol) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(percent = 50))
+                                .background(VeloxColors.EmeraldContainer)
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Rounded.Bolt, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(14.dp))
+                            Text(
+                                text = resolvedProbe?.protocolLabel?.takeIf { it.isNotBlank() } ?: when {
+                                    captured.isLiveProtocol -> "Live FFmpeg"
+                                    captured.isDash -> "DASH FFmpeg"
+                                    captured.isStream -> "Parallel HLS"
+                                    else -> "Multi-TCP"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.EmeraldSuccess,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
-                if (supportsRanges || captured.isStream) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(percent = 50))
-                            .background(VeloxColors.EmeraldContainer)
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(Icons.Rounded.Bolt, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(14.dp))
-                        Text(
-                            text = when {
-                                captured.isDash -> "DASH FFmpeg"
-                                captured.isStream -> "Parallel HLS"
-                                else -> "Multi-TCP"
+
+                // Spec Grid: File Type + Codec + Resolution
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ProbeSpecPill(
+                        label = "File Type",
+                        value = resolvedProbe?.fileTypeLabel?.takeIf { it.isNotBlank() }
+                            ?: CategoryClassifier.describeFileType(editableName, captured.mimeType),
+                        modifier = Modifier.weight(1f)
+                    )
+                    ProbeSpecPill(
+                        label = "Codec / Format",
+                        value = resolvedProbe?.codecSummary?.takeIf { it.isNotBlank() }
+                            ?: captured.mediaHint.takeIf { it.isNotBlank() }
+                            ?: when {
+                                captured.isStream -> "Inspect qualities"
+                                captured.isLiveProtocol -> "Stream copy"
+                                else -> (resolvedProbe?.mimeType ?: captured.mimeType).substringAfter('/').uppercase().take(18)
                             },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = VeloxColors.EmeraldSuccess,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        accent = resolvedProbe?.codecSummary?.isNotBlank() == true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                val resLabel = resolvedProbe?.resolutionLabel.orEmpty()
+                val durSec = resolvedProbe?.durationSeconds ?: -1.0
+                if (resLabel.isNotBlank() || durSec > 0.0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (resLabel.isNotBlank()) {
+                            ProbeSpecPill(label = "Resolution", value = resLabel, accent = true, modifier = Modifier.weight(1f))
+                        }
+                        if (durSec > 0.0) {
+                            val totalSec = durSec.toLong().coerceAtLeast(0L)
+                            val hrs = totalSec / 3600
+                            val mins = (totalSec % 3600) / 60
+                            val secs = totalSec % 60
+                            val durText = if (hrs > 0) "%d:%02d:%02d".format(hrs, mins, secs) else "%d:%02d".format(mins, secs)
+                            ProbeSpecPill(label = "Duration", value = durText, modifier = Modifier.weight(1f))
+                        }
                     }
                 }
             }
 
-            if (captured.isStream || captured.category == DownloadCategory.VIDEO) {
+            if (captured.isStream || captured.isLiveProtocol || captured.category == DownloadCategory.VIDEO) {
                 OutlinedButton(
                     onClick = onInspectStream,
                     shape = RoundedCornerShape(16.dp),

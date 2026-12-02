@@ -2,6 +2,7 @@ package dev.velox.downloader.data.repository
 
 import dev.velox.downloader.data.db.VeloxDao
 import dev.velox.downloader.data.model.ArticleExportOptions
+import dev.velox.downloader.data.model.BrowserHistoryEntity
 import dev.velox.downloader.data.model.DownloadTaskEntity
 import dev.velox.downloader.data.model.ExtractedArticle
 import dev.velox.downloader.data.model.ProbeResult
@@ -12,10 +13,13 @@ import dev.velox.downloader.data.model.UserAgentPreset
 import dev.velox.downloader.data.prefs.VeloxPreferences
 import dev.velox.downloader.data.prefs.VeloxSettings
 import dev.velox.downloader.engine.EngineTelemetry
+import dev.velox.downloader.engine.MediaCodecDetails
 import dev.velox.downloader.engine.VeloxDownloadEngine
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.io.File
+import java.net.URI
 
 class DownloadRepository(
     private val dao: VeloxDao,
@@ -23,6 +27,7 @@ class DownloadRepository(
     private val engine: VeloxDownloadEngine
 ) {
     val allTasks: Flow<List<TaskWithSegments>> = dao.observeAllTasksWithSegments()
+    val browserHistory: Flow<List<BrowserHistoryEntity>> = dao.observeBrowserHistory()
     val settings: Flow<VeloxSettings> = preferences.settingsFlow
     val telemetry: StateFlow<EngineTelemetry> = engine.telemetry
     val webpageCaptureRequests: SharedFlow<String> = engine.webpageCaptureRequests
@@ -91,6 +96,34 @@ class DownloadRepository(
         sourceUrl: String,
         bytes: ByteArray
     ): Result<Long> = engine.importBlobBytes(fileName, mimeType, sourceUrl, bytes)
+
+    suspend fun importBlobFile(
+        fileName: String,
+        mimeType: String,
+        sourceUrl: String,
+        tempFile: File
+    ): Result<Long> = engine.importBlobFile(fileName, mimeType, sourceUrl, tempFile)
+
+    suspend fun inspectLocalMedia(taskId: Long): MediaCodecDetails = engine.inspectLocalMedia(taskId)
+
+    suspend fun recordBrowserVisit(url: String, title: String) {
+        val cleanUrl = url.trim()
+        val lower = cleanUrl.lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
+        val host = runCatching { URI(cleanUrl).host.orEmpty().removePrefix("www.") }.getOrDefault("")
+        val cleanTitle = title.trim().ifBlank { host.ifBlank { cleanUrl } }.take(180)
+        dao.recordBrowserVisitAndPrune(
+            BrowserHistoryEntity(
+                url = cleanUrl,
+                title = cleanTitle,
+                host = host,
+                visitedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun deleteBrowserHistoryEntry(id: Long) = dao.deleteBrowserHistoryEntry(id)
+    suspend fun clearBrowserHistory() = dao.clearAllBrowserHistory()
 
     suspend fun pauseTask(taskId: Long) = engine.pauseTask(taskId)
     suspend fun resumeTask(taskId: Long) = engine.resumeTask(taskId)

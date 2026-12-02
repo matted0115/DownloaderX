@@ -72,6 +72,7 @@ class HlsDownloader(
         val segments: List<HlsSegmentSpec>,
         val totalDurationSeconds: Double,
         val hasEndList: Boolean,
+        val isLowLatency: Boolean,
         val isDrmProtected: Boolean
     )
 
@@ -94,9 +95,10 @@ class HlsDownloader(
 
             if (text.contains("#EXT-X-STREAM-INF")) {
                 val master = parseMasterPlaylist(playlistUrl, text)
-                // Probe the top variant playlist for accurate duration, live status, and DRM check
+                // Probe the top variant playlist for accurate duration, LL-HLS, live status, and DRM check
                 var durationSeconds = -1.0
                 var isLive = false
+                var isLowLatency = text.contains("#EXT-X-PART-INF") || text.contains("#EXT-X-SERVER-CONTROL")
                 var isDrm = false
                 val probeUrl = master.videoVariants.firstOrNull()?.mediaUrl
                     ?: master.audioTracks.firstOrNull()?.mediaUrl
@@ -108,6 +110,7 @@ class HlsDownloader(
                             durationSeconds = parsedMedia.totalDurationSeconds
                         }
                         isLive = !parsedMedia.hasEndList && parsedMedia.segments.isNotEmpty()
+                        isLowLatency = isLowLatency || parsedMedia.isLowLatency
                         isDrm = parsedMedia.isDrmProtected
                     }
                 }
@@ -121,13 +124,15 @@ class HlsDownloader(
 
                 StreamManifestInfo(
                     sourceUrl = playlistUrl,
-                    protocol = StreamProtocol.HLS,
+                    protocol = if (isLowLatency) StreamProtocol.LL_HLS else StreamProtocol.HLS,
                     suggestedTitle = baseTitle,
                     durationSeconds = durationSeconds,
                     videoVariants = enrichedVideos,
                     audioTracks = enrichedAudios,
                     isLive = isLive,
+                    isLowLatency = isLowLatency,
                     isDrmProtected = isDrm,
+                    fileTypeLabel = if (isLowLatency) "Low-Latency HLS Stream" else "HLS Media Stream",
                     userAgent = userAgent,
                     referer = referer,
                     cookieHeader = cookieHeader
@@ -136,20 +141,26 @@ class HlsDownloader(
                 val media = parseMediaPlaylist(playlistUrl, text)
                 val variant = StreamVideoVariant(
                     id = "hls_direct_0",
-                    label = "Original Stream (${media.segments.size} segments)",
+                    label = if (media.isLowLatency) {
+                        "LL-HLS Original (${media.segments.size} parts/segs)"
+                    } else {
+                        "Original Stream (${media.segments.size} segments)"
+                    },
                     mediaUrl = playlistUrl,
                     mimeType = "video/mp4",
                     hasEmbeddedAudio = true
                 )
                 StreamManifestInfo(
                     sourceUrl = playlistUrl,
-                    protocol = StreamProtocol.HLS,
+                    protocol = if (media.isLowLatency) StreamProtocol.LL_HLS else StreamProtocol.HLS,
                     suggestedTitle = baseTitle,
                     durationSeconds = media.totalDurationSeconds.takeIf { it > 0.0 } ?: -1.0,
                     videoVariants = listOf(variant),
                     audioTracks = emptyList(),
                     isLive = !media.hasEndList && media.segments.isNotEmpty(),
+                    isLowLatency = media.isLowLatency,
                     isDrmProtected = media.isDrmProtected,
+                    fileTypeLabel = if (media.isLowLatency) "Low-Latency HLS Stream" else "HLS Media Stream",
                     userAgent = userAgent,
                     referer = referer,
                     cookieHeader = cookieHeader
@@ -613,6 +624,7 @@ class HlsDownloader(
 
     private fun parseMediaPlaylist(baseUrl: String, playlistText: String): ParsedMediaPlaylist {
         val segments = mutableListOf<HlsSegmentSpec>()
+        val pendingLlParts = mutableListOf<HlsSegmentSpec>()
         var initMapUrl: String? = null
         var initMapByteRange: ByteRangeSpec? = null
         var mediaSequence = 0L
@@ -621,6 +633,7 @@ class HlsDownloader(
         var lastByteRangeEnd = -1L
         var totalDuration = 0.0
         var hasEndList = false
+        var isLowLatency = false
         var isDrmProtected = false
         var segIdx = 0
 
@@ -630,6 +643,37 @@ class HlsDownloader(
 
             when {
                 line.startsWith("#EXT-X-ENDLIST") -> hasEndList = true
+                line.startsWith("#EXT-X-SERVER-CONTROL:") ||
+                    line.startsWith("#EXT-X-PART-INF:") ||
+                    line.startsWith("#EXT-X-PRELOAD-HINT:") -> {
+                    isLowLatency = true
+                }
+                line.startsWith("#EXT-X-PART:") -> {
+                    // Low-Latency HLS partial segment: keep trailing parts if full segment hasn't arrived yet
+                    isLowLatency = true
+                    val attrs = parseAttributes(line.substringAfter(':'))
+                    val partRel = attrs["URI"]
+                    val partDur = attrs["DURATION"]?.toDoubleOrNull() ?: 0.0
+                    if (!partRel.isNullOrBlank()) {
+                        val partBr = attrs["BYTERANGE"]?.let { br ->
+                            val len = br.substringBefore('@').toLongOrNull()
+                            val off = br.substringAfter('@', "0").toLongOrNull() ?: 0L
+                            if (len != null && len > 0L) ByteRangeSpec(off, off + len - 1L) else null
+                        }
+                        runCatching { resolveUri(baseUrl, partRel) }.getOrNull()?.let { resolved ->
+                            pendingLlParts.add(
+                                HlsSegmentSpec(
+                                    index = segIdx + pendingLlParts.size,
+                                    sequenceNumber = mediaSequence + segIdx,
+                                    url = resolved,
+                                    keySpec = currentKey,
+                                    byteRange = partBr
+                                )
+                            )
+                            if (partDur > 0.0) totalDuration += partDur
+                        }
+                    }
+                }
                 line.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> {
                     mediaSequence = line.substringAfter(':').trim().toLongOrNull() ?: 0L
                 }
@@ -684,6 +728,8 @@ class HlsDownloader(
                     }
                 }
                 !line.startsWith("#") -> {
+                    // Full parent segment supersedes the partial segments preceding it
+                    pendingLlParts.clear()
                     if (segments.size >= MAX_SEGMENTS) {
                         throw IllegalStateException("HLS playlist exceeds maximum segment limit ($MAX_SEGMENTS)")
                     }
@@ -701,12 +747,23 @@ class HlsDownloader(
                 }
             }
         }
+
+        // Append any trailing LL-HLS partial segments that don't yet have a parent full segment
+        if (pendingLlParts.isNotEmpty()) {
+            pendingLlParts.forEach { part ->
+                if (segments.size < MAX_SEGMENTS) {
+                    segments.add(part.copy(index = segIdx++))
+                }
+            }
+        }
+
         return ParsedMediaPlaylist(
             initMapUrl = initMapUrl,
             initMapByteRange = initMapByteRange,
             segments = segments,
             totalDurationSeconds = totalDuration,
             hasEndList = hasEndList,
+            isLowLatency = isLowLatency,
             isDrmProtected = isDrmProtected
         )
     }

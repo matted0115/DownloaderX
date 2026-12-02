@@ -3,6 +3,7 @@ package dev.velox.downloader.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.os.Message
+import android.util.Base64
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
@@ -14,10 +15,6 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -33,23 +30,32 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FiberManualRecord
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -81,6 +87,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.velox.downloader.R
 import dev.velox.downloader.data.model.BrowserBookmark
+import dev.velox.downloader.data.model.BrowserHistoryEntity
+import dev.velox.downloader.data.model.CategoryClassifier
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SniffedResource
 import dev.velox.downloader.data.model.UserAgentPreset
@@ -88,16 +96,28 @@ import dev.velox.downloader.engine.UrlParser
 import dev.velox.downloader.engine.WebDownloadSniffer
 import dev.velox.downloader.ui.components.FormatUtils
 import dev.velox.downloader.ui.theme.VeloxColors
+import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.net.URLEncoder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+private class StagedBlobTransfer(
+    val fileName: String,
+    val mimeType: String,
+    val tempFile: File,
+    val outStream: BufferedOutputStream
+)
 
 /**
- * Universal Capture AMOLED Browser engineered for direct AND non-direct download websites:
- * - Interactive in-app Pop-up Window resolver for countdowns, multi-hop redirects, file hosts & JS buttons
- * - Tracker-Safe Passive Shield: NEVER blocks main-frame navigations, pop-up redirects, or download-gating scripts
- * - Deep JS capture bridge catching URL.createObjectURL(blob), <a download>.click(), <video>/<audio>/<source>, HLS & signed CDN URLs
- * - Lazy WebView allocation + full native destroy() cleanup + seamless auto-rotation preservation
+ * Unobstructed AMOLED Capture Browser:
+ * - Zero floating overlays inside the webpage viewport so reading & watching remain 100% clean
+ * - Sleek non-overlapping bottom browser action bar (Back, Forward, History, Article -> PDF, Caught Media, Tools)
+ * - Automatic browsing history persisted in Room with oldest-entry auto-pruning (latest 250)
+ * - Deep JS capture: chunked Blob transfer (up to 128 MB), WebRTC/MSE MediaRecorder, full-res Gallery scanner,
+ *   LL-HLS/DASH/RTMP/RTSP detection, and interactive Pop-up Download resolver
  */
 @Composable
 fun BrowserScreen(
@@ -108,7 +128,11 @@ fun BrowserScreen(
     adBlockEnabled: Boolean,
     availableStorageBytes: Long,
     bookmarks: List<BrowserBookmark>,
+    browserHistory: List<BrowserHistoryEntity>,
     onUrlChanged: (String?) -> Unit,
+    onRecordHistory: (url: String, title: String) -> Unit,
+    onDeleteHistoryEntry: (Long) -> Unit,
+    onClearHistory: () -> Unit,
     onToggleDesktopMode: (Boolean) -> Unit,
     onToggleBookmark: (title: String, url: String) -> Unit,
     onProbeResourceSize: suspend (SniffedResource) -> ProbeResult?,
@@ -117,6 +141,7 @@ fun BrowserScreen(
     onInspectStream: (SniffedResource) -> Unit,
     onCaptureArticleHtml: (html: String, sourceUrl: String) -> Unit,
     onBlobDownloaded: (fileName: String, mimeType: String, sourceUrl: String, bytes: ByteArray) -> Unit,
+    onBlobFileDownloaded: (fileName: String, mimeType: String, sourceUrl: String, tempFile: File) -> Unit,
     onBannerMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -131,23 +156,30 @@ fun BrowserScreen(
     var pageProgress by remember { mutableIntStateOf(0) }
     var isLoading by remember { mutableStateOf(false) }
     var canGoBack by remember { mutableStateOf(false) }
+    var canGoForward by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
-    // Interactive Pop-up Window state (allows completing countdowns/redirects/buttons in pop-up sites)
+    // Interactive Pop-up Window state
     var activePopupView by remember { mutableStateOf<WebView?>(null) }
     var popupUrlDisplay by remember { mutableStateOf("") }
     var popupVisible by remember { mutableStateOf(false) }
 
     val sniffedList = remember { mutableStateListOf<SniffedResource>() }
     var showDetectedSheet by remember { mutableStateOf(false) }
+    var showHistorySheet by remember { mutableStateOf(false) }
+    var showToolsMenu by remember { mutableStateOf(false) }
+    var isRecordingVideo by remember { mutableStateOf(false) }
     var pendingCapture by remember { mutableStateOf<Pair<SniffedResource, ProbeResult?>?>(null) }
+
+    // Active chunked Blob transfers staged on disk in cacheDir
+    val stagedBlobs = remember { ConcurrentHashMap<String, StagedBlobTransfer>() }
 
     val isBookmarked = currentUrl.isNotBlank() && bookmarks.any { it.url.equals(currentUrl, ignoreCase = true) }
 
     fun addSniffedUnique(resource: SniffedResource) {
         if (sniffedList.none { it.url == resource.url }) {
             sniffedList.add(0, resource)
-            if (sniffedList.size > 50) sniffedList.removeAt(sniffedList.lastIndex)
+            if (sniffedList.size > 60) sniffedList.removeAt(sniffedList.lastIndex)
         }
     }
 
@@ -203,19 +235,47 @@ fun BrowserScreen(
             val js = """
                 (function() {
                     fetch($safeUrl).then(function(r) { return r.blob(); }).then(function(blob) {
-                        if (blob.size > 67108864) { return; }
-                        var reader = new FileReader();
-                        reader.onloadend = function() {
-                            if (typeof reader.result === 'string' && window.DownloaderXBridge) {
-                                window.DownloaderXBridge.onBlobData($safeToken, $safeName, $safeMime, reader.result);
+                        var maxBytes = 134217728;
+                        if (!blob || blob.size <= 0 || blob.size > maxBytes) { return; }
+                        if (!window.DownloaderXBridge) return;
+                        var chunkSize = 393216;
+                        if (blob.size <= chunkSize) {
+                            var reader = new FileReader();
+                            reader.onloadend = function() {
+                                if (typeof reader.result === 'string' && window.DownloaderXBridge) {
+                                    window.DownloaderXBridge.onBlobData($safeToken, $safeName, $safeMime, reader.result);
+                                }
+                            };
+                            reader.readAsDataURL(blob);
+                            return;
+                        }
+                        var tid = 'b_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+                        window.DownloaderXBridge.onBlobChunkStart($safeToken, tid, $safeName, blob.type || $safeMime, blob.size);
+                        var offset = 0;
+                        function nextChunk() {
+                            if (offset >= blob.size) {
+                                window.DownloaderXBridge.onBlobChunkFinish($safeToken, tid);
+                                return;
                             }
-                        };
-                        reader.readAsDataURL(blob);
+                            var slice = blob.slice(offset, Math.min(offset + chunkSize, blob.size));
+                            offset += chunkSize;
+                            var fr = new FileReader();
+                            fr.onloadend = function() {
+                                if (typeof fr.result === 'string') {
+                                    var comma = fr.result.indexOf(',');
+                                    var b64 = comma >= 0 ? fr.result.substring(comma + 1) : fr.result;
+                                    window.DownloaderXBridge.onBlobChunkData($safeToken, tid, b64);
+                                }
+                                setTimeout(nextChunk, 0);
+                            };
+                            fr.readAsDataURL(slice);
+                        }
+                        nextChunk();
                     }).catch(function() {});
                 })();
             """.trimIndent()
             webView.evaluateJavascript(js, null)
-            onBannerMessage("Capturing embedded blob file…")
+            onBannerMessage("Capturing Blob file…")
         }
     }
 
@@ -235,7 +295,10 @@ fun BrowserScreen(
             if (isPopup) closeActivePopup()
             return
         }
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
+        val isHttpOrLive = lower.startsWith("http://") ||
+            lower.startsWith("https://") ||
+            CategoryClassifier.isLiveStreamProtocolUrl(url)
+        if (!isHttpOrLive) return
 
         val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull().orEmpty()
         val captured = WebDownloadSniffer.buildCapturedDownload(
@@ -271,9 +334,57 @@ fun BrowserScreen(
             }
 
             @JavascriptInterface
-            fun onLinkDetected(token: String, url: String, suggestedName: String, mimeType: String) {
+            fun onBlobChunkStart(token: String, transferId: String, fileName: String, mimeType: String, totalBytes: Long) {
+                if (token != bridgeToken || transferId.isBlank() || totalBytes > 134_217_728L) return
+                runCatching {
+                    val tempFile = File.createTempFile("blob_", ".tmp", context.cacheDir)
+                    val out = BufferedOutputStream(FileOutputStream(tempFile), 64 * 1024)
+                    stagedBlobs[transferId] = StagedBlobTransfer(
+                        fileName = fileName.ifBlank { "captured_media.bin" },
+                        mimeType = mimeType.ifBlank { "application/octet-stream" },
+                        tempFile = tempFile,
+                        outStream = out
+                    )
+                }
+            }
+
+            @JavascriptInterface
+            fun onBlobChunkData(token: String, transferId: String, base64Chunk: String) {
+                if (token != bridgeToken || base64Chunk.isEmpty()) return
+                val transfer = stagedBlobs[transferId] ?: return
+                runCatching {
+                    val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+                    transfer.outStream.write(bytes)
+                }
+            }
+
+            @JavascriptInterface
+            fun onBlobChunkFinish(token: String, transferId: String) {
                 if (token != bridgeToken) return
-                if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) return
+                val transfer = stagedBlobs.remove(transferId) ?: return
+                runCatching {
+                    transfer.outStream.flush()
+                    transfer.outStream.close()
+                }
+                hostWebView.post {
+                    onBlobFileDownloaded(
+                        transfer.fileName,
+                        transfer.mimeType,
+                        currentUrl.ifBlank { "blob:" },
+                        transfer.tempFile
+                    )
+                    if (isPopup) closeActivePopup()
+                }
+            }
+
+            @JavascriptInterface
+            fun onLinkDetected(token: String, url: String, suggestedName: String, mimeType: String, mediaHint: String) {
+                if (token != bridgeToken) return
+                val lower = url.lowercase()
+                val valid = lower.startsWith("http://") ||
+                    lower.startsWith("https://") ||
+                    CategoryClassifier.isLiveStreamProtocolUrl(url)
+                if (!valid) return
                 hostWebView.post {
                     val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull().orEmpty()
                     val ua = runCatching { hostWebView.settings.userAgentString }.getOrNull().orEmpty()
@@ -286,9 +397,19 @@ fun BrowserScreen(
                         referer = if (isPopup) popupUrlDisplay.ifBlank { currentUrl } else currentUrl,
                         cookies = cookies,
                         userAgent = ua,
-                        isPopupCapture = isPopup
+                        isPopupCapture = isPopup,
+                        mediaHint = mediaHint
                     )
                     addSniffedUnique(res)
+                }
+            }
+
+            @JavascriptInterface
+            fun onRecorderState(token: String, recording: Boolean, message: String) {
+                if (token != bridgeToken) return
+                hostWebView.post {
+                    isRecordingVideo = recording
+                    if (message.isNotBlank()) onBannerMessage(message)
                 }
             }
 
@@ -316,6 +437,19 @@ fun BrowserScreen(
         targetView.evaluateJavascript(WebDownloadSniffer.buildHtmlDumpScript(bridgeToken), null)
     }
 
+    fun startOrStopVideoRecorder() {
+        val targetView = if (popupVisible && activePopupView != null) activePopupView else webViewRef
+        if (targetView == null || currentUrl.isBlank()) {
+            onBannerMessage("Open a page with a playing video or WebRTC stream first")
+            return
+        }
+        if (isRecordingVideo) {
+            targetView.evaluateJavascript(WebDownloadSniffer.buildVideoRecorderStopScript(), null)
+        } else {
+            targetView.evaluateJavascript(WebDownloadSniffer.buildVideoRecorderStartScript(bridgeToken), null)
+        }
+    }
+
     fun scanActivePage() {
         val targetView = if (popupVisible && activePopupView != null) activePopupView else webViewRef
         if (targetView == null) {
@@ -330,7 +464,7 @@ fun BrowserScreen(
                 if (sniffedList.isNotEmpty()) {
                     showDetectedSheet = true
                 } else if (sniffedList.size == beforeCount) {
-                    onBannerMessage("No direct media found yet — tap the site's download or play button")
+                    onBannerMessage("No direct media found yet — tap Play/Download or use Record Live Video")
                 }
             }, 250L)
         }
@@ -371,6 +505,11 @@ fun BrowserScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            stagedBlobs.values.forEach {
+                runCatching { it.outStream.close() }
+                runCatching { it.tempFile.delete() }
+            }
+            stagedBlobs.clear()
             closeActivePopup()
             webViewRef?.let { wv ->
                 runCatching {
@@ -389,42 +528,19 @@ fun BrowserScreen(
             .background(VeloxColors.PitchBlack)
             .statusBarsPadding()
     ) {
-        // Compact AMOLED Browser Toolbar (auto-scales smoothly in portrait & landscape)
+        // Clean Slim Top Address Bar (gives maximum space to webpage reading)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = if (isWideScreen) 5.dp else 8.dp),
+                .padding(horizontal = 10.dp, vertical = if (isWideScreen) 5.dp else 7.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            IconButton(
-                onClick = {
-                    if (popupVisible) {
-                        closeActivePopup()
-                    } else if (canGoBack) {
-                        webViewRef?.goBack()
-                    } else if (currentUrl.isNotBlank()) {
-                        currentUrl = ""
-                        addressText = ""
-                        onUrlChanged(null)
-                    }
-                },
-                enabled = popupVisible || canGoBack || currentUrl.isNotBlank(),
-                modifier = Modifier.size(40.dp).testTag("browser_back_button")
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = stringResource(R.string.cd_back),
-                    tint = if (popupVisible || canGoBack || currentUrl.isNotBlank()) VeloxColors.TextPrimary else VeloxColors.TextTertiary,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-
             // Pill Address Bar
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(if (isWideScreen) 40.dp else 44.dp)
+                    .height(if (isWideScreen) 38.dp else 42.dp)
                     .clip(RoundedCornerShape(22.dp))
                     .background(VeloxColors.ObsidianCard)
                     .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(22.dp))
@@ -469,44 +585,6 @@ fun BrowserScreen(
                 }
             }
 
-            if (currentUrl.isNotBlank()) {
-                IconButton(
-                    onClick = { scanActivePage() },
-                    modifier = Modifier.size(40.dp).testTag("browser_scan_page_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Radar,
-                        contentDescription = stringResource(R.string.browser_scan_page),
-                        tint = if (sniffedList.isNotEmpty()) VeloxColors.CyanPrimary else VeloxColors.TextPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                IconButton(
-                    onClick = { onToggleBookmark(pageTitle, currentUrl) },
-                    modifier = Modifier.size(40.dp).testTag("browser_bookmark_toggle")
-                ) {
-                    Icon(
-                        imageVector = if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                        contentDescription = stringResource(R.string.cd_bookmark),
-                        tint = if (isBookmarked) VeloxColors.CyanPrimary else VeloxColors.TextSecondary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-
-            IconButton(
-                onClick = { onToggleDesktopMode(!desktopMode) },
-                modifier = Modifier.size(40.dp).testTag("browser_desktop_toggle")
-            ) {
-                Icon(
-                    imageVector = if (desktopMode) Icons.Rounded.DesktopWindows else Icons.Rounded.Smartphone,
-                    contentDescription = stringResource(R.string.browser_desktop_mode),
-                    tint = if (desktopMode) VeloxColors.CyanPrimary else VeloxColors.TextSecondary,
-                    modifier = Modifier.size(20.dp)
-                )
-            }
-
             IconButton(
                 onClick = {
                     val wv = webViewRef
@@ -523,6 +601,100 @@ fun BrowserScreen(
                     modifier = Modifier.size(20.dp)
                 )
             }
+
+            Box {
+                IconButton(
+                    onClick = { showToolsMenu = true },
+                    modifier = Modifier.size(40.dp).testTag("browser_tools_menu_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = stringResource(R.string.cd_more_options),
+                        tint = VeloxColors.TextPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                DropdownMenu(
+                    expanded = showToolsMenu,
+                    onDismissRequest = { showToolsMenu = false },
+                    containerColor = VeloxColors.ObsidianElevated
+                ) {
+                    if (currentUrl.isNotBlank()) {
+                        DropdownMenuItem(
+                            text = { Text("Scan Gallery & Media", color = VeloxColors.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Rounded.Radar, contentDescription = null, tint = VeloxColors.CyanPrimary) },
+                            onClick = {
+                                showToolsMenu = false
+                                scanActivePage()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (isRecordingVideo) "Stop & Save Recording" else stringResource(R.string.browser_record_video),
+                                    color = if (isRecordingVideo) VeloxColors.CoralError else VeloxColors.TextPrimary
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (isRecordingVideo) Icons.Rounded.Stop else Icons.Rounded.FiberManualRecord,
+                                    contentDescription = null,
+                                    tint = VeloxColors.CoralError
+                                )
+                            },
+                            onClick = {
+                                showToolsMenu = false
+                                startOrStopVideoRecorder()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isBookmarked) "Remove Bookmark" else "Bookmark Page", color = VeloxColors.TextPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (isBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                                    contentDescription = null,
+                                    tint = if (isBookmarked) VeloxColors.CyanPrimary else VeloxColors.TextSecondary
+                                )
+                            },
+                            onClick = {
+                                showToolsMenu = false
+                                onToggleBookmark(pageTitle, currentUrl)
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Copy Current URL", color = VeloxColors.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = VeloxColors.TextSecondary) },
+                            onClick = {
+                                showToolsMenu = false
+                                FormatUtils.copyToClipboard(context, "Website URL", currentUrl)
+                                onBannerMessage("URL copied")
+                            }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text(if (desktopMode) "Mobile Site" else "Desktop Site", color = VeloxColors.TextPrimary) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (desktopMode) Icons.Rounded.Smartphone else Icons.Rounded.DesktopWindows,
+                                contentDescription = null,
+                                tint = if (desktopMode) VeloxColors.CyanPrimary else VeloxColors.TextSecondary
+                            )
+                        },
+                        onClick = {
+                            showToolsMenu = false
+                            onToggleDesktopMode(!desktopMode)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Browsing History (${browserHistory.size})", color = VeloxColors.TextPrimary) },
+                        leadingIcon = { Icon(Icons.Rounded.History, contentDescription = null, tint = VeloxColors.CyanPrimary) },
+                        onClick = {
+                            showToolsMenu = false
+                            showHistorySheet = true
+                        }
+                    )
+                }
+            }
         }
 
         if (isLoading) {
@@ -536,13 +708,15 @@ fun BrowserScreen(
             Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(VeloxColors.SubtleDivider))
         }
 
-        // Viewport (Lazy WebView + Interactive Pop-up Window Resolver)
+        // Unobstructed Viewport (ZERO floating buttons ever drawn over website content!)
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (currentUrl.isBlank()) {
                 BrowserStartPage(
                     bookmarks = bookmarks,
+                    recentHistory = browserHistory,
                     isWideScreen = isWideScreen,
                     onOpenUrl = { navigateToInput(it) },
+                    onOpenHistorySheet = { showHistorySheet = true },
                     onPasteAndGo = {
                         val clip = FormatUtils.readClipboardText(context)
                         if (!clip.isNullOrBlank()) navigateToInput(clip)
@@ -626,6 +800,7 @@ fun BrowserScreen(
                                         onUrlChanged(url)
                                     }
                                     canGoBack = view?.canGoBack() == true
+                                    canGoForward = view?.canGoForward() == true
                                 }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -635,8 +810,13 @@ fun BrowserScreen(
                                         addressText = url
                                         onUrlChanged(url)
                                     }
-                                    pageTitle = view?.title.orEmpty()
+                                    val resolvedTitle = view?.title.orEmpty()
+                                    pageTitle = resolvedTitle
                                     canGoBack = view?.canGoBack() == true
+                                    canGoForward = view?.canGoForward() == true
+                                    if (!url.isNullOrBlank() && (url.startsWith("http://", true) || url.startsWith("https://", true))) {
+                                        onRecordHistory(url, resolvedTitle)
+                                    }
                                     view?.evaluateJavascript(
                                         WebDownloadSniffer.buildPageCaptureScript(bridgeToken, triggerDomScan = true),
                                         null
@@ -666,7 +846,12 @@ fun BrowserScreen(
                                 }
 
                                 override fun onReceivedTitle(view: WebView?, title: String?) {
-                                    if (!title.isNullOrBlank()) pageTitle = title
+                                    if (!title.isNullOrBlank()) {
+                                        pageTitle = title
+                                        if (currentUrl.startsWith("http://", true) || currentUrl.startsWith("https://", true)) {
+                                            onRecordHistory(currentUrl, title)
+                                        }
+                                    }
                                 }
 
                                 override fun onCreateWindow(
@@ -863,70 +1048,185 @@ fun BrowserScreen(
                 }
             }
 
-            // Floating Thumb-Zone Action Dock (Article -> PDF + Caught Files Pill)
-            androidx.compose.animation.AnimatedVisibility(
-                visible = currentUrl.isNotBlank() && !isLoading,
-                enter = slideInVertically { it } + fadeIn(),
-                exit = slideOutVertically { it } + fadeOut(),
+        }
+
+        // Non-Overlapping Live Video / WebRTC Recording Bar (shown strictly below viewport)
+        if (isRecordingVideo && currentUrl.isNotBlank()) {
+            Row(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(horizontal = 14.dp, vertical = 14.dp)
+                    .fillMaxWidth()
+                    .background(VeloxColors.CoralContainer)
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Article -> PDF Isolation Pill
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(VeloxColors.CoralError)
+                    )
+                    Text(
+                        text = "Recording WebRTC / Live Video…",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = VeloxColors.CoralError,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(VeloxColors.CoralError)
+                        .clickable { startOrStopVideoRecorder() }
+                        .testTag("browser_stop_recording_button")
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(Icons.Rounded.Stop, contentDescription = "Stop recording", tint = VeloxColors.PitchBlack, modifier = Modifier.size(14.dp))
+                    Text("Stop & Save", style = MaterialTheme.typography.labelSmall, color = VeloxColors.PitchBlack, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        // Sleek Non-Overlapping Bottom Browser Action Bar (NEVER covers webpage reading!)
+        if (currentUrl.isNotBlank()) {
+            Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(VeloxColors.SubtleDivider))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(VeloxColors.PitchBlack)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    IconButton(
+                        onClick = {
+                            if (popupVisible) {
+                                closeActivePopup()
+                            } else if (canGoBack) {
+                                webViewRef?.goBack()
+                            } else {
+                                currentUrl = ""
+                                addressText = ""
+                                onUrlChanged(null)
+                                sniffedList.clear()
+                            }
+                        },
+                        modifier = Modifier.size(40.dp).testTag("browser_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = stringResource(R.string.cd_back),
+                            tint = VeloxColors.TextPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { webViewRef?.goForward() },
+                        enabled = canGoForward,
+                        modifier = Modifier.size(40.dp).testTag("browser_forward_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                            contentDescription = stringResource(R.string.cd_forward),
+                            tint = if (canGoForward) VeloxColors.TextPrimary else VeloxColors.TextTertiary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { showHistorySheet = true },
+                        modifier = Modifier.size(40.dp).testTag("browser_history_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = stringResource(R.string.browser_history_title),
+                            tint = VeloxColors.TextSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    // Compact Article -> PDF button docked cleanly outside the webpage
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(percent = 50))
-                            .background(VeloxColors.ObsidianElevated.copy(alpha = 0.96f))
-                            .border(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.55f), RoundedCornerShape(percent = 50))
+                            .background(VeloxColors.ObsidianCard)
+                            .border(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.45f), RoundedCornerShape(percent = 50))
                             .clickable { captureArticleFromActivePage() }
                             .testTag("browser_article_pdf_pill")
-                            .padding(horizontal = 15.dp, vertical = 11.dp),
+                            .padding(horizontal = 11.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.PictureAsPdf,
                             contentDescription = stringResource(R.string.browser_article_pdf),
                             tint = VeloxColors.VioletAccent,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "Article → PDF",
-                            style = MaterialTheme.typography.labelLarge,
+                            text = "PDF",
+                            style = MaterialTheme.typography.labelMedium,
                             color = VeloxColors.TextPrimary,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
 
-                    // Caught Files / Media / Images Pill
-                    if (sniffedList.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(percent = 50))
-                                .background(VeloxColors.CyanPrimary)
-                                .clickable { showDetectedSheet = true }
-                                .testTag("browser_detected_pill")
-                                .padding(horizontal = 16.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp)
-                        ) {
-                            Icon(Icons.Rounded.Download, contentDescription = null, tint = VeloxColors.PitchBlack, modifier = Modifier.size(18.dp))
-                            Text(
-                                text = if (sniffedList.size == 1) stringResource(R.string.browser_detected_single)
-                                else stringResource(R.string.browser_detected_plural, sniffedList.size),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = VeloxColors.PitchBlack,
-                                fontWeight = FontWeight.Bold
+                    // Caught Media / Gallery Pill (shows badge count or triggers deep page scan)
+                    val hasCaught = sniffedList.isNotEmpty()
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(if (hasCaught) VeloxColors.CyanPrimary else VeloxColors.ObsidianCard)
+                            .border(
+                                1.dp,
+                                if (hasCaught) VeloxColors.CyanPrimary else VeloxColors.HairlineBorder,
+                                RoundedCornerShape(percent = 50)
                             )
-                        }
+                            .clickable {
+                                if (hasCaught) showDetectedSheet = true else scanActivePage()
+                            }
+                            .testTag("browser_detected_pill")
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (hasCaught) Icons.Rounded.Download else Icons.Rounded.Radar,
+                            contentDescription = stringResource(R.string.browser_scan_page),
+                            tint = if (hasCaught) VeloxColors.PitchBlack else VeloxColors.CyanPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (hasCaught) "${sniffedList.size} Caught" else "Scan",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (hasCaught) VeloxColors.PitchBlack else VeloxColors.TextPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }
         }
+    }
+
+    if (showHistorySheet) {
+        BrowserHistorySheet(
+            history = browserHistory,
+            onOpenUrl = { url -> navigateToInput(url) },
+            onDeleteEntry = onDeleteHistoryEntry,
+            onClearAll = onClearHistory,
+            onDismiss = { showHistorySheet = false }
+        )
     }
 
     if (showDetectedSheet) {
@@ -936,7 +1236,7 @@ fun BrowserScreen(
             onProbeResourceSize = onProbeResourceSize,
             onSelectResource = { res, probed ->
                 showDetectedSheet = false
-                if (res.isStream) {
+                if (res.isStream || res.isLiveProtocol) {
                     onInspectStream(res)
                 } else {
                     pendingCapture = res to probed

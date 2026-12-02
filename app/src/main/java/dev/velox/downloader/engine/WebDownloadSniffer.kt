@@ -103,10 +103,11 @@ object WebDownloadSniffer {
             (lower.contains("/hls/") && (lower.contains("playlist") || lower.contains("master") || lower.contains("index")))
         val isDash = ext == "mpd" || lower.contains(".mpd?") || lower.contains("format=mpd") ||
             (lower.contains("/dash/") && (lower.contains("manifest") || lower.contains("stream")))
+        val isLiveProto = CategoryClassifier.isLiveStreamProtocolUrl(url)
         val hasPathDownloadHint = (lower.contains("/download/") || lower.contains("/releases/download/") || lower.contains("/files/")) &&
             ext.isNotEmpty() && ext !in ignoredExtensions
 
-        if (ext !in downloadableExtensions && !isHls && !isDash && !hasStrongDownloadQuery && !hasPathDownloadHint) {
+        if (ext !in downloadableExtensions && !isHls && !isDash && !isLiveProto && !hasStrongDownloadQuery && !hasPathDownloadHint) {
             return null
         }
 
@@ -116,7 +117,7 @@ object WebDownloadSniffer {
 
         val mime = guessMimeFromExtension(ext, isHls, isDash)
         val rawName = UrlParser.extractFileName(url, null, mime)
-        val finalName = if ((isHls || isDash) && !rawName.endsWith(".ts", ignoreCase = true) && !rawName.endsWith(".mp4", ignoreCase = true)) {
+        val finalName = if ((isHls || isDash || isLiveProto) && !rawName.endsWith(".ts", ignoreCase = true) && !rawName.endsWith(".mp4", ignoreCase = true)) {
             rawName.substringBeforeLast('.') + ".mp4"
         } else {
             rawName
@@ -130,8 +131,9 @@ object WebDownloadSniffer {
             referer = referer,
             cookies = cookies,
             userAgent = userAgent,
-            isStream = isHls || isDash,
+            isStream = isHls || isDash || isLiveProto,
             isDash = isDash,
+            isLiveProtocol = isLiveProto,
             isPopupCapture = false
         )
     }
@@ -144,13 +146,15 @@ object WebDownloadSniffer {
         referer: String,
         cookies: String,
         userAgent: String,
-        isPopupCapture: Boolean
+        isPopupCapture: Boolean,
+        mediaHint: String = ""
     ): SniffedResource {
         val cleanMime = mimeType?.substringBefore(';')?.trim().orEmpty().ifBlank { "application/octet-stream" }
         val isHls = CategoryClassifier.isHlsUrlOrMime(url, cleanMime)
         val isDash = CategoryClassifier.isDashUrlOrMime(url, cleanMime)
+        val isLiveProto = CategoryClassifier.isLiveStreamProtocolUrl(url)
         val extracted = UrlParser.extractFileName(url, contentDisposition, cleanMime)
-        val finalName = if ((isHls || isDash) && !extracted.endsWith(".mp4", ignoreCase = true) && !extracted.endsWith(".ts", ignoreCase = true)) {
+        val finalName = if ((isHls || isDash || isLiveProto) && !extracted.endsWith(".mp4", ignoreCase = true) && !extracted.endsWith(".ts", ignoreCase = true)) {
             extracted.substringBeforeLast('.') + ".mp4"
         } else {
             extracted
@@ -164,9 +168,11 @@ object WebDownloadSniffer {
             referer = referer,
             cookies = cookies,
             userAgent = userAgent,
-            isStream = isHls || isDash,
+            isStream = isHls || isDash || isLiveProto,
             isDash = isDash,
-            isPopupCapture = isPopupCapture
+            isLiveProtocol = isLiveProto,
+            isPopupCapture = isPopupCapture,
+            mediaHint = mediaHint
         )
     }
 
@@ -193,10 +199,13 @@ object WebDownloadSniffer {
     }
 
     /**
-     * Generates a safe JS hook injected into main and pop-up WebViews to catch:
-     * - Client-side Blob downloads (URL.createObjectURL + synthetic <a download>.click())
-     * - Embedded <video>, <audio>, and <source> streams
-     * - Direct <a download> links on the current DOM
+     * Generates a unified JS capture hook injected into main and pop-up WebViews:
+     * - Client-side Blob downloads up to 128 MB via chunked base64 transfer (zero IPC OOM)
+     * - HLS (.m3u8 / LL-HLS), DASH (.mpd), and RTMP/RTSP links via fetch/XHR/DOM interception
+     * - Gallery-dl-class full-resolution media scanner: <picture>, highest-width srcset,
+     *   lazy data-src/data-original/data-full, OpenGraph og:image/og:video, JSON-LD MediaObjects,
+     *   <video>/<audio>/<source>, and linked high-res files with dimension hints
+     * - WebRTC RTCPeerConnection remote stream tracking for live browser capture
      */
     fun buildPageCaptureScript(token: String, triggerDomScan: Boolean): String {
         val safeToken = org.json.JSONObject.quote(token)
@@ -206,21 +215,82 @@ object WebDownloadSniffer {
                 var bridge = window.DownloaderXBridge;
                 if (!bridge) return;
 
+                function sendBlobChunked(blob, name, mime) {
+                    if (!blob || !blob.size || blob.size > 134217728) return;
+                    var transferId = 'b_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+                    var chunkSize = 1572864;
+                    var finalMime = mime || blob.type || 'application/octet-stream';
+                    var finalName = name || 'download.bin';
+                    if (bridge.onBlobChunkStart) {
+                        bridge.onBlobChunkStart(tok, transferId, finalName, finalMime, blob.size);
+                        var offset = 0;
+                        function pump() {
+                            if (offset >= blob.size) {
+                                bridge.onBlobChunkFinish(tok, transferId);
+                                return;
+                            }
+                            var slice = blob.slice(offset, offset + chunkSize);
+                            var reader = new FileReader();
+                            reader.onloadend = function() {
+                                if (typeof reader.result === 'string') {
+                                    var comma = reader.result.indexOf(',');
+                                    var b64 = comma >= 0 ? reader.result.substring(comma + 1) : reader.result;
+                                    bridge.onBlobChunkData(tok, transferId, b64);
+                                }
+                                offset += chunkSize;
+                                setTimeout(pump, 0);
+                            };
+                            reader.readAsDataURL(slice);
+                        }
+                        pump();
+                    } else if (blob.size <= 33554432) {
+                        var r = new FileReader();
+                        r.onloadend = function() {
+                            if (typeof r.result === 'string') {
+                                bridge.onBlobData(tok, finalName, finalMime, r.result);
+                            }
+                        };
+                        r.readAsDataURL(blob);
+                    }
+                }
+
+                window.__dxSendBlobChunked = sendBlobChunked;
+
                 if (!window.__dxHooked) {
                     window.__dxHooked = true;
                     window.__dxBlobs = {};
+                    window.__dxRtcStreams = [];
 
                     var origCreate = URL.createObjectURL;
                     if (origCreate) {
                         URL.createObjectURL = function(obj) {
                             var u = origCreate.call(URL, obj);
                             try {
-                                if (obj && typeof obj.size === 'number' && obj.size > 0 && obj.size <= 67108864) {
+                                if (obj && typeof obj.size === 'number' && obj.size > 0 && obj.size <= 134217728) {
                                     window.__dxBlobs[u] = obj;
                                 }
                             } catch (e) {}
                             return u;
                         };
+                    }
+
+                    // Track incoming WebRTC MediaStreams for in-browser MediaRecorder capture
+                    if (window.RTCPeerConnection && RTCPeerConnection.prototype) {
+                        var origPc = window.RTCPeerConnection;
+                        window.RTCPeerConnection = function() {
+                            var pc = new (Function.prototype.bind.apply(origPc, [null].concat(Array.prototype.slice.call(arguments))))();
+                            try {
+                                pc.addEventListener('track', function(ev) {
+                                    if (ev && ev.streams && ev.streams[0]) {
+                                        if (window.__dxRtcStreams.indexOf(ev.streams[0]) === -1) {
+                                            window.__dxRtcStreams.push(ev.streams[0]);
+                                        }
+                                    }
+                                });
+                            } catch (e) {}
+                            return pc;
+                        };
+                        window.RTCPeerConnection.prototype = origPc.prototype;
                     }
 
                     var origClick = HTMLAnchorElement.prototype.click;
@@ -229,32 +299,28 @@ object WebDownloadSniffer {
                             var href = this.href || '';
                             var dlName = this.getAttribute('download') || '';
                             if (href.indexOf('blob:') === 0 && window.__dxBlobs[href]) {
-                                var blob = window.__dxBlobs[href];
-                                var reader = new FileReader();
-                                reader.onloadend = function() {
-                                    if (typeof reader.result === 'string') {
-                                        bridge.onBlobData(tok, dlName || 'download.bin', blob.type || 'application/octet-stream', reader.result);
-                                    }
-                                };
-                                reader.readAsDataURL(blob);
+                                sendBlobChunked(window.__dxBlobs[href], dlName || 'download.bin', window.__dxBlobs[href].type || 'application/octet-stream');
                                 return;
                             }
                             if (dlName && (href.indexOf('http://') === 0 || href.indexOf('https://') === 0)) {
-                                bridge.onLinkDetected(tok, href, dlName, 'application/octet-stream');
+                                bridge.onLinkDetected(tok, href, dlName, 'application/octet-stream', '');
                             }
                         } catch (e) {}
                         return origClick.apply(this, arguments);
                     };
 
-                    // Catch HLS (.m3u8) and DASH (.mpd) manifests requested by HTML5 players (Shaka, hls.js, dash.js, Video.js)
                     function reportStreamUrl(raw) {
                         try {
                             if (typeof raw !== 'string') return;
+                            if (/^(rtmps?|rtsps?|srt|mmsh?|udp):\/\//i.test(raw)) {
+                                bridge.onLinkDetected(tok, raw, '', 'video/mp4', 'Live Protocol');
+                                return;
+                            }
                             var abs = new URL(raw, window.location.href).href;
                             if (/\.m3u8(\?|#|$)/i.test(abs)) {
-                                bridge.onLinkDetected(tok, abs, '', 'application/vnd.apple.mpegurl');
+                                bridge.onLinkDetected(tok, abs, '', 'application/vnd.apple.mpegurl', 'HLS');
                             } else if (/\.mpd(\?|#|$)/i.test(abs)) {
-                                bridge.onLinkDetected(tok, abs, '', 'application/dash+xml');
+                                bridge.onLinkDetected(tok, abs, '', 'application/dash+xml', 'DASH');
                             }
                         } catch (e) {}
                     }
@@ -281,41 +347,205 @@ object WebDownloadSniffer {
 
                 if (${if (triggerDomScan) "true" else "false"}) {
                     var seen = {};
-                    function report(u, name, mime) {
-                        if (!u || seen[u]) return;
-                        if (u.indexOf('http://') !== 0 && u.indexOf('https://') !== 0) return;
-                        seen[u] = true;
-                        bridge.onLinkDetected(tok, u, name || '', mime || '');
+                    function toAbs(u) {
+                        try { return new URL(u, window.location.href).href; } catch (e) { return ''; }
                     }
+                    function report(u, name, mime, hint) {
+                        if (!u) return;
+                        var isProto = /^(rtmps?|rtsps?|srt|mmsh?|udp):\/\//i.test(u);
+                        var abs = isProto ? u : toAbs(u);
+                        if (!abs || seen[abs]) return;
+                        if (!isProto && abs.indexOf('http://') !== 0 && abs.indexOf('https://') !== 0) return;
+                        seen[abs] = true;
+                        bridge.onLinkDetected(tok, abs, name || '', mime || '', hint || '');
+                    }
+                    function bestFromSrcset(srcset) {
+                        if (!srcset) return '';
+                        var bestUrl = '';
+                        var bestScore = -1;
+                        srcset.split(',').forEach(function(part) {
+                            var segs = part.trim().split(/\s+/);
+                            if (!segs[0]) return;
+                            var desc = segs[1] || '1x';
+                            var num = parseFloat(desc) || 1;
+                            var score = desc.indexOf('w') >= 0 ? num : num * 1000;
+                            if (score > bestScore) {
+                                bestScore = score;
+                                bestUrl = segs[0];
+                            }
+                        });
+                        return bestUrl;
+                    }
+
+                    // 1. Video / Audio / Source elements
                     document.querySelectorAll('video, audio, source').forEach(function(el) {
-                        var src = el.currentSrc || el.src || el.getAttribute('src');
+                        var src = el.currentSrc || el.src || el.getAttribute('src') || el.getAttribute('data-src');
                         var tag = (el.tagName || '').toLowerCase();
                         var mime = el.type || (tag === 'audio' ? 'audio/mpeg' : 'video/mp4');
-                        if (src) report(src, '', mime);
+                        var vw = el.videoWidth || 0;
+                        var vh = el.videoHeight || 0;
+                        var hint = (vw > 0 && vh > 0) ? (vw + '×' + vh) : '';
+                        if (src && src.indexOf('blob:') !== 0) report(src, '', mime, hint);
                     });
+
+                    // 2. Direct links, download buttons & streaming protocol links
                     document.querySelectorAll('a[download], a[href]').forEach(function(a) {
-                        var href = a.href || '';
+                        var href = a.href || a.getAttribute('href') || '';
                         var dl = a.getAttribute('download');
                         if (dl !== null) {
-                            report(href, dl || a.innerText || '', 'application/octet-stream');
-                        } else if (/\.(mp4|mkv|webm|mp3|flac|zip|rar|7z|apk|pdf|iso|exe|dmg|m3u8|mpd|epub|docx|xlsx|pptx)(\?|#|$)/i.test(href)) {
-                            report(href, '', '');
+                            report(href, dl || a.innerText || '', 'application/octet-stream', '');
+                        } else if (/^(rtmps?|rtsps?|srt|mmsh?|udp):\/\//i.test(href)) {
+                            report(href, '', 'video/mp4', 'Live Protocol');
+                        } else if (/\.(mp4|mkv|webm|mov|mp3|flac|wav|m4a|opus|zip|rar|7z|apk|pdf|iso|exe|dmg|m3u8|mpd|epub|docx|xlsx|pptx|jpg|jpeg|png|webp|avif|gif)(\?|#|$)/i.test(href)) {
+                            report(href, '', '', '');
                         }
                     });
+
+                    // 3. OpenGraph / Twitter Card / JSON-LD structured media (Gallery-dl style)
+                    document.querySelectorAll('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:image"], meta[name="twitter:image"]').forEach(function(m) {
+                        var c = m.getAttribute('content') || '';
+                        var prop = (m.getAttribute('property') || m.getAttribute('name') || '').toLowerCase();
+                        if (c && !/\.svg(\?|#|$)/i.test(c)) {
+                            report(c, '', prop.indexOf('video') >= 0 ? 'video/mp4' : 'image/jpeg', 'Meta HD');
+                        }
+                    });
+
+                    // 4. Full-resolution Gallery Images (<picture>, srcset, data-original/data-full, natural size)
                     var imgCount = 0;
+                    document.querySelectorAll('picture source[srcset]').forEach(function(s) {
+                        if (imgCount >= 40) return;
+                        var best = bestFromSrcset(s.getAttribute('srcset') || '');
+                        if (best && !/\.svg(\?|#|$)/i.test(best)) {
+                            report(best, '', s.type || 'image/jpeg', 'Gallery HD');
+                            imgCount++;
+                        }
+                    });
                     document.querySelectorAll('img').forEach(function(img) {
-                        if (imgCount >= 24) return;
+                        if (imgCount >= 48) return;
                         var w = img.naturalWidth || img.width || 0;
                         var h = img.naturalHeight || img.height || 0;
-                        if (w >= 280 && h >= 180) {
-                            var src = img.currentSrc || img.src || img.getAttribute('data-src') || '';
-                            if (src && !/\.svg(\?|#|$)/i.test(src)) {
-                                report(src, '', 'image/jpeg');
+                        var hiRes = img.getAttribute('data-original') || img.getAttribute('data-full') || img.getAttribute('data-hi-res') || bestFromSrcset(img.getAttribute('srcset') || img.getAttribute('data-srcset') || '');
+                        var src = hiRes || img.currentSrc || img.src || img.getAttribute('data-src') || '';
+                        if ((w >= 240 && h >= 160) || hiRes) {
+                            if (src && !/\.svg(\?|#|$)/i.test(src) && src.indexOf('data:') !== 0) {
+                                var dimHint = (w > 0 && h > 0) ? (w + '×' + h) : 'Gallery';
+                                report(src, '', 'image/jpeg', dimHint);
                                 imgCount++;
                             }
                         }
                     });
                 }
+            })();
+        """.trimIndent()
+    }
+
+    /**
+     * Starts an in-browser MediaRecorder capture of any active WebRTC MediaStream or HTML5/MSE <video> element.
+     * Calls bridge.onRecorderState(token, true, label) when active, or false on error.
+     */
+    fun buildVideoRecorderStartScript(token: String): String {
+        val safeToken = org.json.JSONObject.quote(token)
+        return """
+            (function() {
+                var tok = $safeToken;
+                var bridge = window.DownloaderXBridge;
+                if (!bridge || !window.MediaRecorder) {
+                    if (bridge && bridge.onRecorderState) bridge.onRecorderState(tok, false, 'MediaRecorder unavailable on this page');
+                    return;
+                }
+                try {
+                    if (window.__dxRecorder && window.__dxRecorder.state === 'recording') {
+                        return;
+                    }
+                    var stream = null;
+                    var label = 'Live Video';
+                    if (window.__dxRtcStreams && window.__dxRtcStreams.length > 0) {
+                        for (var i = window.__dxRtcStreams.length - 1; i >= 0; i--) {
+                            var s = window.__dxRtcStreams[i];
+                            if (s && s.active && s.getTracks().length > 0) {
+                                stream = s;
+                                label = 'WebRTC Stream';
+                                break;
+                            }
+                        }
+                    }
+                    if (!stream) {
+                        var videos = Array.prototype.slice.call(document.querySelectorAll('video'));
+                        videos.sort(function(a, b) {
+                            var aPlay = (!a.paused && !a.ended) ? 1 : 0;
+                            var bPlay = (!b.paused && !b.ended) ? 1 : 0;
+                            if (bPlay !== aPlay) return bPlay - aPlay;
+                            return (b.videoWidth * b.videoHeight) - (a.videoWidth * a.videoHeight);
+                        });
+                        for (var v = 0; v < videos.length; v++) {
+                            var el = videos[v];
+                            if (el.srcObject && typeof el.srcObject.getTracks === 'function') {
+                                stream = el.srcObject;
+                                label = 'WebRTC / MediaStream';
+                                break;
+                            }
+                            var capFn = el.captureStream || el.mozCaptureStream;
+                            if (capFn) {
+                                var captured = capFn.call(el);
+                                if (captured && captured.getTracks().length > 0) {
+                                    stream = captured;
+                                    label = (el.videoWidth > 0 ? (el.videoWidth + '×' + el.videoHeight + ' ') : '') + 'Video Stream';
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!stream) {
+                        if (bridge.onRecorderState) bridge.onRecorderState(tok, false, 'Play a video or start a WebRTC stream first');
+                        return;
+                    }
+                    var mimeOptions = [
+                        'video/webm;codecs=vp9,opus',
+                        'video/webm;codecs=vp8,opus',
+                        'video/webm;codecs=h264,opus',
+                        'video/webm'
+                    ];
+                    var chosenMime = '';
+                    for (var m = 0; m < mimeOptions.length; m++) {
+                        if (MediaRecorder.isTypeSupported(mimeOptions[m])) {
+                            chosenMime = mimeOptions[m];
+                            break;
+                        }
+                    }
+                    var chunks = [];
+                    var rec = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime, videoBitsPerSecond: 6000000 }) : new MediaRecorder(stream);
+                    rec.ondataavailable = function(e) {
+                        if (e.data && e.data.size > 0) chunks.push(e.data);
+                    };
+                    rec.onstop = function() {
+                        try {
+                            var finalBlob = new Blob(chunks, { type: chosenMime || 'video/webm' });
+                            var title = (document.title || 'live_capture').replace(/[^a-zA-Z0-9_-]+/g, '_').substring(0, 48);
+                            if (window.__dxSendBlobChunked && finalBlob.size > 0) {
+                                window.__dxSendBlobChunked(finalBlob, title + '_' + Date.now() + '.webm', 'video/webm');
+                            }
+                        } catch (e) {}
+                        window.__dxRecorder = null;
+                        if (bridge.onRecorderState) bridge.onRecorderState(tok, false, 'Recording saved');
+                    };
+                    window.__dxRecorder = rec;
+                    rec.start(1000);
+                    if (bridge.onRecorderState) bridge.onRecorderState(tok, true, label);
+                } catch (err) {
+                    if (bridge.onRecorderState) bridge.onRecorderState(tok, false, 'Could not record protected or cross-origin canvas');
+                }
+            })();
+        """.trimIndent()
+    }
+
+    fun buildVideoRecorderStopScript(): String {
+        return """
+            (function() {
+                try {
+                    if (window.__dxRecorder && window.__dxRecorder.state === 'recording') {
+                        window.__dxRecorder.stop();
+                    }
+                } catch (e) {}
             })();
         """.trimIndent()
     }

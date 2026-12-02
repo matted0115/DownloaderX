@@ -49,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,10 +64,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.velox.downloader.R
+import dev.velox.downloader.data.model.CategoryClassifier
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.TaskWithSegments
 import dev.velox.downloader.engine.LiveSegmentSnapshot
+import dev.velox.downloader.engine.MediaCodecDetails
 import dev.velox.downloader.engine.TaskLiveMetrics
 import dev.velox.downloader.ui.components.CategoryIconBadge
 import dev.velox.downloader.ui.components.FormatUtils
@@ -91,6 +94,7 @@ fun TaskDetailSheet(
     onUpdateUrl: (String) -> Unit,
     onRename: (String) -> Unit,
     onVerifySha256: () -> Unit,
+    onInspectLocalMedia: suspend (Long) -> MediaCodecDetails,
     onDelete: (deleteFileFromDisk: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -101,6 +105,16 @@ fun TaskDetailSheet(
     var deleteLocalFile by remember { mutableStateOf(true) }
     var showRefreshUrlDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var localMediaDetails by remember(task.id, task.status) { mutableStateOf<MediaCodecDetails?>(null) }
+
+    LaunchedEffect(task.id, task.status) {
+        if (task.status == DownloadStatus.COMPLETED &&
+            (task.category == DownloadCategory.VIDEO || task.category == DownloadCategory.AUDIO)
+        ) {
+            val details = onInspectLocalMedia(task.id)
+            if (details.hasAnyInfo) localMediaDetails = details
+        }
+    }
 
     val downloaded = liveMetrics?.downloadedBytes ?: task.downloadedBytes
     val total = liveMetrics?.totalBytes?.takeIf { it > 0L } ?: task.totalBytes
@@ -226,10 +240,24 @@ fun TaskDetailSheet(
                 }
             }
 
-            // File Info & SHA-256
+            // File Info, Media Codecs & SHA-256
             OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, cornerRadius = 20.dp) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(stringResource(R.string.detail_file_info_title), style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
+                    InfoLine(label = "File Type", value = CategoryClassifier.describeFileType(task.fileName, task.mimeType))
+                    val codecLine = localMediaDetails?.let { details ->
+                        listOfNotNull(
+                            details.videoCodec.takeIf { it.isNotBlank() },
+                            details.audioCodec.takeIf { it.isNotBlank() }
+                        ).joinToString(" + ")
+                    }.orEmpty()
+                    if (codecLine.isNotBlank()) {
+                        InfoLine(label = "Codec", value = codecLine)
+                    }
+                    val resLine = localMediaDetails?.resolutionLabel.orEmpty()
+                    if (resLine.isNotBlank()) {
+                        InfoLine(label = "Resolution", value = resLine)
+                    }
                     InfoLine(label = "URL", value = task.url)
                     InfoLine(label = "MIME", value = task.mimeType)
                     if (task.mediaStoreUri.isNotBlank()) {

@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import dev.velox.downloader.data.model.BrowserHistoryEntity
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadSegmentEntity
 import dev.velox.downloader.data.model.DownloadStatus
@@ -109,4 +110,35 @@ interface VeloxDao {
 
     @Query("UPDATE download_tasks SET status = 'PAUSED', errorMessage = :reason WHERE status IN ('DOWNLOADING', 'PROBING', 'MUXING', 'QUEUED')")
     suspend fun pauseAllActiveTasksInDb(reason: String = "")
+
+    // Browser History with automatic oldest-entry deletion
+    @Query("SELECT * FROM browser_history ORDER BY visitedAt DESC LIMIT :limit")
+    fun observeBrowserHistory(limit: Int = MAX_BROWSER_HISTORY_ENTRIES): Flow<List<BrowserHistoryEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertBrowserHistory(entry: BrowserHistoryEntity)
+
+    @Query(
+        "DELETE FROM browser_history WHERE id NOT IN (SELECT id FROM browser_history ORDER BY visitedAt DESC LIMIT :maxEntries)"
+    )
+    suspend fun pruneOldestBrowserHistory(maxEntries: Int = MAX_BROWSER_HISTORY_ENTRIES)
+
+    @Transaction
+    suspend fun recordBrowserVisitAndPrune(
+        entry: BrowserHistoryEntity,
+        maxEntries: Int = MAX_BROWSER_HISTORY_ENTRIES
+    ) {
+        upsertBrowserHistory(entry)
+        pruneOldestBrowserHistory(maxEntries)
+    }
+
+    @Query("DELETE FROM browser_history WHERE id = :id")
+    suspend fun deleteBrowserHistoryEntry(id: Long)
+
+    @Query("DELETE FROM browser_history")
+    suspend fun clearAllBrowserHistory()
+
+    companion object {
+        const val MAX_BROWSER_HISTORY_ENTRIES = 250
+    }
 }

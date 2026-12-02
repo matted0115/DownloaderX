@@ -81,6 +81,7 @@ fun VeloxApp(
     val browserLaunchUrl by viewModel.browserLaunchUrl.collectAsStateWithLifecycle()
     val clipboardBannerUrl by viewModel.clipboardBannerUrl.collectAsStateWithLifecycle()
     val clipboardProbe by viewModel.clipboardProbe.collectAsStateWithLifecycle()
+    val browserHistory by viewModel.browserHistory.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -271,7 +272,11 @@ fun VeloxApp(
                                 adBlockEnabled = uiState.settings.adBlockEnabled,
                                 availableStorageBytes = uiState.availableStorageBytes,
                                 bookmarks = uiState.settings.bookmarks,
+                                browserHistory = browserHistory,
                                 onUrlChanged = { activeBrowserUrl = it },
+                                onRecordHistory = viewModel::recordBrowserVisit,
+                                onDeleteHistoryEntry = viewModel::deleteBrowserHistoryEntry,
+                                onClearHistory = viewModel::clearBrowserHistory,
                                 onToggleDesktopMode = viewModel::setDesktopModeBrowser,
                                 onToggleBookmark = viewModel::toggleBookmark,
                                 onProbeResourceSize = viewModel::probeSniffedResourceSize,
@@ -294,6 +299,9 @@ fun VeloxApp(
                                 },
                                 onBlobDownloaded = { fileName, mimeType, sourceUrl, bytes ->
                                     viewModel.importBlobDownload(fileName, mimeType, sourceUrl, bytes)
+                                },
+                                onBlobFileDownloaded = { fileName, mimeType, sourceUrl, tempFile ->
+                                    viewModel.importBlobFile(fileName, mimeType, sourceUrl, tempFile)
                                 },
                                 onBannerMessage = viewModel::showBanner
                             )
@@ -425,6 +433,7 @@ fun VeloxApp(
             onUpdateUrl = { newUrl -> viewModel.updateTaskUrl(detailItem.task.id, newUrl) },
             onRename = { newName -> viewModel.renameTask(detailItem.task.id, newName) },
             onVerifySha256 = { viewModel.verifySha256(detailItem.task.id) },
+            onInspectLocalMedia = viewModel::inspectLocalMedia,
             onDelete = { deleteFile ->
                 val id = detailItem.task.id
                 selectedTaskId = null
