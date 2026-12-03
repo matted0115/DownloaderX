@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -106,8 +107,10 @@ import kotlin.math.roundToInt
 
 private enum class DetectedFilter(val label: String) {
     ALL("All"),
-    FILES_MEDIA("Files & Media"),
-    IMAGES("Images")
+    VIDEO("Video"),
+    AUDIO("Audio"),
+    IMAGES("Images"),
+    FILES("Files")
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -470,8 +473,15 @@ internal fun DetectedResourcesSheet(
     val filteredList = remember(sniffedList.toList(), activeFilter) {
         when (activeFilter) {
             DetectedFilter.ALL -> sniffedList.toList()
-            DetectedFilter.FILES_MEDIA -> sniffedList.filter { it.category != DownloadCategory.IMAGE }
+            DetectedFilter.VIDEO -> sniffedList.filter { it.category == DownloadCategory.VIDEO || it.isStream }
+            DetectedFilter.AUDIO -> sniffedList.filter { it.category == DownloadCategory.AUDIO }
             DetectedFilter.IMAGES -> sniffedList.filter { it.category == DownloadCategory.IMAGE }
+            DetectedFilter.FILES -> sniffedList.filter {
+                !it.isStream &&
+                    it.category != DownloadCategory.VIDEO &&
+                    it.category != DownloadCategory.AUDIO &&
+                    it.category != DownloadCategory.IMAGE
+            }
         }
     }
 
@@ -547,33 +557,42 @@ internal fun DetectedResourcesSheet(
             Spacer(modifier = Modifier.height(10.dp))
 
             // Filter Pills
-            Row(
+            LazyRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                DetectedFilter.entries.forEach { filter ->
+                items(DetectedFilter.entries, key = { it.name }) { filter ->
                     val count = when (filter) {
                         DetectedFilter.ALL -> sniffedList.size
-                        DetectedFilter.FILES_MEDIA -> sniffedList.count { it.category != DownloadCategory.IMAGE }
+                        DetectedFilter.VIDEO -> sniffedList.count { it.category == DownloadCategory.VIDEO || it.isStream }
+                        DetectedFilter.AUDIO -> sniffedList.count { it.category == DownloadCategory.AUDIO }
                         DetectedFilter.IMAGES -> sniffedList.count { it.category == DownloadCategory.IMAGE }
+                        DetectedFilter.FILES -> sniffedList.count {
+                            !it.isStream &&
+                                it.category != DownloadCategory.VIDEO &&
+                                it.category != DownloadCategory.AUDIO &&
+                                it.category != DownloadCategory.IMAGE
+                        }
                     }
                     val selected = filter == activeFilter
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(percent = 50))
-                            .background(if (selected) VeloxColors.CyanPrimary else VeloxColors.ObsidianCard)
-                            .border(1.dp, if (selected) VeloxColors.CyanPrimary else VeloxColors.HairlineBorder, RoundedCornerShape(percent = 50))
-                            .clickable { activeFilter = filter }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Text(
-                            text = "${filter.label} ($count)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (selected) VeloxColors.PitchBlack else VeloxColors.TextSecondary,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                        )
+                    if (filter == DetectedFilter.ALL || count > 0 || selected) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(percent = 50))
+                                .background(if (selected) VeloxColors.CyanPrimary else VeloxColors.ObsidianCard)
+                                .border(0.75.dp, if (selected) VeloxColors.CyanPrimary else VeloxColors.HairlineBorder, RoundedCornerShape(percent = 50))
+                                .clickable { activeFilter = filter }
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = "${filter.label} ($count)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (selected) VeloxColors.PitchBlack else VeloxColors.TextSecondary,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
                     }
                 }
             }

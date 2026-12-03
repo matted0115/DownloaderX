@@ -391,9 +391,12 @@ class StorageHelper(private val context: Context) {
         return deletedCount to reclaimedBytes
     }
 
-    fun computeSha256(savePath: String, mediaStoreUri: String): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val buffer = ByteArray(128 * 1024)
+    fun detectChecksumAlgorithm(expectedHex: String): String =
+        Companion.detectChecksumAlgorithm(expectedHex)
+
+    fun computeDigest(savePath: String, mediaStoreUri: String, algorithm: String = "SHA-256"): String {
+        val digest = MessageDigest.getInstance(algorithm)
+        val buffer = ByteArray(256 * 1024)
         val localFile = if (savePath.isNotBlank()) File(savePath) else null
 
         val input: InputStream = when {
@@ -412,6 +415,9 @@ class StorageHelper(private val context: Context) {
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
+
+    fun computeSha256(savePath: String, mediaStoreUri: String): String =
+        computeDigest(savePath, mediaStoreUri, "SHA-256")
 
     fun resolveCleanMimeType(fileName: String, rawMime: String?): String {
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
@@ -529,6 +535,16 @@ class StorageHelper(private val context: Context) {
     }
 
     companion object {
+        fun detectChecksumAlgorithm(expectedHex: String): String {
+            val cleaned = expectedHex.trim().substringAfter(':').replace(" ", "")
+            return when (cleaned.length) {
+                32 -> "MD5"
+                40 -> "SHA-1"
+                128 -> "SHA-512"
+                else -> "SHA-256"
+            }
+        }
+
         fun knownMimeByExtension(ext: String): String? = when (ext.lowercase(Locale.US)) {
             "mp4", "m4v" -> "video/mp4"
             "mkv" -> "video/x-matroska"

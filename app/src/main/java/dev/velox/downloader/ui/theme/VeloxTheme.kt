@@ -21,33 +21,36 @@ import dev.velox.downloader.R
  */
 object VeloxColors {
     val PitchBlack = Color(0xFF000000)
-    val ObsidianSurface = Color(0xFF070A0F)
-    val ObsidianCard = Color(0xFF0C1018)
-    val ObsidianElevated = Color(0xFF141B26)
-    val HairlineBorder = Color(0xFF1E2838)
-    val LuminousBorder = Color(0xFF2A384D)
-    val SubtleDivider = Color(0xFF151D29)
+    val ObsidianSurface = Color(0xFF06090E)
+    val ObsidianCard = Color(0xFF0B1018)
+    val ObsidianElevated = Color(0xFF131B27)
+    val ObsidianGlass = Color(0xFF0E1520)
+    val HairlineBorder = Color(0xFF1D2838)
+    val LuminousBorder = Color(0xFF2B3D56)
+    val SpecularBorder = Color(0xFF314663)
+    val SubtleDivider = Color(0xFF141C28)
 
-    val CyanPrimary = Color(0xFF00E0FF)
+    val CyanPrimary = Color(0xFF00E5FF)
     val CyanMuted = Color(0xFF00A8CC)
-    val CyanContainer = Color(0xFF042532)
+    val CyanContainer = Color(0xFF032431)
+    val CyanGlow = Color(0xFF1AF0FF)
     val SkyGlow = Color(0xFF38BDF8)
 
-    val EmeraldSuccess = Color(0xFF12E291)
-    val EmeraldContainer = Color(0xFF05291C)
+    val EmeraldSuccess = Color(0xFF12E897)
+    val EmeraldContainer = Color(0xFF04291B)
 
-    val AmberPaused = Color(0xFFFFB033)
-    val AmberContainer = Color(0xFF2D1D06)
+    val AmberPaused = Color(0xFFFFB238)
+    val AmberContainer = Color(0xFF2E1E06)
 
-    val CoralError = Color(0xFFFF5263)
+    val CoralError = Color(0xFFFF5266)
     val CoralContainer = Color(0xFF300B11)
 
     val VioletAccent = Color(0xFFA78BFA)
     val VioletContainer = Color(0xFF1B1233)
 
     val TextPrimary = Color(0xFFFFFFFF)
-    val TextSecondary = Color(0xFF9AA8BC)
-    val TextTertiary = Color(0xFF647287)
+    val TextSecondary = Color(0xFF9EB0C7)
+    val TextTertiary = Color(0xFF64758C)
 }
 
 private val VeloxAmoledColorScheme = darkColorScheme(

@@ -51,12 +51,15 @@ class DashDownloader(
         val r: Int
     )
 
+    private class RangeRejectedException : RuntimeException("Server ignored Range header")
+    private class RateLimitBackoffException(val httpCode: Int, val delayMs: Long) : RuntimeException()
+
     private data class SegmentTemplateSpec(
         val media: String = "",
         val initialization: String = "",
-        val timescale: Long = 1L,
-        val duration: Long = 0L,
-        val startNumber: Long = 1L,
+        val timescale: Long? = null,
+        val duration: Long? = null,
+        val startNumber: Long? = null,
         val timeline: List<TimelineEntry> = emptyList()
     )
 
@@ -209,7 +212,7 @@ class DashDownloader(
         unregisterCall: (Call) -> Unit,
         onBytesDelta: (Long) -> Unit,
         onProgressEstimate: (downloadedBytes: Long, estimatedTotalBytes: Long) -> Unit,
-        onMuxingStarted: () -> Unit
+        onMuxingStarted: suspend () -> Unit = {}
     ): Long = withContext(Dispatchers.IO) {
         val xml = fetchManifestText(mpdUrl, userAgent, referer, cookieHeader, registerCall, unregisterCall)
         val parsed = parseMpd(mpdUrl, xml)
@@ -545,9 +548,11 @@ class DashDownloader(
         val probeReq = buildRequest(url, userAgent, referer, cookieHeader).header("Range", "bytes=0-0").build()
         val probeCall = manifestClient.newCall(probeReq)
         registerCall(probeCall)
+        var probeAcceptedRange = false
         try {
             probeCall.execute().use { resp ->
                 if (resp.code == 206) {
+                    probeAcceptedRange = true
                     supportsRange = true
                     totalLen = resp.header("Content-Range")?.substringAfter('/', "")?.trim()?.toLongOrNull() ?: -1L
                 } else if (resp.isSuccessful) {
@@ -555,6 +560,7 @@ class DashDownloader(
                 }
             }
         } finally {
+            if (!probeAcceptedRange) runCatching { probeCall.cancel() }
             unregisterCall(probeCall)
         }
 
@@ -572,24 +578,30 @@ class DashDownloader(
             start to end
         }
 
-        coroutineScope {
-            ranges.map { (start, end) ->
-                async(Dispatchers.IO) {
-                    downloadByteRangeIntoFile(
-                        url = url,
-                        destFile = destFile,
-                        start = start,
-                        end = end,
-                        userAgent = userAgent,
-                        referer = referer,
-                        cookieHeader = cookieHeader,
-                        retries = retries,
-                        registerCall = registerCall,
-                        unregisterCall = unregisterCall,
-                        onBytesDelta = onBytesDelta
-                    )
-                }
-            }.awaitAll()
+        try {
+            coroutineScope {
+                ranges.map { (start, end) ->
+                    async(Dispatchers.IO) {
+                        downloadByteRangeIntoFile(
+                            url = url,
+                            destFile = destFile,
+                            start = start,
+                            end = end,
+                            userAgent = userAgent,
+                            referer = referer,
+                            cookieHeader = cookieHeader,
+                            retries = retries,
+                            registerCall = registerCall,
+                            unregisterCall = unregisterCall,
+                            onBytesDelta = onBytesDelta
+                        )
+                    }
+                }.awaitAll()
+            }
+        } catch (_: RangeRejectedException) {
+            // Server returned HTTP 200 instead of 206 mid-download — cleanly fall back to sequential stream
+            runCatching { destFile.delete() }
+            streamSegmentToFile(url, -1L, -1L, destFile, userAgent, referer, cookieHeader, retries, registerCall, unregisterCall, onBytesDelta)
         }
     }
 
@@ -615,9 +627,22 @@ class DashDownloader(
                 .build()
             val call = turboClient.newCall(req)
             registerCall(call)
+            var abortSocket = false
             try {
                 call.execute().use { resp ->
-                    if (resp.code != 206 && !resp.isSuccessful) {
+                    if (resp.code == 429 || resp.code == 503) {
+                        abortSocket = true
+                        val retryAfterMs = resp.header("Retry-After")?.trim()?.toLongOrNull()
+                            ?.coerceIn(1L, 12L)?.times(1000L)
+                            ?: (900L * (attempt + 1))
+                        throw RateLimitBackoffException(resp.code, retryAfterMs)
+                    }
+                    if (resp.code == 200) {
+                        // NEVER write HTTP 200 offset-0 bytes into a non-zero offset!
+                        abortSocket = true
+                        throw RangeRejectedException()
+                    }
+                    if (resp.code != 206) {
                         throw IllegalStateException("DASH range HTTP ${resp.code}")
                     }
                     val body = resp.body ?: throw IllegalStateException("Empty DASH range body")
@@ -641,11 +666,18 @@ class DashDownloader(
                 throw IllegalStateException("DASH range ended early")
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (rr: RangeRejectedException) {
+                throw rr
+            } catch (rl: RateLimitBackoffException) {
+                if (attempt >= retries) throw IllegalStateException("DASH server throttled (HTTP ${rl.httpCode})")
+                attempt++
+                delay(rl.delayMs)
             } catch (t: Throwable) {
                 if (attempt >= retries) throw t
                 attempt++
                 delay(450L * attempt)
             } finally {
+                if (abortSocket) runCatching { call.cancel() }
                 unregisterCall(call)
             }
         }
@@ -662,15 +694,18 @@ class DashDownloader(
 
         val tpl = rep.segmentTemplate
         if (tpl != null && tpl.media.isNotBlank()) {
+            val effStartNumber = tpl.startNumber ?: 1L
+            val effTimescale = (tpl.timescale ?: 1L).coerceAtLeast(1L)
+            val effDuration = tpl.duration ?: 0L
             val init = if (tpl.initialization.isNotBlank()) {
-                val expanded = expandTemplate(tpl.initialization, rep.id, rep.bandwidth, tpl.startNumber, 0L)
+                val expanded = expandTemplate(tpl.initialization, rep.id, rep.bandwidth, effStartNumber, 0L)
                 resolveSafeUri(rep.baseUrl, expanded)
             } else ""
 
             val jobs = mutableListOf<DashSegmentJob>()
             if (tpl.timeline.isNotEmpty()) {
                 var currentTime = 0L
-                var segNum = tpl.startNumber
+                var segNum = effStartNumber
                 for (entry in tpl.timeline) {
                     if (entry.t != null) currentTime = entry.t
                     val repeatCount = entry.r.coerceAtLeast(0).coerceAtMost(MAX_SEGMENTS)
@@ -683,12 +718,12 @@ class DashDownloader(
                     }
                     if (jobs.size >= MAX_SEGMENTS) break
                 }
-            } else if (tpl.duration > 0L && rep.durationSeconds > 0.0) {
-                val segDurationSec = tpl.duration.toDouble() / tpl.timescale.coerceAtLeast(1L).toDouble()
+            } else if (effDuration > 0L && rep.durationSeconds > 0.0) {
+                val segDurationSec = effDuration.toDouble() / effTimescale.toDouble()
                 val count = ceil(rep.durationSeconds / segDurationSec).toInt().coerceIn(1, MAX_SEGMENTS)
                 for (i in 0 until count) {
-                    val number = tpl.startNumber + i
-                    val time = i * tpl.duration
+                    val number = effStartNumber + i
+                    val time = i * effDuration
                     val expanded = expandTemplate(tpl.media, rep.id, rep.bandwidth, number, time)
                     jobs.add(DashSegmentJob(index = i, url = resolveSafeUri(rep.baseUrl, expanded)))
                 }
@@ -811,9 +846,9 @@ class DashDownloader(
                             activeTemplate = SegmentTemplateSpec(
                                 media = parser.getAttributeValue(null, "media").orEmpty(),
                                 initialization = parser.getAttributeValue(null, "initialization").orEmpty(),
-                                timescale = parser.getAttributeValue(null, "timescale")?.toLongOrNull()?.coerceAtLeast(1L) ?: 1L,
-                                duration = parser.getAttributeValue(null, "duration")?.toLongOrNull() ?: 0L,
-                                startNumber = parser.getAttributeValue(null, "startNumber")?.toLongOrNull() ?: 1L
+                                timescale = parser.getAttributeValue(null, "timescale")?.toLongOrNull()?.coerceAtLeast(1L),
+                                duration = parser.getAttributeValue(null, "duration")?.toLongOrNull(),
+                                startNumber = parser.getAttributeValue(null, "startNumber")?.toLongOrNull()
                             )
                         }
                         "SegmentTimeline" -> inSegmentTimeline = true
@@ -931,9 +966,9 @@ class DashDownloader(
         return SegmentTemplateSpec(
             media = child.media.ifBlank { parent.media },
             initialization = child.initialization.ifBlank { parent.initialization },
-            timescale = if (child.timescale > 1L) child.timescale else parent.timescale,
-            duration = if (child.duration > 0L) child.duration else parent.duration,
-            startNumber = if (child.startNumber != 1L) child.startNumber else parent.startNumber,
+            timescale = child.timescale ?: parent.timescale,
+            duration = child.duration ?: parent.duration,
+            startNumber = child.startNumber ?: parent.startNumber,
             timeline = child.timeline.ifEmpty { parent.timeline }
         )
     }
@@ -1013,6 +1048,12 @@ class DashDownloader(
             registerCall(call)
             try {
                 call.execute().use { resp ->
+                    if (resp.code == 429 || resp.code == 503) {
+                        val retryAfterMs = resp.header("Retry-After")?.trim()?.toLongOrNull()
+                            ?.coerceIn(1L, 12L)?.times(1000L)
+                            ?: (900L * (attempt + 1))
+                        throw RateLimitBackoffException(resp.code, retryAfterMs)
+                    }
                     if (!resp.isSuccessful && resp.code != 206) {
                         throw IllegalStateException("DASH segment HTTP ${resp.code}")
                     }
@@ -1035,6 +1076,10 @@ class DashDownloader(
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (rl: RateLimitBackoffException) {
+                if (attempt >= retries) throw IllegalStateException("DASH server throttled (HTTP ${rl.httpCode})")
+                attempt++
+                delay(rl.delayMs)
             } catch (t: Throwable) {
                 if (attempt >= retries) throw t
                 attempt++

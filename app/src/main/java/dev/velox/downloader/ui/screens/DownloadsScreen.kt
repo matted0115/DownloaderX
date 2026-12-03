@@ -659,9 +659,13 @@ private fun ActiveThroughputBanner(
         } else -1L
     }
 
+    val peakBytesPerSec = remember(speedHistory, speedBytesPerSec) {
+        maxOf(speedHistory.maxOrNull() ?: 0L, speedBytesPerSec)
+    }
+
     OneUiSurfaceCard(
         containerColor = VeloxColors.ObsidianCard,
-        borderColor = VeloxColors.CyanPrimary.copy(alpha = 0.48f),
+        borderColor = VeloxColors.CyanPrimary.copy(alpha = 0.52f),
         cornerRadius = 24.dp,
         onClick = onOpenSpeedSheet,
         modifier = Modifier
@@ -675,7 +679,8 @@ private fun ActiveThroughputBanner(
                 .background(
                     Brush.horizontalGradient(
                         listOf(
-                            VeloxColors.CyanContainer.copy(alpha = 0.65f),
+                            VeloxColors.CyanContainer.copy(alpha = 0.72f),
+                            VeloxColors.ObsidianCard,
                             VeloxColors.ObsidianCard
                         )
                     )
@@ -684,7 +689,7 @@ private fun ActiveThroughputBanner(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Column(modifier = Modifier.weight(1.15f)) {
+            Column(modifier = Modifier.weight(1.18f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -713,14 +718,22 @@ private fun ActiveThroughputBanner(
                     color = VeloxColors.CyanPrimary,
                     maxLines = 1
                 )
+                if (peakBytesPerSec > 0L && !isWideScreen) {
+                    Text(
+                        text = "PEAK ${FormatUtils.formatSpeed(peakBytesPerSec)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VeloxColors.TextTertiary,
+                        maxLines = 1
+                    )
+                }
             }
 
             if (speedHistory.size >= 2) {
                 SpeedSparklineChart(
                     samples = speedHistory,
                     modifier = Modifier
-                        .weight(0.95f)
-                        .height(if (isWideScreen) 46.dp else 54.dp)
+                        .weight(0.92f)
+                        .height(if (isWideScreen) 48.dp else 56.dp)
                 )
             }
 
@@ -729,7 +742,7 @@ private fun ActiveThroughputBanner(
                     .size(48.dp)
                     .clip(CircleShape)
                     .background(VeloxColors.AmberContainer)
-                    .border(1.dp, VeloxColors.AmberPaused.copy(alpha = 0.45f), CircleShape)
+                    .border(0.75.dp, VeloxColors.AmberPaused.copy(alpha = 0.48f), CircleShape)
                     .clickable(onClick = onPauseAll)
                     .testTag("hero_pause_all_button"),
                 contentAlignment = Alignment.Center
@@ -1443,13 +1456,13 @@ private fun EmptyTransfersState(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    listOf("16x TCP", "HLS / DASH", "FFmpeg 8", "ARM64").forEach { spec ->
+                    listOf("32x TCP", "HLS / DASH", "FFmpeg", "ARM64").forEach { spec ->
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(percent = 50))
                                 .background(VeloxColors.ObsidianCard)
-                                .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(percent = 50))
-                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                                .border(0.75.dp, VeloxColors.HairlineBorder, RoundedCornerShape(percent = 50))
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
                         ) {
                             Text(
                                 text = spec,

@@ -44,9 +44,26 @@ object UrlParser {
                             entries[currentIndex] = entries[currentIndex].copy(explicitFileName = sanitizeFileName(value))
                         }
                         "checksum" -> if (value.isNotEmpty()) {
+                            val normalizedChecksum = value
+                                .replace(Regex("""^(?:sha-?256|sha-?512|sha-?1|md5)\s*[:=]\s*""", RegexOption.IGNORE_CASE), "")
+                                .trim()
                             entries[currentIndex] = entries[currentIndex].copy(
-                                expectedChecksum = value.removePrefix("sha-256=").removePrefix("sha256=").trim()
+                                expectedChecksum = normalizedChecksum
                             )
+                        }
+                    }
+                    continue
+                }
+            }
+
+            // PLS playlist support (`File1=https://...`)
+            if (trimmed.startsWith("File", ignoreCase = true) && trimmed.contains('=')) {
+                val rhs = trimmed.substringAfter('=').trim()
+                if (isSupportedHttpUrl(rhs)) {
+                    for (expanded in expandUrlRange(rhs)) {
+                        if (seenUrls.add(expanded)) {
+                            entries.add(ParsedLinkEntry(url = expanded))
+                            currentIndex = entries.lastIndex
                         }
                     }
                     continue
@@ -97,6 +114,8 @@ object UrlParser {
         if (rawText.isNullOrBlank()) return null
         return parseBatchInput(rawText).firstOrNull()?.url
     }
+
+    fun isValidHttpUrl(candidate: String): Boolean = isSupportedHttpUrl(candidate)
 
     fun isSupportedHttpUrl(candidate: String): Boolean {
         val trimmed = candidate.trim()

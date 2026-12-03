@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: "Release version name (e.g. 4.0.1). Leave empty to auto-generate."
+        description: "Release version name (e.g. 5.0.1). Leave empty to auto-generate."
         required: false
         default: ""
 
@@ -91,15 +91,15 @@ jobs:
         env:
           INPUT_VERSION_NAME: ${{ github.event.inputs.version_name }}
         run: |
-          # Base 400 + github.run_number guarantees every build has a strictly higher versionCode
-          # than any previous 3.x or local build so Android updates in-place without uninstalling.
-          VERSION_CODE=$((400 + GITHUB_RUN_NUMBER))
+          # Base 1000 + github.run_number guarantees every build has a strictly higher versionCode
+          # than any previous 4.x or local 5.0 build so Android updates in-place without uninstalling.
+          VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))
           if [ -n "$INPUT_VERSION_NAME" ]; then
             VERSION_NAME="$INPUT_VERSION_NAME"
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION_NAME="${GITHUB_REF#refs/tags/v}"
           else
-            VERSION_NAME="4.0.${GITHUB_RUN_NUMBER}"
+            VERSION_NAME="5.0.${GITHUB_RUN_NUMBER}"
           fi
           echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"

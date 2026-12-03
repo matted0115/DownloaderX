@@ -20,6 +20,7 @@ import dev.velox.downloader.data.model.UserAgentPreset
 import dev.velox.downloader.data.prefs.VeloxSettings
 import dev.velox.downloader.data.repository.DownloadRepository
 import dev.velox.downloader.engine.ArchiveSummary
+import dev.velox.downloader.engine.BatchEnqueueItem
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.MediaCodecDetails
 import dev.velox.downloader.engine.StorageBreakdown
@@ -37,6 +38,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -165,7 +167,7 @@ class VeloxViewModel(
             localStorageBytes = controls.storage.totalAppFootprintBytes,
             availableStorageBytes = controls.storage.availableDeviceBytes
         )
-    }.stateIn(
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = VeloxUiState()
@@ -445,7 +447,7 @@ class VeloxViewModel(
         val probed = (_probeState.value as? ProbeUiState.Success)?.result
         val batchProbes = _batchProbeResults.value
         viewModelScope.launch {
-            entries.forEachIndexed { idx, entry ->
+            val batchItems = entries.mapIndexed { idx, entry ->
                 val name = if (entries.size == 1 && explicitFileName.isNotBlank()) {
                     explicitFileName.trim()
                 } else {
@@ -460,7 +462,7 @@ class VeloxViewModel(
                     idx == 0 && probed != null && probed.originalUrl == entry.url -> probed
                     else -> batchProbes[entry.url]
                 }
-                repository.enqueueDownload(
+                BatchEnqueueItem(
                     url = entry.url,
                     explicitFileName = name,
                     segmentCount = segmentCount,
@@ -471,6 +473,7 @@ class VeloxViewModel(
                     preProbed = matchProbe
                 )
             }
+            repository.enqueueBatchDownloads(batchItems)
             resetProbe()
             dismissClipboardBanner()
             refreshStorageUsage()
@@ -540,17 +543,19 @@ class VeloxViewModel(
     ) {
         if (resources.isEmpty()) return
         viewModelScope.launch {
-            resources.forEach { resource ->
-                repository.enqueueDownload(
+            val defaultUa = uiState.value.settings.defaultUserAgentPreset.value
+            val batchItems = resources.map { resource ->
+                BatchEnqueueItem(
                     url = resource.url,
                     explicitFileName = resource.fileName,
                     segmentCount = segmentCount,
-                    userAgent = resource.userAgent.ifBlank { uiState.value.settings.defaultUserAgentPreset.value },
+                    userAgent = resource.userAgent.ifBlank { defaultUa },
                     referer = resource.referer,
                     cookieHeader = resource.cookies,
                     preProbed = resolvedProbes[resource.url]
                 )
             }
+            repository.enqueueBatchDownloads(batchItems)
             refreshStorageUsage()
             _statusBanner.value = "Queued ${resources.size} file${if (resources.size == 1) "" else "s"} from Browser"
         }
@@ -697,6 +702,22 @@ class VeloxViewModel(
                 }
                 .onFailure { err ->
                     _statusBanner.value = err.message ?: "GIF export failed"
+                }
+            _remuxingTaskIds.value = _remuxingTaskIds.value - taskId
+        }
+    }
+
+    fun captureVideoFrame(taskId: Long, timestampSeconds: Double) {
+        if (taskId in _remuxingTaskIds.value) return
+        viewModelScope.launch {
+            _remuxingTaskIds.value = _remuxingTaskIds.value + taskId
+            repository.captureVideoFrame(taskId, timestampSeconds)
+                .onSuccess { frameTask ->
+                    refreshStorageUsage()
+                    _statusBanner.value = "Captured frame ${frameTask.fileName}"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "Frame capture failed"
                 }
             _remuxingTaskIds.value = _remuxingTaskIds.value - taskId
         }

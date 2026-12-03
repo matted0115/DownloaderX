@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MovieFilter
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
@@ -83,6 +84,7 @@ import dev.velox.downloader.engine.ArchiveSummary
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.LiveSegmentSnapshot
 import dev.velox.downloader.engine.MediaCodecDetails
+import dev.velox.downloader.engine.StorageHelper
 import dev.velox.downloader.engine.TaskLiveMetrics
 import dev.velox.downloader.ui.components.CategoryIconBadge
 import dev.velox.downloader.ui.components.FormatUtils
@@ -117,6 +119,7 @@ fun TaskDetailSheet(
     onMuteVideo: () -> Unit,
     onTrimMedia: (startSec: Double, endSec: Double) -> Unit,
     onExportGif: (startSec: Double, durationSec: Double) -> Unit,
+    onCaptureVideoFrame: (timestampSec: Double) -> Unit,
     onInspectArchive: suspend (Long) -> ArchiveSummary,
     onExtractArchive: () -> Unit,
     onUpdateUrl: (String) -> Unit,
@@ -335,6 +338,9 @@ fun TaskDetailSheet(
                     }
 
                     if (task.status == DownloadStatus.COMPLETED) {
+                        val digestAlgo = remember(task.expectedChecksum) {
+                            StorageHelper.detectChecksumAlgorithm(task.expectedChecksum)
+                        }
                         Spacer(modifier = Modifier.height(4.dp))
                         if (task.computedSha256.isNotBlank()) {
                             val expected = task.expectedChecksum.trim().lowercase()
@@ -368,9 +374,9 @@ fun TaskDetailSheet(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = when {
-                                            matched -> stringResource(R.string.detail_hash_match)
-                                            mismatched -> stringResource(R.string.detail_hash_mismatch)
-                                            else -> "SHA-256"
+                                            matched -> "${stringResource(R.string.detail_hash_match)} ($digestAlgo)"
+                                            mismatched -> "${stringResource(R.string.detail_hash_mismatch)} ($digestAlgo)"
+                                            else -> digestAlgo
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = VeloxColors.TextPrimary
@@ -383,10 +389,10 @@ fun TaskDetailSheet(
                                 onClick = onVerifySha256,
                                 enabled = !isHashing,
                                 shape = RoundedCornerShape(14.dp),
-                                border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
+                                border = BorderStroke(0.75.dp, VeloxColors.HairlineBorder),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(46.dp)
+                                    .height(48.dp)
                                     .testTag("detail_verify_sha256_button")
                             ) {
                                 if (isHashing) {
@@ -396,7 +402,7 @@ fun TaskDetailSheet(
                                 } else {
                                     Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text(stringResource(R.string.detail_verify_hash), color = VeloxColors.TextPrimary)
+                                    Text("Verify $digestAlgo", color = VeloxColors.TextPrimary)
                                 }
                             }
                         }
@@ -743,7 +749,7 @@ fun TaskDetailSheet(
                                         ),
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(46.dp)
+                                            .height(48.dp)
                                             .testTag("detail_trim_clip_button")
                                     ) {
                                         if (isRemuxing) {
@@ -759,10 +765,10 @@ fun TaskDetailSheet(
                                             onClick = { onExportGif(startSec, gifDur) },
                                             enabled = !isRemuxing && clipLen >= 0.5,
                                             shape = RoundedCornerShape(14.dp),
-                                            border = BorderStroke(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.6f)),
+                                            border = BorderStroke(0.75.dp, VeloxColors.VioletAccent.copy(alpha = 0.6f)),
                                             modifier = Modifier
                                                 .weight(1f)
-                                                .height(46.dp)
+                                                .height(48.dp)
                                                 .testTag("detail_export_gif_button")
                                         ) {
                                             Icon(Icons.Rounded.GifBox, contentDescription = null, tint = VeloxColors.VioletAccent, modifier = Modifier.size(17.dp))
@@ -776,6 +782,42 @@ fun TaskDetailSheet(
                                         }
                                     }
                                 }
+                                if (task.category == DownloadCategory.VIDEO) {
+                                    OutlinedButton(
+                                        onClick = { onCaptureVideoFrame(startSec) },
+                                        enabled = !isRemuxing,
+                                        shape = RoundedCornerShape(14.dp),
+                                        border = BorderStroke(0.75.dp, VeloxColors.EmeraldSuccess.copy(alpha = 0.55f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .testTag("detail_capture_frame_button")
+                                    ) {
+                                        Icon(Icons.Rounded.PhotoCamera, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(17.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Capture HD Frame PNG @ ${formatTrimClock(startSec)}",
+                                            color = VeloxColors.EmeraldSuccess,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        } else if (task.category == DownloadCategory.VIDEO) {
+                            OutlinedButton(
+                                onClick = { onCaptureVideoFrame(1.5) },
+                                enabled = !isRemuxing,
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(0.75.dp, VeloxColors.EmeraldSuccess.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("detail_capture_frame_button")
+                            ) {
+                                Icon(Icons.Rounded.PhotoCamera, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Capture HD Frame Snapshot (PNG)", color = VeloxColors.EmeraldSuccess, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -981,7 +1023,7 @@ private fun MetricTile(label: String, value: String, accent: Boolean, modifier: 
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
             .background(VeloxColors.ObsidianCard)
-            .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(18.dp))
+            .border(0.75.dp, if (accent) VeloxColors.CyanPrimary.copy(alpha = 0.35f) else VeloxColors.HairlineBorder, RoundedCornerShape(18.dp))
             .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
         Text(label, style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)

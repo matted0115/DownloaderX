@@ -14,6 +14,7 @@ import dev.velox.downloader.data.prefs.VeloxPreferences
 import dev.velox.downloader.data.prefs.VeloxSettings
 import dev.velox.downloader.engine.ArchiveExtractResult
 import dev.velox.downloader.engine.ArchiveSummary
+import dev.velox.downloader.engine.BatchEnqueueItem
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.MediaCodecDetails
 import dev.velox.downloader.engine.StorageBreakdown
@@ -94,6 +95,9 @@ class DownloadRepository(
         preProbed = preProbed
     )
 
+    suspend fun enqueueBatchDownloads(items: List<BatchEnqueueItem>): List<Long> =
+        engine.enqueueBatchDownloads(items)
+
     suspend fun importBlobBytes(
         fileName: String,
         mimeType: String,
@@ -141,6 +145,8 @@ class DownloadRepository(
         engine.trimMediaTask(taskId, startSeconds, endSeconds)
     suspend fun exportGifFromTask(taskId: Long, startSeconds: Double, durationSeconds: Double): Result<DownloadTaskEntity> =
         engine.exportGifFromTask(taskId, startSeconds, durationSeconds)
+    suspend fun captureVideoFrame(taskId: Long, timestampSeconds: Double): Result<DownloadTaskEntity> =
+        engine.captureVideoFrame(taskId, timestampSeconds)
     suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = engine.inspectArchiveTask(taskId)
     suspend fun extractArchiveTask(taskId: Long): Result<ArchiveExtractResult> = engine.extractArchiveTask(taskId)
     fun stopAndSaveLiveTask(taskId: Long): Boolean = engine.stopAndSaveLiveTask(taskId)

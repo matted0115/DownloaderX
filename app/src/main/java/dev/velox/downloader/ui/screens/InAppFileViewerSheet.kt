@@ -16,6 +16,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -182,8 +183,23 @@ private fun NativePdfPreview(task: DownloadTaskEntity) {
     var scale by remember(task.id, pageIndex) { mutableFloatStateOf(1f) }
     var offset by remember(task.id, pageIndex) { mutableStateOf(Offset.Zero) }
 
+    // Keep ParcelFileDescriptor + PdfRenderer alive across page flips for instant 120Hz page turns
+    val pdfSession = remember(task.id, task.savePath, task.mediaStoreUri) {
+        runCatching {
+            val pfd = openReadablePfd(context, task) ?: error("PDF file not found on storage")
+            val renderer = PdfRenderer(pfd)
+            Triple(pfd, renderer, Any())
+        }
+    }
+
     DisposableEffect(task.id) {
         onDispose {
+            pdfSession.getOrNull()?.let { (pfd, renderer, lock) ->
+                synchronized(lock) {
+                    runCatching { renderer.close() }
+                    runCatching { pfd.close() }
+                }
+            }
             renderedBitmap?.let { bmp ->
                 renderedBitmap = null
                 if (!bmp.isRecycled) bmp.recycle()
@@ -193,31 +209,31 @@ private fun NativePdfPreview(task: DownloadTaskEntity) {
 
     LaunchedEffect(task.id, pageIndex) {
         errorMsg = null
+        val session = pdfSession.getOrElse { err ->
+            errorMsg = err.message ?: "Unable to open PDF"
+            return@LaunchedEffect
+        }
+        val (_, renderer, lock) = session
         val result = withContext(Dispatchers.IO) {
             runCatching {
-                val pfd: ParcelFileDescriptor = openReadablePfd(context, task)
-                    ?: error("PDF file not found on storage")
-                pfd.use { fd ->
-                    PdfRenderer(fd).use { renderer ->
-                        val count = renderer.pageCount
-                        if (count <= 0) error("PDF has no pages")
-                        val safeIdx = pageIndex.coerceIn(0, count - 1)
-                        renderer.openPage(safeIdx).use { page ->
-                            val aspect = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                            var targetW = (page.width * 2).coerceIn(720, 1920)
-                            var targetH = (aspect * targetW).toInt().coerceIn(720, 2800)
-                            // Clamp total pixel count to prevent OOM on massive PDF pages
-                            val maxPixels = 1920L * 2560L
-                            if (targetW.toLong() * targetH.toLong() > maxPixels) {
-                                val factor = kotlin.math.sqrt(maxPixels.toDouble() / (targetW.toDouble() * targetH.toDouble()))
-                                targetW = (targetW * factor).toInt().coerceAtLeast(512)
-                                targetH = (targetH * factor).toInt().coerceAtLeast(512)
-                            }
-                            val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                            bmp.eraseColor(Color.WHITE)
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            count to bmp
+                synchronized(lock) {
+                    val count = renderer.pageCount
+                    if (count <= 0) error("PDF has no pages")
+                    val safeIdx = pageIndex.coerceIn(0, count - 1)
+                    renderer.openPage(safeIdx).use { page ->
+                        val aspect = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                        var targetW = (page.width * 2).coerceIn(720, 1920)
+                        var targetH = (aspect * targetW).toInt().coerceIn(720, 2800)
+                        val maxPixels = 1920L * 2560L
+                        if (targetW.toLong() * targetH.toLong() > maxPixels) {
+                            val factor = kotlin.math.sqrt(maxPixels.toDouble() / (targetW.toDouble() * targetH.toDouble()))
+                            targetW = (targetW * factor).toInt().coerceAtLeast(512)
+                            targetH = (targetH * factor).toInt().coerceAtLeast(512)
                         }
+                        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        count to bmp
                     }
                 }
             }
@@ -239,6 +255,18 @@ private fun NativePdfPreview(task: DownloadTaskEntity) {
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .pointerInput(pageIndex) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            if (scale > 1.05f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                scale = 2.25f
+                            }
+                        }
+                    )
+                }
                 .pointerInput(pageIndex) {
                     detectTransformGestures { _, pan, zoom, _ ->
                         val nextScale = (scale * zoom).coerceIn(1f, 4f)
@@ -552,6 +580,18 @@ private fun NativeImagePreview(task: DownloadTaskEntity) {
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .pointerInput(task.id) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (scale > 1.05f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                        } else {
+                            scale = 2.5f
+                        }
+                    }
+                )
+            }
             .pointerInput(task.id) {
                 detectTransformGestures { _, pan, zoom, _ ->
                     val nextScale = (scale * zoom).coerceIn(1f, 5f)

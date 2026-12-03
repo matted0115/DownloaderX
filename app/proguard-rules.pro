@@ -5,7 +5,10 @@
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
--keep class dev.velox.downloader.ui.screens.BrowserScreenKt$** {
+-keep class dev.velox.downloader.ui.screens.** {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keepclassmembers class dev.velox.downloader.ui.screens.** {
     @android.webkit.JavascriptInterface <methods>;
 }
 

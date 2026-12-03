@@ -570,7 +570,7 @@ private fun StreamReadyContent(
                 color = VeloxColors.TextSecondary
             )
             val containers = if (audioOnly) {
-                listOf("m4a" to "M4A", "flac" to "FLAC", "opus" to "Opus", "mp3" to "MP3")
+                listOf("m4a" to "M4A", "flac" to "FLAC", "opus" to "Opus", "wav" to "WAV")
             } else {
                 listOf("mp4" to "MP4 (Faststart)", "mkv" to "MKV (Lossless)", "webm" to "WebM")
             }

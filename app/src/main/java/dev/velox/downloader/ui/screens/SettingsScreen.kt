@@ -516,11 +516,34 @@ fun SettingsScreen(
                         }
                         HorizontalDivider(color = VeloxColors.SubtleDivider)
                     }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf("AIMD Multi-TCP", "HLS / DASH / Live", "FFmpeg Studio", "ARM64-V8A", "API 35+").forEach { badge ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(percent = 50))
+                                    .background(VeloxColors.ObsidianElevated)
+                                    .border(0.75.dp, VeloxColors.CyanPrimary.copy(alpha = 0.28f), RoundedCornerShape(percent = 50))
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = badge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VeloxColors.CyanPrimary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(color = VeloxColors.SubtleDivider)
                     InfoRow("App", stringResource(R.string.app_name))
                     InfoRow("Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
                     InfoRow("Package", BuildConfig.APPLICATION_ID)
                     InfoRow("Architecture", Build.SUPPORTED_64_BIT_ABIS.firstOrNull() ?: "arm64-v8a")
-                    InfoRow("Android API", "${Build.VERSION.SDK_INT} (Android 15+)")
+                    InfoRow("Android API", "${Build.VERSION.SDK_INT} (Android 15+ Exclusive)")
+                    InfoRow("Display Density", "${context.resources.displayMetrics.densityDpi} DPI")
                 }
             }
         }

@@ -8,7 +8,6 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.PowerManager
-import dev.velox.downloader.data.db.SegmentCheckpoint
 import dev.velox.downloader.data.db.VeloxDao
 import dev.velox.downloader.data.model.ArticleExportFormat
 import dev.velox.downloader.data.model.ArticleExportOptions
@@ -18,20 +17,18 @@ import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.DownloadTaskEntity
 import dev.velox.downloader.data.model.ExtractedArticle
 import dev.velox.downloader.data.model.ProbeResult
-import dev.velox.downloader.data.model.SegmentState
 import dev.velox.downloader.data.model.StreamManifestInfo
 import dev.velox.downloader.data.model.StreamProtocol
 import dev.velox.downloader.data.model.StreamSelectionSpec
 import dev.velox.downloader.data.model.StreamVideoVariant
 import dev.velox.downloader.data.prefs.VeloxPreferences
 import dev.velox.downloader.data.prefs.VeloxSettings
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -46,6 +43,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
@@ -57,6 +56,7 @@ import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -64,13 +64,25 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+data class BatchEnqueueItem(
+    val url: String,
+    val explicitFileName: String = "",
+    val segmentCount: Int = 12,
+    val userAgent: String,
+    val referer: String = "",
+    val cookieHeader: String = "",
+    val expectedChecksum: String = "",
+    val preProbed: ProbeResult? = null
+)
+
 /**
- * Modular, battery-safe Multi-Segment Download Engine for Android 15+ arm64-v8a:
- * - Zero-idle demand-driven telemetry loop (0 CPU wakeups & 0 UI recompositions when idle)
- * - Live ConnectivityManager.NetworkCallback for Wi-Fi-only auto-pause & auto-resume
- * - Low-battery guard (<15% unplugged) + StatFs free-space pre-flight validation
- * - Instant OkHttp socket cancellation on Pause / Delete
- * - Expired URL refresh without losing downloaded segments
+ * DownloaderX v5 Modular Multi-Engine Orchestrator for Android 15+ arm64-v8a:
+ * - Delegates probing -> DownloadProber, segmented transfers -> SegmentDownloader,
+ *   HLS -> HlsDownloader, MPEG-DASH -> DashDownloader, Live/RTMP/RTSP -> LiveProtocolRecorder,
+ *   Post-download FFmpeg -> MediaStudioEngine, Storage hygiene -> StorageMaintenanceEngine
+ * - Zero-idle demand-driven telemetry loop (0 CPU wakeups when idle)
+ * - AIMD congestion control, thermal/battery-saver governor, live ConnectivityManager callbacks
+ * - Guaranteed NonCancellable queue refill & synchronous MUXING status transitions
  */
 class VeloxDownloadEngine(
     private val context: Context,
@@ -84,10 +96,12 @@ class VeloxDownloadEngine(
 
     private val storage = StorageHelper(context)
     private val limiter = TokenBucketLimiter()
-    private val speedTracker = SpeedTracker(historyCapacity = 40)
+    private val speedTracker = SpeedTracker(historyCapacity = 44)
     private val fastDns = FastDnsCache(ttlMs = 120_000L)
     private val socketFactory = HighThroughputSocketFactory(receiveBufferBytes = 4 * 1024 * 1024)
     private val muxer = MediaMuxerEngine()
+    private val mediaInspector = MediaInspector
+    private val liveRecorder = LiveProtocolRecorder()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private val dnsHealthEventListenerFactory = EventListener.Factory {
@@ -104,1073 +118,278 @@ class VeloxDownloadEngine(
         }
     }
 
-    /** Standard HTTP/2 + HTTP/1.1 client for probing, redirects, single-stream, and HLS. */
+    /** Standard HTTP/2 + HTTP/1.1 client for probing, redirects, articles, and manifests. */
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .dispatcher(
-            Dispatcher().apply {
-                maxRequests = 128
-                maxRequestsPerHost = 32
-            }
-        )
+        .dispatcher(Dispatcher().apply { maxRequests = 128; maxRequestsPerHost = 32 })
         .dns(fastDns)
         .eventListenerFactory(dnsHealthEventListenerFactory)
         .socketFactory(socketFactory)
         .connectionPool(ConnectionPool(32, 4, TimeUnit.MINUTES))
         .connectTimeout(18, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .retryOnConnectionFailure(true)
-        .build()
-
-    /**
-     * Dedicated Multi-TCP HTTP/1.1 client for parallel byte-range segments.
-     * Prevents HTTP/2 single-socket multiplexing so every worker gets its own TCP socket,
-     * independent kernel CWND, and rotated CDN edge IP for sustained peak throughput.
-     */
-    private val turboRangeClient: OkHttpClient = OkHttpClient.Builder()
-        .protocols(listOf(Protocol.HTTP_1_1))
-        .dispatcher(
-            Dispatcher().apply {
-                maxRequests = 256
-                maxRequestsPerHost = 64
-            }
-        )
-        .dns(fastDns)
-        .eventListenerFactory(dnsHealthEventListenerFactory)
-        .socketFactory(socketFactory)
-        .connectionPool(ConnectionPool(64, 5, TimeUnit.MINUTES))
-        .connectTimeout(16, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
         .build()
 
-    private val hlsDownloader = HlsDownloader(okHttpClient, turboRangeClient, limiter, muxer)
-    private val dashDownloader = DashDownloader(okHttpClient, turboRangeClient, limiter, muxer)
-    private val liveRecorder = LiveProtocolRecorder()
-    private val articlePdfRenderer = ArticlePdfRenderer(okHttpClient)
-    private val probeCache = ConcurrentHashMap<String, Pair<Long, ProbeResult>>()
-    private val segmentDownloader = SegmentDownloader(
-        dao = dao,
-        turboRangeClient = turboRangeClient,
-        singleStreamClient = okHttpClient,
-        limiter = limiter,
-        speedTracker = speedTracker,
-        settingsProvider = { currentSettings },
-        requestBuilder = ::buildRequest
-    )
+    /** Dedicated HTTP/1.1 multi-TCP pool for peak aggregate segmented & streaming bandwidth. */
+    private val turboOkHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply { maxRequests = 160; maxRequestsPerHost = 48 })
+        .dns(fastDns)
+        .eventListenerFactory(dnsHealthEventListenerFactory)
+        .socketFactory(socketFactory)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectionPool(ConnectionPool(64, 4, TimeUnit.MINUTES))
+        .connectTimeout(16, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(true)
+        .build()
 
-    private class ActiveTaskHandle(
-        val taskId: Long,
-        @Volatile var fileName: String,
-        val job: Job,
-        val totalBytes: AtomicLong,
-        val downloadedBytes: AtomicLong,
-        val segments: CopyOnWriteArrayList<MutableSegmentRuntime>,
-        val nextSegmentIndex: AtomicInteger,
-        val activeCalls: CopyOnWriteArrayList<Call> = CopyOnWriteArrayList(),
-        val stopAndSaveRequested: AtomicBoolean = AtomicBoolean(false)
-    ) {
-        fun abortNow() {
-            activeCalls.forEach { runCatching { it.cancel() } }
-            activeCalls.clear()
-            job.cancel()
-        }
-    }
+    private val prober = DownloadProber(okHttpClient, mediaInspector)
+    private val mediaStudio = MediaStudioEngine(dao, storage, muxer, mediaInspector)
+    private val maintenance = StorageMaintenanceEngine(dao, storage)
+    private val segmentDownloader = SegmentDownloader(okHttpClient, turboOkHttpClient, dao, limiter, fastDns)
+    private val hlsDownloader = HlsDownloader(okHttpClient, turboOkHttpClient, limiter, muxer)
+    private val dashDownloader = DashDownloader(okHttpClient, turboOkHttpClient, limiter, muxer)
+    private val pdfRenderer = ArticlePdfRenderer(okHttpClient)
 
-    private val activeHandles = ConcurrentHashMap<Long, ActiveTaskHandle>()
+    private val activeJobs = ConcurrentHashMap<Long, Job>()
+    private val activeStates = ConcurrentHashMap<Long, ActiveTaskRuntime>()
+    private val activeCalls = ConcurrentHashMap<Long, MutableSet<Call>>()
+    private val liveStopSignals = ConcurrentHashMap<Long, AtomicBoolean>()
+
+    private data class CachedProbe(val result: ProbeResult, val cachedAtMs: Long)
+    private val probeCache = ConcurrentHashMap<String, CachedProbe>()
+
+    @Volatile
+    private var currentSettings: VeloxSettings = VeloxSettings()
+
+    @Volatile
+    private var isAppInForeground: Boolean = true
+
+    private var telemetryLoopJob: Job? = null
+
     private val _telemetry = MutableStateFlow(EngineTelemetry())
     val telemetry: StateFlow<EngineTelemetry> = _telemetry.asStateFlow()
 
     private val _webpageCaptureRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val webpageCaptureRequests: SharedFlow<String> = _webpageCaptureRequests.asSharedFlow()
 
-    @Volatile
-    private var currentSettings: VeloxSettings = VeloxSettings()
-    private var telemetryJob: Job? = null
-    private val appInForeground = AtomicBoolean(true)
-
-    fun hasActiveTasks(): Boolean = activeHandles.isNotEmpty()
-
-    fun setAppInForeground(inForeground: Boolean) {
-        appInForeground.set(inForeground)
-    }
-
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            engineScope.launch {
-                val unmetered = isOnUnmeteredWifi()
-                resumeNetworkWaitingTasks(allowWifiTasks = !currentSettings.wifiOnly || unmetered)
-            }
-        }
-
-        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            val unmetered = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            engineScope.launch {
-                if (currentSettings.wifiOnly && !unmetered && activeHandles.isNotEmpty()) {
-                    pauseAllInternal(WIFI_WAIT_REASON)
-                } else if (hasInternet) {
-                    resumeNetworkWaitingTasks(allowWifiTasks = !currentSettings.wifiOnly || unmetered)
-                }
-            }
-        }
-
-        override fun onLost(network: Network) {
-            if (!currentSettings.wifiOnly) return
-            engineScope.launch {
-                if (!isOnUnmeteredWifi() && activeHandles.isNotEmpty()) {
-                    pauseAllInternal(WIFI_WAIT_REASON)
-                }
-            }
-        }
-    }
+    private class ActiveTaskRuntime(
+        val taskId: Long,
+        @Volatile var fileName: String,
+        val totalBytes: AtomicLong,
+        val downloadedBytes: AtomicLong,
+        val activeThreads: AtomicInteger = AtomicInteger(0),
+        @Volatile var segments: List<ActiveSegmentRuntime> = emptyList(),
+        @Volatile var lastDbCheckpointMs: Long = 0L
+    )
 
     init {
-        runCatching {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            cm?.registerDefaultNetworkCallback(networkCallback)
-        }
-
         engineScope.launch {
             preferences.settingsFlow.collect { settings ->
+                val prevLimit = currentSettings.globalSpeedLimitKbps
+                val prevConcurrent = currentSettings.maxConcurrentTasks
+                val prevWifiOnly = currentSettings.wifiOnly
                 currentSettings = settings
-                fastDns.rotateEdgeIps = settings.turboModeEnabled
-                limiter.setLimitKbps(settings.globalSpeedLimitKbps)
-                if (settings.wifiOnly && !isOnUnmeteredWifi() && activeHandles.isNotEmpty()) {
-                    pauseAllInternal(WIFI_WAIT_REASON)
-                } else {
+                if (prevLimit != settings.globalSpeedLimitKbps) {
+                    limiter.setLimitKbps(settings.globalSpeedLimitKbps)
+                }
+                if (settings.maxConcurrentTasks > prevConcurrent) {
                     scheduleQueuedTasks()
                 }
+                if (prevWifiOnly && !settings.wifiOnly) {
+                    resumeAutoPausedTasks(WIFI_WAIT_REASON)
+                }
             }
         }
 
-        // Recover any tasks left mid-flight from a prior process exit
         engineScope.launch {
-            val stale = dao.getRunningTasks()
-            for (task in stale) {
-                dao.updateTaskStatus(task.id, DownloadStatus.PAUSED, "")
+            recoverInterruptedTasksOnStartup()
+            val cleaned = maintenance.reclaimAppStorage(hasActiveDownloads = hasActiveTasks())
+            if (cleaned.reclaimedBytes > 0L || cleaned.deletedFilesCount > 0) {
+                onCheckpointDatabase()
             }
-            scheduleQueuedTasks()
         }
 
-        // Non-blocking startup storage hygiene: deduplicate legacy exported private copies,
-        // reap orphaned temp files, and wipe ephemeral browser cache without slowing cold launch
-        engineScope.launch {
-            delay(1_200L)
-            runCatching {
-                val settings = preferences.settingsFlow.first()
-                reclaimAppStorage(purgeBrowserData = settings.ephemeralBrowserMode)
-            }
-        }
+        registerNetworkCallback()
     }
 
-    private fun ensureTelemetryLoopRunning() {
-        engineScope.launch {
-            telemetryMutex.withLock {
-                if (telemetryJob?.isActive == true) return@withLock
-                telemetryJob = engineScope.launch {
-                    runTelemetryLoop()
-                }
-            }
-        }
+    fun setAppInForeground(inForeground: Boolean) {
+        isAppInForeground = inForeground
     }
 
-    /**
-     * Runs strictly while active downloads exist; sleeps completely when queue is idle.
-     * Adapts sampling cadence to 300ms in foreground (silky 120Hz UI) and 1200ms in background/screen-off
-     * to slash CPU wakeups & battery usage, while batching Room writes into a single @Transaction every ~4s.
-     */
-    private suspend fun CoroutineScope.runTelemetryLoop() {
-        var lastSampleMs = System.currentTimeMillis()
-        var lastDbFlushMs = lastSampleMs
-        var lastBatteryCheckMs = 0L
+    fun hasActiveTasks(): Boolean = activeJobs.isNotEmpty() || activeStates.isNotEmpty()
 
-        while (isActive && activeHandles.isNotEmpty()) {
-            val powerSave = isPowerSaveOrThermallyThrottled()
-            val tickMs = when {
-                !appInForeground.get() -> BACKGROUND_TELEMETRY_MS
-                powerSave -> POWER_SAVE_TELEMETRY_MS
-                else -> FOREGROUND_TELEMETRY_MS
-            }
-            delay(tickMs)
-            if (activeHandles.isEmpty()) break
-
-            val now = System.currentTimeMillis()
-            val elapsed = (now - lastSampleMs).coerceAtLeast(100L)
-            lastSampleMs = now
-
-            // Check low battery calmly (~10s cadence) to avoid redundant BroadcastReceiver queries
-            if (currentSettings.pauseOnLowBattery && now - lastBatteryCheckMs >= BATTERY_CHECK_INTERVAL_MS) {
-                lastBatteryCheckMs = now
-                if (isBatteryCriticallyLow()) {
-                    pauseAllInternal(LOW_BATTERY_REASON)
-                    break
-                }
-            }
-
-            val activeIds = activeHandles.keys.toSet()
-            val (globalSpeed, perTaskSpeeds) = speedTracker.sampleInterval(elapsed, activeIds)
-
-            var totalActiveThreads = 0
-            val metricsMap = HashMap<Long, TaskLiveMetrics>(activeHandles.size)
-            val shouldFlushDb = (now - lastDbFlushMs) >= DB_CHECKPOINT_INTERVAL_MS
-            if (shouldFlushDb) lastDbFlushMs = now
-
-            for ((taskId, handle) in activeHandles) {
-                val total = handle.totalBytes.get()
-                val segments = handle.segments.toList()
-                val downloaded = if (segments.isNotEmpty()) {
-                    segments.sumOf { it.downloadedBytes() }
-                } else {
-                    handle.downloadedBytes.get()
-                }
-                handle.downloadedBytes.set(downloaded)
-
-                val activeThreads = segments.count { it.active.get() }.coerceAtLeast(1)
-                totalActiveThreads += activeThreads
-
-                val (taskSpeed, history) = perTaskSpeeds[taskId] ?: (0L to emptyList())
-                val etaSeconds = if (total > 0L && taskSpeed > 0L && downloaded < total) {
-                    ((total - downloaded) / taskSpeed).coerceAtLeast(1L)
-                } else {
-                    -1L
-                }
-
-                val segSnapshots = segments
-                    .sortedBy { it.startByte }
-                    .map { seg ->
-                        LiveSegmentSnapshot(
-                            segmentId = seg.id,
-                            segmentIndex = seg.index,
-                            startByte = seg.startByte,
-                            endByte = seg.endByte.get(),
-                            currentByte = seg.currentByte.get(),
-                            active = seg.active.get()
-                        )
-                    }
-
-                metricsMap[taskId] = TaskLiveMetrics(
-                    taskId = taskId,
-                    fileName = handle.fileName,
-                    downloadedBytes = downloaded,
-                    totalBytes = total,
-                    speedBytesPerSec = taskSpeed,
-                    etaSeconds = etaSeconds,
-                    activeThreads = activeThreads,
-                    speedHistory = history,
-                    segments = segSnapshots
-                )
-
-                if (shouldFlushDb) {
-                    val checkpoints = segments.map { seg ->
-                        val state = when {
-                            seg.done.get() -> SegmentState.DONE
-                            seg.active.get() -> SegmentState.ACTIVE
-                            else -> SegmentState.PENDING
-                        }
-                        SegmentCheckpoint(
-                            segmentId = seg.id,
-                            currentByte = seg.currentByte.get(),
-                            endByte = seg.endByte.get(),
-                            state = state
-                        )
-                    }
-                    dao.checkpointTaskAndSegments(taskId, downloaded, taskSpeed, checkpoints)
-                }
-            }
-
-            _telemetry.value = EngineTelemetry(
-                aggregateSpeedBytesPerSec = globalSpeed,
-                activeTaskCount = activeHandles.size,
-                activeThreadCount = totalActiveThreads,
-                aggregateSpeedHistory = speedTracker.globalHistorySnapshot(),
-                taskMetrics = metricsMap
-            )
-        }
-
-        // Clean idle reset -> evict idle TCP pools immediately so modem drops to low-power RRC IDLE
-        speedTracker.resetGlobal()
-        _telemetry.value = EngineTelemetry()
-        syncForegroundService(0)
-        runCatching {
-            okHttpClient.connectionPool.evictAll()
-            turboRangeClient.connectionPool.evictAll()
-        }
-    }
+    // ───────────────────────── Probing & Stream Inspection ─────────────────────────
 
     suspend fun probeUrl(
-        url: String,
-        userAgent: String = currentSettings.defaultUserAgentPreset.value,
-        referer: String = "",
-        cookieHeader: String = "",
-        useCache: Boolean = true
+        rawUrl: String,
+        userAgent: String,
+        referer: String,
+        cookieHeader: String = ""
     ): Result<ProbeResult> = withContext(Dispatchers.IO) {
-        val cleanUrl = url.trim()
-        val cacheKey = "$cleanUrl|${cookieHeader.hashCode()}"
-        val now = System.currentTimeMillis()
-        if (useCache) {
-            probeCache[cacheKey]?.let { (ts, cached) ->
-                if (now - ts < PROBE_CACHE_TTL_MS) {
-                    return@withContext Result.success(cached)
-                }
-            }
-        }
-
-        if (CategoryClassifier.isLiveStreamProtocolUrl(cleanUrl)) {
-            val protoBadge = CategoryClassifier.protocolBadgeForUrl(cleanUrl)
-            val baseName = UrlParser.extractFileName(cleanUrl, null, "video/mp4")
-            val mp4Name = if (baseName.endsWith(".mp4", ignoreCase = true) || baseName.endsWith(".mkv", ignoreCase = true)) {
-                baseName
-            } else {
-                baseName.substringBeforeLast('.') + ".mp4"
-            }
-            val liveProbe = ProbeResult(
-                originalUrl = cleanUrl,
-                finalUrl = cleanUrl,
-                suggestedFileName = mp4Name,
-                contentLength = -1L,
-                supportsRanges = false,
-                mimeType = "video/mp4",
-                etag = "",
-                category = DownloadCategory.VIDEO,
-                isHtmlPage = false,
-                isHlsStream = false,
-                isDashStream = false,
-                isLiveProtocol = true,
-                fileTypeLabel = "$protoBadge Live Stream",
-                protocolLabel = "$protoBadge • FFmpeg Capture"
-            )
-            return@withContext Result.success(liveProbe)
-        }
-
         runCatching {
-            val headRequest = buildRequest(cleanUrl, userAgent, referer, cookieHeader).head().build()
-            var finalUrl = cleanUrl
-            var contentLength = -1L
-            var supportsRanges = false
-            var contentDisposition: String? = null
-            var contentType: String? = null
-            var etag = ""
-            var headSucceeded = false
-
-            runCatching {
-                okHttpClient.newCall(headRequest).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        headSucceeded = true
-                        finalUrl = resp.request.url.toString()
-                        contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                        supportsRanges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
-                        contentDisposition = resp.header("Content-Disposition")
-                        contentType = resp.header("Content-Type")
-                        etag = resp.header("ETag").orEmpty()
-                    }
-                }
+            val cleanUrl = rawUrl.trim()
+            val cacheKey = "$cleanUrl|$userAgent|$referer|${cookieHeader.hashCode()}"
+            val now = System.currentTimeMillis()
+            probeCache[cacheKey]?.takeIf { now - it.cachedAtMs <= PROBE_CACHE_TTL_MS }?.let {
+                return@runCatching it.result
             }
-
-            if (!headSucceeded || !supportsRanges || contentLength <= 0L) {
-                val rangeReq = buildRequest(finalUrl, userAgent, referer, cookieHeader)
-                    .get()
-                    .header("Range", "bytes=0-0")
-                    .build()
-                var rangeSucceeded = false
-                var hardHttpFailure: IllegalStateException? = null
-                runCatching {
-                    okHttpClient.newCall(rangeReq).execute().use { resp ->
-                        if (resp.isSuccessful || resp.code == 206) {
-                            rangeSucceeded = true
-                            finalUrl = resp.request.url.toString()
-                            if (contentDisposition.isNullOrBlank()) contentDisposition = resp.header("Content-Disposition")
-                            if (contentType.isNullOrBlank()) contentType = resp.header("Content-Type")
-                            if (etag.isBlank()) etag = resp.header("ETag").orEmpty()
-
-                            val contentRange = resp.header("Content-Range")
-                            if (resp.code == 206 && contentRange != null) {
-                                supportsRanges = true
-                                contentRange.substringAfter('/', "").trim().toLongOrNull()?.let { contentLength = it }
-                            } else if (contentLength <= 0L) {
-                                contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                            }
-                        } else if (!headSucceeded && resp.code in listOf(401, 403, 404, 410, 451)) {
-                            hardHttpFailure = IllegalStateException("HTTP ${resp.code} ${resp.message}")
-                        }
-                    }
-                }
-                hardHttpFailure?.let { throw it }
-
-                // Fallback header-only GET peek for servers that reject both HEAD and Range headers
-                if (!headSucceeded && !rangeSucceeded) {
-                    val peekReq = buildRequest(finalUrl, userAgent, referer, cookieHeader).get().build()
-                    val call = okHttpClient.newCall(peekReq)
-                    call.execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            finalUrl = resp.request.url.toString()
-                            if (contentDisposition.isNullOrBlank()) contentDisposition = resp.header("Content-Disposition")
-                            if (contentType.isNullOrBlank()) contentType = resp.header("Content-Type")
-                            if (etag.isBlank()) etag = resp.header("ETag").orEmpty()
-                            if (contentLength <= 0L) {
-                                contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                            }
-                            supportsRanges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
-                            call.cancel()
-                        } else {
-                            throw IllegalStateException("HTTP ${resp.code} ${resp.message}")
-                        }
-                    }
-                }
-            }
-
-            val cleanMime = contentType?.substringBefore(';')?.trim().orEmpty().ifBlank { "application/octet-stream" }
-            val isHls = CategoryClassifier.isHlsUrlOrMime(finalUrl, cleanMime)
-            val isDash = CategoryClassifier.isDashUrlOrMime(finalUrl, cleanMime)
-            val isHtml = (cleanMime.equals("text/html", ignoreCase = true) ||
-                cleanMime.equals("application/xhtml+xml", ignoreCase = true)) &&
-                contentDisposition.isNullOrBlank() && !isHls && !isDash
-
-            var suggestedName = UrlParser.extractFileName(finalUrl, contentDisposition, cleanMime)
-            if ((isHls || isDash) && !suggestedName.endsWith(".mp4", ignoreCase = true) && !suggestedName.endsWith(".ts", ignoreCase = true)) {
-                suggestedName = suggestedName.substringBeforeLast('.') + ".mp4"
-            }
-
-            val (headerVCodec, headerACodec) = MediaInspector.parseCodecsFromContentType(contentType)
-            var videoCodec = headerVCodec
-            var audioCodec = headerACodec
-            var resolutionLabel = ""
-            var durationSec = -1.0
-            var bitrateLabel = ""
-            var qualityBadge = ""
-            var containerFormat = suggestedName.substringAfterLast('.', "").uppercase()
-            var isHdr = false
-
-            if (!isHtml && !isHls && !isDash && MediaInspector.isProbeableMedia(suggestedName, cleanMime)) {
-                val mediaInfo = MediaInspector.inspectRemoteMedia(
-                    url = finalUrl,
-                    userAgent = userAgent,
-                    referer = referer,
-                    cookieHeader = cookieHeader,
-                    timeoutMs = 4_000L
-                )
-                if (mediaInfo.videoCodec.isNotBlank()) videoCodec = mediaInfo.videoCodec
-                if (mediaInfo.audioCodec.isNotBlank()) audioCodec = mediaInfo.audioCodec
-                if (mediaInfo.resolutionLabel.isNotBlank()) resolutionLabel = mediaInfo.resolutionLabel
-                if (mediaInfo.durationSeconds > 0.0) durationSec = mediaInfo.durationSeconds
-                if (mediaInfo.bitrateLabel.isNotBlank()) bitrateLabel = mediaInfo.bitrateLabel
-                if (mediaInfo.qualityBadge.isNotBlank()) qualityBadge = mediaInfo.qualityBadge
-                if (mediaInfo.containerFormat.isNotBlank()) containerFormat = mediaInfo.containerFormat
-                isHdr = mediaInfo.isHdr
-            }
-
-            if (bitrateLabel.isBlank() && contentLength > 0L && durationSec > 0.5) {
-                val estBps = ((contentLength.toDouble() * 8.0) / durationSec).toLong()
-                bitrateLabel = when {
-                    estBps >= 1_000_000L -> String.format(java.util.Locale.US, "%.1f Mbps", estBps / 1_000_000.0)
-                    estBps >= 1_000L -> "${estBps / 1_000L} kbps"
-                    else -> ""
-                }
-            }
-
-            val fileTypeLabel = when {
-                isDash -> "MPEG-DASH Manifest"
-                isHls -> "HLS Adaptive Stream"
-                isHtml -> "HTML Webpage / Article"
-                else -> CategoryClassifier.describeFileType(suggestedName, cleanMime)
-            }
-            val protocolLabel = when {
-                isDash -> "DASH • FFmpeg Mux"
-                isHls -> "HLS / LL-HLS • FFmpeg"
-                supportsRanges && contentLength > 0L -> "Multi-TCP Range"
-                else -> "HTTP Direct"
-            }
-
-            val result = ProbeResult(
-                originalUrl = cleanUrl,
-                finalUrl = finalUrl,
-                suggestedFileName = suggestedName,
-                contentLength = contentLength,
-                supportsRanges = supportsRanges && contentLength > 0L,
-                mimeType = cleanMime,
-                etag = etag,
-                category = CategoryClassifier.classify(suggestedName, cleanMime),
-                isHtmlPage = isHtml,
-                isHlsStream = isHls,
-                isDashStream = isDash,
-                isLiveProtocol = false,
-                fileTypeLabel = fileTypeLabel,
-                protocolLabel = protocolLabel,
-                videoCodec = videoCodec,
-                audioCodec = audioCodec,
-                resolutionLabel = resolutionLabel,
-                durationSeconds = durationSec,
-                bitrateLabel = bitrateLabel,
-                qualityBadge = qualityBadge,
-                containerFormat = containerFormat,
-                isHdr = isHdr
-            )
-            if (probeCache.size > 120) probeCache.clear()
-            probeCache[cacheKey] = now to result
+            val result = prober.probeUrl(cleanUrl, userAgent, referer, cookieHeader)
+            if (probeCache.size > 64) probeCache.clear()
+            probeCache[cacheKey] = CachedProbe(result, now)
             result
         }
     }
 
-    /**
-     * Inspects an HLS / LL-HLS (.m3u8), MPEG-DASH (.mpd), RTMP/RTSP/SRT/UDP live stream, or direct media URL
-     * and returns selectable video resolutions, codecs, audio tracks, duration, and estimated file sizes.
-     */
     suspend fun inspectStreamManifest(
         url: String,
-        userAgent: String = currentSettings.defaultUserAgentPreset.value,
+        userAgent: String,
         referer: String = "",
         cookieHeader: String = ""
     ): Result<StreamManifestInfo> = withContext(Dispatchers.IO) {
-        val cleanUrl = url.trim()
-        val ua = userAgent.ifBlank { currentSettings.defaultUserAgentPreset.value }
-
-        when {
-            CategoryClassifier.isLiveStreamProtocolUrl(cleanUrl) -> {
-                val lower = cleanUrl.lowercase()
+        runCatching {
+            val clean = url.trim()
+            if (CategoryClassifier.isLiveStreamProtocolUrl(clean)) {
+                val badge = CategoryClassifier.protocolBadgeForUrl(clean)
                 val proto = when {
-                    lower.startsWith("rtmp") -> StreamProtocol.RTMP
-                    lower.startsWith("rtsp") -> StreamProtocol.RTSP
+                    badge.startsWith("RTMP") -> StreamProtocol.RTMP
+                    badge.startsWith("RTSP") -> StreamProtocol.RTSP
                     else -> StreamProtocol.LIVE_STREAM
                 }
-                val badge = CategoryClassifier.protocolBadgeForUrl(cleanUrl)
-                val title = UrlParser.extractFileName(cleanUrl, null, "video/mp4").substringBeforeLast('.').ifBlank { "live_capture" }
-                Result.success(
+                val title = UrlParser.extractFileName(clean, null, "video/mp4")
+                    .substringBeforeLast('.')
+                    .ifBlank { "${badge.lowercase(Locale.US)}_recording" }
+                return@runCatching StreamManifestInfo(
+                    sourceUrl = clean,
+                    protocol = proto,
+                    suggestedTitle = title,
+                    videoVariants = listOf(
+                        StreamVideoVariant(
+                            id = "live_original",
+                            label = "$badge Original Stream",
+                            codecBadge = badge,
+                            mediaUrl = clean,
+                            mimeType = "video/mp4",
+                            hasEmbeddedAudio = true
+                        )
+                    ),
+                    isLive = true,
+                    fileTypeLabel = "$badge Live Stream",
+                    userAgent = userAgent,
+                    referer = referer,
+                    cookieHeader = cookieHeader
+                )
+            }
+
+            if (CategoryClassifier.isDashUrlOrMime(clean)) {
+                return@runCatching dashDownloader.inspectManifest(clean, userAgent, referer, cookieHeader).getOrThrow()
+            }
+            if (CategoryClassifier.isHlsUrlOrMime(clean)) {
+                return@runCatching hlsDownloader.inspectPlaylist(clean, userAgent, referer, cookieHeader).getOrThrow()
+            }
+
+            val probed = probeUrl(clean, userAgent, referer, cookieHeader).getOrThrow()
+            when {
+                probed.isDashStream -> dashDownloader.inspectManifest(probed.finalUrl, userAgent, referer, cookieHeader).getOrThrow()
+                probed.isHlsStream -> hlsDownloader.inspectPlaylist(probed.finalUrl, userAgent, referer, cookieHeader).getOrThrow()
+                else -> {
+                    val title = probed.suggestedFileName.substringBeforeLast('.').ifBlank { "media_video" }
+                    val label = listOfNotNull(
+                        probed.resolutionLabel.takeIf { it.isNotBlank() },
+                        probed.qualityBadge.takeIf { it.isNotBlank() && it != probed.resolutionLabel }
+                    ).joinToString(" ").ifBlank { probed.fileTypeLabel.ifBlank { "Original Direct Media" } }
+
                     StreamManifestInfo(
-                        sourceUrl = cleanUrl,
-                        protocol = proto,
+                        sourceUrl = probed.finalUrl,
+                        protocol = StreamProtocol.DIRECT,
                         suggestedTitle = title,
-                        isLive = true,
-                        fileTypeLabel = "$badge Live Stream",
+                        durationSeconds = probed.durationSeconds,
                         videoVariants = listOf(
                             StreamVideoVariant(
-                                id = "live_0",
-                                label = "Live Source Pass-Through",
-                                codecBadge = badge,
-                                estimatedBytes = -1L,
-                                mediaUrl = cleanUrl,
-                                mimeType = "video/mp4",
+                                id = "direct_0",
+                                label = label,
+                                codecBadge = probed.codecSummary.ifBlank { probed.containerFormat },
+                                estimatedBytes = probed.contentLength,
+                                mediaUrl = probed.finalUrl,
+                                mimeType = probed.mimeType,
                                 hasEmbeddedAudio = true
                             )
                         ),
-                        audioTracks = emptyList(),
-                        userAgent = ua,
+                        fileTypeLabel = probed.fileTypeLabel,
+                        userAgent = userAgent,
                         referer = referer,
                         cookieHeader = cookieHeader
                     )
-                )
-            }
-            CategoryClassifier.isDashUrlOrMime(cleanUrl) -> {
-                dashDownloader.inspectManifest(cleanUrl, ua, referer, cookieHeader)
-            }
-            CategoryClassifier.isHlsUrlOrMime(cleanUrl) -> {
-                hlsDownloader.inspectPlaylist(cleanUrl, ua, referer, cookieHeader)
-            }
-            else -> {
-                val probeRes = probeUrl(cleanUrl, ua, referer, cookieHeader)
-                probeRes.fold(
-                    onSuccess = { probe ->
-                        when {
-                            probe.isDashStream -> dashDownloader.inspectManifest(probe.finalUrl, ua, referer, cookieHeader)
-                            probe.isHlsStream -> hlsDownloader.inspectPlaylist(probe.finalUrl, ua, referer, cookieHeader)
-                            else -> {
-                                val title = probe.suggestedFileName.substringBeforeLast('.').ifBlank { "media_download" }
-                                val codecBadge = probe.codecSummary.ifBlank {
-                                    probe.suggestedFileName.substringAfterLast('.', "").uppercase().ifBlank { "MEDIA" }
-                                }
-                                val label = probe.resolutionLabel.ifBlank { "Original Source Quality" }
-                                Result.success(
-                                    StreamManifestInfo(
-                                        sourceUrl = probe.finalUrl,
-                                        protocol = StreamProtocol.DIRECT,
-                                        suggestedTitle = title,
-                                        durationSeconds = probe.durationSeconds,
-                                        fileTypeLabel = probe.fileTypeLabel,
-                                        videoVariants = listOf(
-                                            StreamVideoVariant(
-                                                id = "direct_0",
-                                                label = label,
-                                                codecBadge = codecBadge,
-                                                estimatedBytes = probe.contentLength,
-                                                mediaUrl = probe.finalUrl,
-                                                mimeType = probe.mimeType,
-                                                hasEmbeddedAudio = true
-                                            )
-                                        ),
-                                        audioTracks = emptyList(),
-                                        userAgent = ua,
-                                        referer = referer,
-                                        cookieHeader = cookieHeader
-                                    )
-                                )
-                            }
-                        }
-                    },
-                    onFailure = { Result.failure(it) }
-                )
-            }
-        }
-    }
-
-    /**
-     * Enqueues a quality/format-selected HLS, LL-HLS, DASH, Live Protocol, or direct media download task.
-     */
-    suspend fun enqueueStreamDownload(
-        manifest: StreamManifestInfo,
-        selection: StreamSelectionSpec,
-        fileName: String,
-        segmentCount: Int = currentSettings.defaultSegments
-    ): Long {
-        val ext = selection.outputContainer.lowercase().removePrefix(".").ifBlank {
-            if (selection.audioOnly) "m4a" else "mp4"
-        }
-        val baseStem = fileName.trim().ifBlank { manifest.suggestedTitle }
-            .replace(Regex("""\.(mp4|mkv|webm|ts|m4a|opus|mp3|aac|m3u8|mpd)$""", RegexOption.IGNORE_CASE), "")
-            .ifBlank { "stream_download" }
-        val normalizedName = UrlParser.sanitizeFileName("$baseStem.$ext")
-        val uniqueName = storage.resolveUniqueFileName(normalizedName)
-        val targetFile = storage.confinedTargetFile(uniqueName)
-
-        val mime = when (ext) {
-            "mkv" -> "video/x-matroska"
-            "webm" -> "video/webm"
-            "m4a", "aac" -> "audio/mp4"
-            "opus" -> "audio/ogg"
-            "mp3" -> "audio/mpeg"
-            else -> if (selection.audioOnly) "audio/mp4" else "video/mp4"
-        }
-
-        val configJson = json.encodeToString(selection)
-        val isHlsProto = manifest.protocol == StreamProtocol.HLS || manifest.protocol == StreamProtocol.LL_HLS
-        val entity = DownloadTaskEntity(
-            url = manifest.sourceUrl,
-            finalUrl = manifest.sourceUrl,
-            fileName = uniqueName,
-            category = if (selection.audioOnly) DownloadCategory.AUDIO else DownloadCategory.VIDEO,
-            status = DownloadStatus.QUEUED,
-            totalBytes = selection.estimatedTotalBytes,
-            downloadedBytes = 0L,
-            segmentCount = segmentCount.coerceIn(4, 32),
-            supportsRanges = manifest.protocol == StreamProtocol.DIRECT,
-            mimeType = mime,
-            savePath = targetFile.absolutePath,
-            userAgent = manifest.userAgent.ifBlank { currentSettings.defaultUserAgentPreset.value },
-            referer = manifest.referer,
-            cookieHeader = manifest.cookieHeader,
-            isHlsStream = isHlsProto,
-            isDashStream = manifest.protocol == StreamProtocol.DASH,
-            streamConfigJson = configJson
-        )
-
-        val id = dao.insertTask(entity)
-        scheduleQueuedTasks()
-        return id
-    }
-
-    /**
-     * Moves a queued or paused download to the very front of the queue so it starts immediately on the next slot.
-     */
-    suspend fun prioritizeTask(taskId: Long) {
-        val task = dao.getTaskById(taskId) ?: return
-        if (task.status == DownloadStatus.COMPLETED || task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.MUXING) {
-            return
-        }
-        val priorityTs = (System.currentTimeMillis() - 365L * 86_400_000L).coerceAtLeast(1L)
-        dao.prioritizeQueuedTask(taskId, priorityTs)
-        if (task.status != DownloadStatus.QUEUED) {
-            dao.updateTaskStatus(taskId, DownloadStatus.QUEUED, "")
-        }
-        scheduleQueuedTasks()
-    }
-
-    /**
-     * Extracts high-quality audio (M4A / FLAC Lossless / Opus / WAV) from any completed video via FFmpeg.
-     * Works seamlessly for both private and zero-duplication public MediaStore downloads.
-     */
-    suspend fun extractAudioFromTask(
-        taskId: Long,
-        format: String = "m4a"
-    ): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
-        runCatching {
-            val sourceTask = dao.getTaskById(taskId) ?: error("Download not found")
-            val cleanExt = format.lowercase().removePrefix(".")
-                .takeIf { it in setOf("m4a", "flac", "opus", "wav") } ?: "m4a"
-            val stem = sourceTask.fileName.substringBeforeLast('.').ifBlank { "audio_track" }
-            val uniqueName = storage.resolveUniqueFileName("${stem}_audio.$cleanExt")
-            val targetFile = storage.confinedTargetFile(uniqueName)
-
-            val outBytes = try {
-                storage.withReadableLocalFile(sourceTask.savePath, sourceTask.mediaStoreUri, sourceTask.fileName) { srcFile ->
-                    muxer.extractAudio(srcFile, targetFile, cleanExt)
                 }
-            } catch (t: Throwable) {
-                runCatching { targetFile.delete() }
-                throw t
-            }
-            val mime = when (cleanExt) {
-                "flac" -> "audio/flac"
-                "opus" -> "audio/ogg"
-                "wav" -> "audio/wav"
-                else -> "audio/mp4"
-            }
-            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
-                privateFile = targetFile,
-                displayName = uniqueName,
-                mimeType = mime,
-                exportToPublicDownloads = currentSettings.exportToPublicDownloads
-            )
-
-            val now = System.currentTimeMillis()
-            val entity = DownloadTaskEntity(
-                url = sourceTask.url,
-                finalUrl = sourceTask.finalUrl,
-                fileName = uniqueName,
-                category = DownloadCategory.AUDIO,
-                status = DownloadStatus.COMPLETED,
-                totalBytes = outBytes,
-                downloadedBytes = outBytes,
-                segmentCount = 1,
-                supportsRanges = false,
-                mimeType = mime,
-                savePath = finalSavePath,
-                mediaStoreUri = mediaUri,
-                createdAt = now,
-                completedAt = now
-            )
-            val id = dao.insertTask(entity)
-            VeloxDownloadService.notifyCompleted(context, id, uniqueName, outBytes)
-            entity.copy(id = id)
-        }
-    }
-
-    /**
-     * Losslessly remuxes a completed MKV / WebM / TS video into a fast-start MP4 container
-     * for instant universal playback in Android Gallery & every player.
-     */
-    suspend fun remuxTaskToMp4(taskId: Long): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
-        runCatching {
-            val sourceTask = dao.getTaskById(taskId) ?: error("Download not found")
-            val stem = sourceTask.fileName.substringBeforeLast('.').ifBlank { "remuxed_video" }
-            val uniqueName = storage.resolveUniqueFileName("${stem}.mp4")
-            val targetFile = storage.confinedTargetFile(uniqueName)
-
-            val outBytes = try {
-                storage.withReadableLocalFile(sourceTask.savePath, sourceTask.mediaStoreUri, sourceTask.fileName) { srcFile ->
-                    muxer.remuxToContainer(srcFile, targetFile, "mp4")
-                }
-            } catch (t: Throwable) {
-                runCatching { targetFile.delete() }
-                throw t
-            }
-            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
-                privateFile = targetFile,
-                displayName = uniqueName,
-                mimeType = "video/mp4",
-                exportToPublicDownloads = currentSettings.exportToPublicDownloads
-            )
-
-            val now = System.currentTimeMillis()
-            val entity = DownloadTaskEntity(
-                url = sourceTask.url,
-                finalUrl = sourceTask.finalUrl,
-                fileName = uniqueName,
-                category = DownloadCategory.VIDEO,
-                status = DownloadStatus.COMPLETED,
-                totalBytes = outBytes,
-                downloadedBytes = outBytes,
-                segmentCount = 1,
-                supportsRanges = false,
-                mimeType = "video/mp4",
-                savePath = finalSavePath,
-                mediaStoreUri = mediaUri,
-                createdAt = now,
-                completedAt = now
-            )
-            val id = dao.insertTask(entity)
-            VeloxDownloadService.notifyCompleted(context, id, uniqueName, outBytes)
-            entity.copy(id = id)
-        }
-    }
-
-    /**
-     * Losslessly strips the audio track from any completed video (-an -c:v copy -movflags +faststart).
-     */
-    suspend fun muteVideoTask(taskId: Long): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
-        runCatching {
-            val sourceTask = dao.getTaskById(taskId) ?: error("Download not found")
-            val stem = sourceTask.fileName.substringBeforeLast('.').ifBlank { "muted_video" }
-            val uniqueName = storage.resolveUniqueFileName("${stem}_muted.mp4")
-            val targetFile = storage.confinedTargetFile(uniqueName)
-
-            val outBytes = try {
-                storage.withReadableLocalFile(sourceTask.savePath, sourceTask.mediaStoreUri, sourceTask.fileName) { srcFile ->
-                    muxer.stripAudioFromVideo(srcFile, targetFile)
-                }
-            } catch (t: Throwable) {
-                runCatching { targetFile.delete() }
-                throw t
-            }
-            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
-                privateFile = targetFile,
-                displayName = uniqueName,
-                mimeType = "video/mp4",
-                exportToPublicDownloads = currentSettings.exportToPublicDownloads
-            )
-
-            val now = System.currentTimeMillis()
-            val entity = DownloadTaskEntity(
-                url = sourceTask.url,
-                finalUrl = sourceTask.finalUrl,
-                fileName = uniqueName,
-                category = DownloadCategory.VIDEO,
-                status = DownloadStatus.COMPLETED,
-                totalBytes = outBytes,
-                downloadedBytes = outBytes,
-                segmentCount = 1,
-                supportsRanges = false,
-                mimeType = "video/mp4",
-                savePath = finalSavePath,
-                mediaStoreUri = mediaUri,
-                createdAt = now,
-                completedAt = now
-            )
-            val id = dao.insertTask(entity)
-            VeloxDownloadService.notifyCompleted(context, id, uniqueName, outBytes)
-            entity.copy(id = id)
-        }
-    }
-
-    /**
-     * Losslessly trims any completed video or audio file into a new clip with zero private duplication.
-     */
-    suspend fun trimMediaTask(
-        taskId: Long,
-        startSeconds: Double,
-        endSeconds: Double
-    ): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
-        runCatching {
-            val sourceTask = dao.getTaskById(taskId) ?: error("Download not found")
-            val ext = sourceTask.fileName.substringAfterLast('.', "").lowercase()
-                .takeIf { it in setOf("mp4", "mkv", "webm", "mov", "m4a", "mp3", "opus", "flac", "wav") }
-                ?: if (sourceTask.category == DownloadCategory.AUDIO) "m4a" else "mp4"
-            val stem = sourceTask.fileName.substringBeforeLast('.').ifBlank { "media_clip" }
-            val uniqueName = storage.resolveUniqueFileName("${stem}_clip.$ext")
-            val targetFile = storage.confinedTargetFile(uniqueName)
-
-            val outBytes = try {
-                storage.withReadableLocalFile(sourceTask.savePath, sourceTask.mediaStoreUri, sourceTask.fileName) { srcFile ->
-                    muxer.trimMediaLossless(srcFile, targetFile, startSeconds, endSeconds)
-                }
-            } catch (t: Throwable) {
-                runCatching { targetFile.delete() }
-                throw t
-            }
-            val mime = storage.resolveCleanMimeType(uniqueName, sourceTask.mimeType)
-            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
-                privateFile = targetFile,
-                displayName = uniqueName,
-                mimeType = mime,
-                exportToPublicDownloads = currentSettings.exportToPublicDownloads
-            )
-
-            val now = System.currentTimeMillis()
-            val entity = DownloadTaskEntity(
-                url = sourceTask.url,
-                finalUrl = sourceTask.finalUrl,
-                fileName = uniqueName,
-                category = sourceTask.category,
-                status = DownloadStatus.COMPLETED,
-                totalBytes = outBytes,
-                downloadedBytes = outBytes,
-                segmentCount = 1,
-                supportsRanges = false,
-                mimeType = mime,
-                savePath = finalSavePath,
-                mediaStoreUri = mediaUri,
-                createdAt = now,
-                completedAt = now
-            )
-            val id = dao.insertTask(entity)
-            VeloxDownloadService.notifyCompleted(context, id, uniqueName, outBytes)
-            entity.copy(id = id)
-        }
-    }
-
-    /**
-     * Converts a clip (up to 15s) of any completed video into a smooth palette-optimized animated GIF.
-     */
-    suspend fun exportGifFromTask(
-        taskId: Long,
-        startSeconds: Double,
-        durationSeconds: Double
-    ): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
-        runCatching {
-            val sourceTask = dao.getTaskById(taskId) ?: error("Download not found")
-            val stem = sourceTask.fileName.substringBeforeLast('.').ifBlank { "animated_clip" }
-            val uniqueName = storage.resolveUniqueFileName("${stem}.gif")
-            val targetFile = storage.confinedTargetFile(uniqueName)
-
-            val outBytes = try {
-                storage.withReadableLocalFile(sourceTask.savePath, sourceTask.mediaStoreUri, sourceTask.fileName) { srcFile ->
-                    muxer.exportAnimatedGif(srcFile, targetFile, startSeconds, durationSeconds)
-                }
-            } catch (t: Throwable) {
-                runCatching { targetFile.delete() }
-                throw t
-            }
-            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
-                privateFile = targetFile,
-                displayName = uniqueName,
-                mimeType = "image/gif",
-                exportToPublicDownloads = currentSettings.exportToPublicDownloads
-            )
-
-            val now = System.currentTimeMillis()
-            val entity = DownloadTaskEntity(
-                url = sourceTask.url,
-                finalUrl = sourceTask.finalUrl,
-                fileName = uniqueName,
-                category = DownloadCategory.IMAGE,
-                status = DownloadStatus.COMPLETED,
-                totalBytes = outBytes,
-                downloadedBytes = outBytes,
-                segmentCount = 1,
-                supportsRanges = false,
-                mimeType = "image/gif",
-                savePath = finalSavePath,
-                mediaStoreUri = mediaUri,
-                createdAt = now,
-                completedAt = now
-            )
-            val id = dao.insertTask(entity)
-            VeloxDownloadService.notifyCompleted(context, id, uniqueName, outBytes)
-            entity.copy(id = id)
-        }
-    }
-
-    suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = withContext(Dispatchers.IO) {
-        val task = dao.getTaskById(taskId) ?: return@withContext ArchiveSummary()
-        runCatching {
-            storage.withReadableLocalFile(task.savePath, task.mediaStoreUri, task.fileName) { file ->
-                ArchiveEngine.inspectArchive(file, task.fileName)
-            }
-        }.getOrDefault(ArchiveSummary())
-    }
-
-    suspend fun extractArchiveTask(taskId: Long): Result<ArchiveExtractResult> = withContext(Dispatchers.IO) {
-        runCatching {
-            val task = dao.getTaskById(taskId) ?: error("Archive download not found")
-            storage.withReadableLocalFile(task.savePath, task.mediaStoreUri, task.fileName) { file ->
-                ArchiveEngine.extractArchive(
-                    archiveFile = file,
-                    displayName = task.fileName,
-                    storage = storage,
-                    exportToPublicDownloads = currentSettings.exportToPublicDownloads
-                )
             }
         }
     }
 
-    /**
-     * Signals an active live protocol recording (RTMP/RTSP/SRT/Live) to finish gracefully
-     * and finalize its captured bytes into a playable completed video file.
-     */
-    fun stopAndSaveLiveTask(taskId: Long): Boolean {
-        val handle = activeHandles[taskId] ?: return false
-        handle.stopAndSaveRequested.set(true)
-        return true
-    }
+    // ───────────────────────── Article Extraction & Export ─────────────────────────
 
-    /**
-     * Fetches an HTML webpage safely (max 6 MB, HTTP/HTTPS only) and runs the specialized
-     * ArticleExtractor to isolate strictly the main article content.
-     */
     suspend fun extractArticleFromUrl(
         url: String,
-        userAgent: String = currentSettings.defaultUserAgentPreset.value,
+        userAgent: String,
         referer: String = "",
         cookieHeader: String = ""
     ): Result<ExtractedArticle> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanUrl = url.trim()
-            require(ArticleExtractor.isSafeHttpUrl(cleanUrl)) { "Only HTTP and HTTPS webpage links are supported" }
+            require(ArticleExtractor.isSafeHttpUrl(cleanUrl)) { "Enter a valid HTTP or HTTPS webpage URL" }
             val req = Request.Builder()
                 .url(cleanUrl)
-                .header("User-Agent", userAgent.ifBlank { currentSettings.defaultUserAgentPreset.value })
+                .get()
+                .header("User-Agent", userAgent)
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                .header("Accept-Language", "en-US,en;q=0.9")
                 .apply {
                     if (referer.isNotBlank()) header("Referer", referer)
                     if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
                 }
                 .build()
 
-            val (finalUrl, html) = okHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code} while loading article")
-                val body = resp.body ?: error("Empty response from webpage")
-                val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+            val html = okHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("Could not load article (HTTP ${resp.code})")
+                val body = resp.body ?: error("Empty webpage body")
                 val bytes = body.byteStream().use { it.readNBytes(MAX_HTML_FETCH_BYTES) }
-                resp.request.url.toString() to String(bytes, charset)
+                String(bytes, Charsets.UTF_8)
             }
-            val extracted = ArticleExtractor.extract(html, finalUrl)
-            if (extracted.wordCount < 15 && extracted.blocks.isEmpty()) {
-                error("Could not find readable article text on this page — try opening it in Browser")
-            }
-            extracted
+            ArticleExtractor.extract(html, cleanUrl)
         }
     }
 
-    /**
-     * Runs the specialized ArticleExtractor on raw HTML already captured from the Browser WebView
-     * or imported from a local .html/.htm file.
-     */
     suspend fun extractArticleFromHtml(
         html: String,
         sourceUrl: String
     ): Result<ExtractedArticle> = withContext(Dispatchers.IO) {
-        runCatching {
-            require(html.isNotBlank()) { "HTML content is empty" }
-            val extracted = ArticleExtractor.extract(html.take(MAX_HTML_FETCH_BYTES), sourceUrl)
-            if (extracted.wordCount < 10 && extracted.blocks.isEmpty()) {
-                error("No readable article section detected on this page")
-            }
-            extracted
-        }
+        runCatching { ArticleExtractor.extract(html, sourceUrl) }
     }
 
-    /**
-     * Converts an isolated ExtractedArticle into a clean PDF, Reader HTML, Markdown, or Plain Text file,
-     * exports to Downloads/DownloaderX via MediaStore, and records it in the Downloads library.
-     */
     suspend fun exportArticle(
         article: ExtractedArticle,
         options: ArticleExportOptions
     ): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
         runCatching {
-            val baseStem = options.fileName.trim().ifBlank { article.title }
-                .removeSuffix(".pdf")
-                .removeSuffix(".html")
-                .removeSuffix(".htm")
-                .removeSuffix(".md")
-                .removeSuffix(".txt")
-            val desiredName = UrlParser.sanitizeFileName("${baseStem.take(120)}.${options.format.extension}")
+            val settings = preferences.settingsFlow.first()
+            val cleanBase = UrlParser.sanitizeFileName(
+                options.fileName.trim().substringBeforeLast('.').ifBlank { article.title.ifBlank { "article" } }
+            )
+            val desiredName = "$cleanBase.${options.format.extension}"
             val uniqueName = storage.resolveUniqueFileName(desiredName)
             val targetFile = storage.confinedTargetFile(uniqueName)
 
-            val finalBytes = when (options.format) {
-                ArticleExportFormat.PDF -> {
-                    articlePdfRenderer.renderToPdf(
-                        article = article,
-                        options = options,
-                        outputFile = targetFile,
-                        userAgent = currentSettings.defaultUserAgentPreset.value
-                    )
-                }
+            val writtenBytes = when (options.format) {
+                ArticleExportFormat.PDF -> pdfRenderer.renderToPdf(
+                    article = article,
+                    options = options,
+                    outputFile = targetFile,
+                    userAgent = settings.defaultUserAgentPreset.value
+                )
                 ArticleExportFormat.READER_HTML -> {
                     val content = ArticleExtractor.toCleanReaderHtml(article, options.pdfTheme, options.includeImages)
                     targetFile.writeText(content, Charsets.UTF_8)
@@ -1188,88 +407,159 @@ class VeloxDownloadEngine(
                 }
             }
 
-            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
+            val (finalPath, mediaUri) = storage.finalizeCompletedFile(
                 privateFile = targetFile,
                 displayName = uniqueName,
                 mimeType = options.format.mimeType,
-                exportToPublicDownloads = currentSettings.exportToPublicDownloads
+                exportToPublicDownloads = settings.exportToPublicDownloads
             )
 
-            val now = System.currentTimeMillis()
             val entity = DownloadTaskEntity(
-                url = article.sourceUrl.ifBlank { "article://local" },
-                finalUrl = article.sourceUrl.ifBlank { "article://local" },
+                url = article.sourceUrl.ifBlank { "local://article/$uniqueName" },
+                finalUrl = article.sourceUrl.ifBlank { "local://article/$uniqueName" },
                 fileName = uniqueName,
                 category = DownloadCategory.DOCUMENT,
                 status = DownloadStatus.COMPLETED,
-                totalBytes = finalBytes,
-                downloadedBytes = finalBytes,
+                totalBytes = writtenBytes,
+                downloadedBytes = writtenBytes,
                 segmentCount = 1,
-                supportsRanges = false,
                 mimeType = options.format.mimeType,
-                savePath = finalSavePath,
+                savePath = finalPath,
                 mediaStoreUri = mediaUri,
-                createdAt = now,
-                completedAt = now
+                completedAt = System.currentTimeMillis()
             )
-            val id = dao.insertTask(entity)
-            VeloxDownloadService.notifyCompleted(context, id, uniqueName, finalBytes)
-            entity.copy(id = id)
+            entity.copy(id = dao.insertTask(entity))
         }
+    }
+
+    // ───────────────────────── Enqueue & Blob Import ─────────────────────────
+
+    suspend fun enqueueStreamDownload(
+        manifest: StreamManifestInfo,
+        selection: StreamSelectionSpec,
+        fileName: String,
+        segmentCount: Int
+    ): Long = withContext(Dispatchers.IO) {
+        val ext = selection.outputContainer.lowercase(Locale.US).removePrefix(".")
+            .ifBlank { if (selection.audioOnly) "m4a" else "mp4" }
+        val base = UrlParser.sanitizeFileName(fileName.trim().substringBeforeLast('.').ifBlank { manifest.suggestedTitle })
+        val resolvedName = storage.resolveUniqueFileName("$base.$ext")
+        val targetFile = storage.confinedTargetFile(resolvedName)
+        val isHls = manifest.protocol == StreamProtocol.HLS || manifest.protocol == StreamProtocol.LL_HLS
+        val isDash = manifest.protocol == StreamProtocol.DASH
+        val mime = storage.resolveCleanMimeType(resolvedName, if (selection.audioOnly) "audio/$ext" else "video/$ext")
+        val category = if (selection.audioOnly) DownloadCategory.AUDIO else DownloadCategory.VIDEO
+
+        val taskId = dao.insertTask(
+            DownloadTaskEntity(
+                url = manifest.sourceUrl,
+                finalUrl = manifest.sourceUrl,
+                fileName = resolvedName,
+                category = category,
+                status = DownloadStatus.QUEUED,
+                totalBytes = selection.estimatedTotalBytes,
+                downloadedBytes = 0L,
+                segmentCount = segmentCount.coerceIn(1, 32),
+                supportsRanges = manifest.protocol == StreamProtocol.DIRECT,
+                mimeType = mime,
+                savePath = targetFile.absolutePath,
+                userAgent = manifest.userAgent.ifBlank { currentSettings.defaultUserAgentPreset.value },
+                referer = manifest.referer,
+                cookieHeader = manifest.cookieHeader,
+                isHlsStream = isHls,
+                isDashStream = isDash,
+                streamConfigJson = json.encodeToString(selection),
+                createdAt = System.currentTimeMillis()
+            )
+        )
+        scheduleQueuedTasks()
+        taskId
     }
 
     suspend fun enqueueDownload(
         url: String,
-        explicitFileName: String = "",
-        segmentCount: Int = currentSettings.defaultSegments,
-        userAgent: String = currentSettings.defaultUserAgentPreset.value,
-        referer: String = "",
+        explicitFileName: String,
+        segmentCount: Int,
+        userAgent: String,
+        referer: String,
         cookieHeader: String = "",
         expectedChecksum: String = "",
         preProbed: ProbeResult? = null
-    ): Long {
-        val isLiveProto = preProbed?.isLiveProtocol ?: CategoryClassifier.isLiveStreamProtocolUrl(url)
-        val isHls = preProbed?.isHlsStream ?: CategoryClassifier.isHlsUrlOrMime(url, preProbed?.mimeType)
-        val isDash = preProbed?.isDashStream ?: CategoryClassifier.isDashUrlOrMime(url, preProbed?.mimeType)
-        val rawName = explicitFileName.trim().ifBlank {
-            preProbed?.suggestedFileName ?: UrlParser.extractFileName(url, null, preProbed?.mimeType)
-        }
-        val normalizedName = if ((isHls || isDash || isLiveProto) && !rawName.endsWith(".mp4", ignoreCase = true) &&
-            !rawName.endsWith(".ts", ignoreCase = true) && !rawName.endsWith(".mkv", ignoreCase = true) &&
-            !rawName.endsWith(".webm", ignoreCase = true)
-        ) {
-            UrlParser.sanitizeFileName(rawName.substringBeforeLast('.') + ".mp4")
-        } else {
-            UrlParser.sanitizeFileName(rawName)
-        }
-
-        val uniqueName = storage.resolveUniqueFileName(normalizedName)
-        val targetFile = storage.confinedTargetFile(uniqueName)
-
-        val entity = DownloadTaskEntity(
-            url = url.trim(),
-            finalUrl = preProbed?.finalUrl ?: url.trim(),
-            fileName = uniqueName,
-            category = preProbed?.category ?: CategoryClassifier.classify(uniqueName, preProbed?.mimeType),
-            status = DownloadStatus.QUEUED,
-            totalBytes = preProbed?.contentLength ?: -1L,
-            downloadedBytes = 0L,
-            segmentCount = segmentCount.coerceIn(1, 32),
-            supportsRanges = preProbed?.supportsRanges ?: false,
-            etag = preProbed?.etag.orEmpty(),
-            mimeType = preProbed?.mimeType ?: if (isLiveProto) "video/mp4" else "application/octet-stream",
-            savePath = targetFile.absolutePath,
-            userAgent = userAgent.ifBlank { currentSettings.defaultUserAgentPreset.value },
-            referer = referer.trim(),
-            cookieHeader = cookieHeader.trim(),
-            isHlsStream = isHls,
-            isDashStream = isDash,
-            expectedChecksum = expectedChecksum.trim().lowercase()
+    ): Long = withContext(Dispatchers.IO) {
+        val id = insertSingleDownload(
+            BatchEnqueueItem(
+                url = url,
+                explicitFileName = explicitFileName,
+                segmentCount = segmentCount,
+                userAgent = userAgent,
+                referer = referer,
+                cookieHeader = cookieHeader,
+                expectedChecksum = expectedChecksum,
+                preProbed = preProbed
+            )
         )
-
-        val id = dao.insertTask(entity)
         scheduleQueuedTasks()
-        return id
+        id
+    }
+
+    suspend fun enqueueBatchDownloads(items: List<BatchEnqueueItem>): List<Long> = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext emptyList()
+        val ids = items.map { insertSingleDownload(it) }
+        scheduleQueuedTasks()
+        ids
+    }
+
+    private suspend fun insertSingleDownload(item: BatchEnqueueItem): Long {
+        val cleanUrl = item.url.trim()
+        val probed = item.preProbed
+        val isHls = probed?.isHlsStream ?: CategoryClassifier.isHlsUrlOrMime(cleanUrl)
+        val isDash = !isHls && (probed?.isDashStream ?: CategoryClassifier.isDashUrlOrMime(cleanUrl))
+        val isLive = probed?.isLiveProtocol ?: CategoryClassifier.isLiveStreamProtocolUrl(cleanUrl)
+
+        val rawFileName = when {
+            item.explicitFileName.isNotBlank() -> UrlParser.sanitizeFileName(item.explicitFileName)
+            probed != null && probed.suggestedFileName.isNotBlank() -> UrlParser.sanitizeFileName(probed.suggestedFileName)
+            else -> UrlParser.extractFileName(cleanUrl)
+        }.let { name ->
+            if ((isHls || isDash || isLive) && !name.substringAfterLast('.', "").lowercase(Locale.US)
+                    .let { it in setOf("mp4", "mkv", "webm", "ts", "m4a") }
+            ) {
+                "${name.substringBeforeLast('.')}.mp4"
+            } else name
+        }
+
+        val uniqueName = storage.resolveUniqueFileName(rawFileName)
+        val targetFile = storage.confinedTargetFile(uniqueName)
+        val mime = storage.resolveCleanMimeType(uniqueName, probed?.mimeType)
+        val category = when {
+            isHls || isDash || isLive -> DownloadCategory.VIDEO
+            probed != null -> probed.category
+            else -> CategoryClassifier.classify(uniqueName, mime)
+        }
+
+        return dao.insertTask(
+            DownloadTaskEntity(
+                url = cleanUrl,
+                finalUrl = probed?.finalUrl?.ifBlank { cleanUrl } ?: cleanUrl,
+                fileName = uniqueName,
+                category = category,
+                status = DownloadStatus.QUEUED,
+                totalBytes = probed?.contentLength ?: -1L,
+                downloadedBytes = 0L,
+                segmentCount = item.segmentCount.coerceIn(1, 32),
+                supportsRanges = probed?.supportsRanges ?: false,
+                etag = probed?.etag.orEmpty(),
+                mimeType = mime,
+                savePath = targetFile.absolutePath,
+                userAgent = item.userAgent.ifBlank { currentSettings.defaultUserAgentPreset.value },
+                referer = item.referer,
+                cookieHeader = item.cookieHeader,
+                isHlsStream = isHls,
+                isDashStream = isDash,
+                expectedChecksum = item.expectedChecksum.trim(),
+                createdAt = System.currentTimeMillis()
+            )
+        )
     }
 
     suspend fun importBlobBytes(
@@ -1279,44 +569,34 @@ class VeloxDownloadEngine(
         bytes: ByteArray
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
-            val safeName = storage.resolveUniqueFileName(UrlParser.sanitizeFileName(fileName))
-            val targetFile = storage.confinedTargetFile(safeName)
+            require(bytes.isNotEmpty()) { "Captured file is empty" }
+            val settings = preferences.settingsFlow.first()
+            val cleanName = storage.resolveUniqueFileName(UrlParser.sanitizeFileName(fileName))
+            val targetFile = storage.confinedTargetFile(cleanName)
             targetFile.writeBytes(bytes)
-            val cleanMime = storage.resolveCleanMimeType(safeName, mimeType)
-            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
-                privateFile = targetFile,
-                displayName = safeName,
-                mimeType = cleanMime,
-                exportToPublicDownloads = currentSettings.exportToPublicDownloads
+            val resolvedMime = storage.resolveCleanMimeType(cleanName, mimeType)
+            val (finalPath, mediaUri) = storage.finalizeCompletedFile(
+                targetFile, cleanName, resolvedMime, settings.exportToPublicDownloads
             )
-            val now = System.currentTimeMillis()
-            val id = dao.insertTask(
+            dao.insertTask(
                 DownloadTaskEntity(
-                    url = sourceUrl,
-                    finalUrl = sourceUrl,
-                    fileName = safeName,
-                    category = CategoryClassifier.classify(safeName, cleanMime),
+                    url = sourceUrl.ifBlank { "blob://$cleanName" },
+                    finalUrl = sourceUrl.ifBlank { "blob://$cleanName" },
+                    fileName = cleanName,
+                    category = CategoryClassifier.classify(cleanName, resolvedMime),
                     status = DownloadStatus.COMPLETED,
                     totalBytes = bytes.size.toLong(),
                     downloadedBytes = bytes.size.toLong(),
                     segmentCount = 1,
-                    supportsRanges = false,
-                    mimeType = cleanMime,
-                    savePath = finalSavePath,
+                    mimeType = resolvedMime,
+                    savePath = finalPath,
                     mediaStoreUri = mediaUri,
-                    createdAt = now,
-                    completedAt = now
+                    completedAt = System.currentTimeMillis()
                 )
             )
-            VeloxDownloadService.notifyCompleted(context, id, safeName, bytes.size.toLong())
-            id
         }
     }
 
-    /**
-     * Imports a chunked Blob / MediaRecorder capture staged in a temporary cache file (up to 128 MB)
-     * without holding the payload in RAM or duplicating it inside App Data.
-     */
     suspend fun importBlobFile(
         fileName: String,
         mimeType: String,
@@ -1324,93 +604,374 @@ class VeloxDownloadEngine(
         tempFile: File
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
-            require(tempFile.exists() && tempFile.length() > 0L) { "Captured file is empty" }
-            val safeName = storage.resolveUniqueFileName(UrlParser.sanitizeFileName(fileName))
-            val targetFile = storage.confinedTargetFile(safeName)
+            require(tempFile.exists() && tempFile.length() > 0L) { "Captured stream file is empty" }
+            val settings = preferences.settingsFlow.first()
+            val cleanName = storage.resolveUniqueFileName(UrlParser.sanitizeFileName(fileName))
+            val targetFile = storage.confinedTargetFile(cleanName)
+            val size = tempFile.length()
             if (!tempFile.renameTo(targetFile)) {
                 tempFile.copyTo(targetFile, overwrite = true)
                 tempFile.delete()
             }
-            val finalBytes = targetFile.length()
-            val cleanMime = storage.resolveCleanMimeType(safeName, mimeType)
-            val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
-                privateFile = targetFile,
-                displayName = safeName,
-                mimeType = cleanMime,
-                exportToPublicDownloads = currentSettings.exportToPublicDownloads
+            val resolvedMime = storage.resolveCleanMimeType(cleanName, mimeType)
+            val (finalPath, mediaUri) = storage.finalizeCompletedFile(
+                targetFile, cleanName, resolvedMime, settings.exportToPublicDownloads
             )
-            val now = System.currentTimeMillis()
-            val id = dao.insertTask(
+            dao.insertTask(
                 DownloadTaskEntity(
-                    url = sourceUrl,
-                    finalUrl = sourceUrl,
-                    fileName = safeName,
-                    category = CategoryClassifier.classify(safeName, cleanMime),
+                    url = sourceUrl.ifBlank { "blob://$cleanName" },
+                    finalUrl = sourceUrl.ifBlank { "blob://$cleanName" },
+                    fileName = cleanName,
+                    category = CategoryClassifier.classify(cleanName, resolvedMime),
                     status = DownloadStatus.COMPLETED,
-                    totalBytes = finalBytes,
-                    downloadedBytes = finalBytes,
+                    totalBytes = size,
+                    downloadedBytes = size,
                     segmentCount = 1,
-                    supportsRanges = false,
-                    mimeType = cleanMime,
-                    savePath = finalSavePath,
+                    mimeType = resolvedMime,
+                    savePath = finalPath,
                     mediaStoreUri = mediaUri,
-                    createdAt = now,
-                    completedAt = now
+                    completedAt = System.currentTimeMillis()
                 )
             )
-            VeloxDownloadService.notifyCompleted(context, id, safeName, finalBytes)
-            id
-        }.also {
-            if (tempFile.exists()) runCatching { tempFile.delete() }
+        }.onFailure {
+            runCatching { tempFile.delete() }
         }
     }
 
-    suspend fun inspectLocalMedia(taskId: Long): MediaCodecDetails = withContext(Dispatchers.IO) {
-        val task = dao.getTaskById(taskId) ?: return@withContext MediaCodecDetails()
-        if (task.savePath.isNotBlank()) {
-            val file = File(task.savePath)
-            if (file.exists() && storage.isInsideDownloadsDir(file)) {
-                return@withContext MediaInspector.inspectLocalFile(file)
+    // ───────────────────────── Queue Scheduler & Task Execution ─────────────────────────
+
+    private suspend fun scheduleQueuedTasks() {
+        schedulerMutex.withLock {
+            val settings = currentSettings
+            val maxConcurrent = settings.maxConcurrentTasks.coerceIn(1, 5)
+            val queued = dao.getTasksByStatus(DownloadStatus.QUEUED)
+            if (queued.isEmpty()) return
+
+            for (task in queued) {
+                if (activeJobs.size >= maxConcurrent) break
+                if (activeJobs.containsKey(task.id)) continue
+                launchTaskWorker(task)
             }
         }
-        if (task.mediaStoreUri.isNotBlank()) {
-            return@withContext MediaInspector.inspectContentUri(context, task.mediaStoreUri)
-        }
-        MediaCodecDetails()
     }
 
-    suspend fun pauseTask(taskId: Long) {
-        val currentStatus = dao.getTaskById(taskId)?.status
-        val handle = activeHandles.remove(taskId)
-        handle?.abortNow()
-        if (currentStatus == DownloadStatus.MUXING) muxer.cancelTask(taskId)
-        speedTracker.clearTask(taskId)
-        dao.updateTaskStatus(taskId, DownloadStatus.PAUSED, "")
-        scheduleQueuedTasks()
+    private fun launchTaskWorker(initialTask: DownloadTaskEntity) {
+        val taskId = initialTask.id
+        val job = engineScope.launch(start = CoroutineStart.LAZY) {
+            val runtime = ActiveTaskRuntime(
+                taskId = taskId,
+                fileName = initialTask.fileName,
+                totalBytes = AtomicLong(initialTask.totalBytes),
+                downloadedBytes = AtomicLong(initialTask.downloadedBytes)
+            )
+            activeStates[taskId] = runtime
+            activeCalls[taskId] = ConcurrentHashMap.newKeySet()
+            ensureTelemetryLoopRunning()
+            syncForegroundService(activeStates.size)
+
+            try {
+                executeTask(initialTask, runtime)
+            } catch (_: CancellationException) {
+                // Status already set by pause/delete/wifi handler
+            } catch (t: Throwable) {
+                val msg = t.message?.take(220) ?: "Download failed"
+                dao.updateTaskStatus(taskId, DownloadStatus.FAILED, msg)
+            } finally {
+                cancelAllCallsForTask(taskId)
+                liveStopSignals.remove(taskId)
+                activeStates.remove(taskId)
+                activeJobs.remove(taskId)
+                speedTracker.clearTask(taskId)
+                syncForegroundService(activeStates.size)
+                // Always refill the queue even when this coroutine was cancelled by Pause or Delete!
+                withContext(NonCancellable) {
+                    scheduleQueuedTasks()
+                }
+            }
+        }
+
+        if (activeJobs.putIfAbsent(taskId, job) == null) {
+            job.start()
+        } else {
+            job.cancel()
+        }
     }
 
-    suspend fun resumeTask(taskId: Long) {
-        val task = dao.getTaskById(taskId) ?: return
-        if (task.status == DownloadStatus.COMPLETED) return
-        if (currentSettings.wifiOnly && !isOnUnmeteredWifi()) {
-            dao.updateTaskStatus(taskId, DownloadStatus.PAUSED, WIFI_WAIT_REASON)
+    private suspend fun executeTask(initialTask: DownloadTaskEntity, runtime: ActiveTaskRuntime) {
+        var task = dao.getTaskById(initialTask.id) ?: return
+        val settings = currentSettings
+
+        if (settings.wifiOnly && !isOnUnmeteredOrWifi()) {
+            dao.updateTaskStatus(task.id, DownloadStatus.PAUSED, WIFI_WAIT_REASON)
             return
         }
-        if (currentSettings.pauseOnLowBattery && isBatteryCriticallyLow()) {
-            dao.updateTaskStatus(taskId, DownloadStatus.PAUSED, LOW_BATTERY_REASON)
+        if (settings.pauseOnLowBattery && isBatteryCriticallyLow()) {
+            dao.updateTaskStatus(task.id, DownloadStatus.PAUSED, LOW_BATTERY_REASON)
             return
         }
+
+        val selection = task.streamConfigJson.takeIf { it.isNotBlank() }?.let {
+            runCatching { json.decodeFromString<StreamSelectionSpec>(it) }.getOrNull()
+        }
+
+        // Probe fresh tasks that lack metadata (not yet probed or live/stream)
+        val isLiveProtocol = CategoryClassifier.isLiveStreamProtocolUrl(task.finalUrl.ifBlank { task.url })
+        if (!isLiveProtocol && !task.isHlsStream && !task.isDashStream && task.downloadedBytes == 0L && task.totalBytes <= 0L) {
+            dao.updateTaskStatus(task.id, DownloadStatus.PROBING, "")
+            val probed = probeUrl(
+                rawUrl = task.finalUrl.ifBlank { task.url },
+                userAgent = task.userAgent,
+                referer = task.referer,
+                cookieHeader = task.cookieHeader
+            ).getOrNull()
+
+            if (probed != null) {
+                if (probed.isHtmlPage) {
+                    _webpageCaptureRequests.tryEmit(probed.finalUrl)
+                    dao.updateTaskStatus(task.id, DownloadStatus.FAILED, "Webpage detected — opened in Browser to capture file")
+                    return
+                }
+                val newName = if (task.fileName.endsWith(".bin") || task.fileName.startsWith("download_")) {
+                    storage.resolveUniqueFileName(probed.suggestedFileName)
+                } else task.fileName
+                val newPath = storage.confinedTargetFile(newName).absolutePath
+                task = task.copy(
+                    finalUrl = probed.finalUrl,
+                    fileName = newName,
+                    totalBytes = probed.contentLength,
+                    supportsRanges = probed.supportsRanges,
+                    etag = probed.etag,
+                    mimeType = storage.resolveCleanMimeType(newName, probed.mimeType),
+                    category = probed.category,
+                    savePath = newPath,
+                    isHlsStream = probed.isHlsStream,
+                    isDashStream = probed.isDashStream
+                )
+                dao.updateTask(task)
+                runtime.fileName = task.fileName
+                runtime.totalBytes.set(task.totalBytes)
+            }
+        }
+
+        if (task.totalBytes > 0L && !storage.hasSufficientSpace(task.totalBytes - task.downloadedBytes)) {
+            dao.updateTaskStatus(task.id, DownloadStatus.FAILED, "Not enough free device storage for this file")
+            return
+        }
+
+        val targetFile = if (task.savePath.isNotBlank()) File(task.savePath) else storage.confinedTargetFile(task.fileName)
+        targetFile.parentFile?.mkdirs()
+        val partFile = storage.partFileFor(targetFile.absolutePath)
+
+        dao.updateTaskStatus(task.id, DownloadStatus.DOWNLOADING, "")
+        val effectiveWorkers = effectiveWorkerCap(
+            if (settings.turboModeEnabled) task.segmentCount.coerceIn(1, 32)
+            else task.segmentCount.coerceIn(1, 8)
+        )
+        val bufferBytes = settings.bufferSizeKb.coerceIn(64, 1024) * 1024
+
+        val finalBytes: Long = when {
+            isLiveProtocol || selection?.protocol in setOf(StreamProtocol.RTMP, StreamProtocol.RTSP, StreamProtocol.LIVE_STREAM) -> {
+                val stopSignal = AtomicBoolean(false)
+                liveStopSignals[task.id] = stopSignal
+                runtime.activeThreads.set(1)
+                liveRecorder.recordStream(
+                    streamUrl = task.finalUrl.ifBlank { task.url },
+                    outputFile = partFile,
+                    outputContainer = selection?.outputContainer ?: targetFile.extension.ifBlank { "mp4" },
+                    audioOnly = selection?.audioOnly == true,
+                    userAgent = task.userAgent,
+                    referer = task.referer,
+                    cookieHeader = task.cookieHeader,
+                    stopAndSaveRequested = stopSignal,
+                    onBytesDelta = { delta -> speedTracker.recordBytes(task.id, delta) },
+                    onProgressBytes = { bytes -> runtime.downloadedBytes.set(bytes) }
+                )
+            }
+            task.isDashStream -> {
+                runtime.activeThreads.set(effectiveWorkers.coerceIn(4, 24))
+                dashDownloader.downloadDashStream(
+                    taskId = task.id,
+                    mpdUrl = task.finalUrl.ifBlank { task.url },
+                    outputFile = partFile,
+                    selection = selection,
+                    userAgent = task.userAgent,
+                    referer = task.referer,
+                    cookieHeader = task.cookieHeader,
+                    maxParallelWorkers = effectiveWorkers,
+                    autoRetry = settings.autoRetry,
+                    registerCall = { registerCall(task.id, it) },
+                    unregisterCall = { unregisterCall(task.id, it) },
+                    onBytesDelta = { delta -> speedTracker.recordBytes(task.id, delta) },
+                    onProgressEstimate = { done, est ->
+                        runtime.downloadedBytes.set(done)
+                        if (est > 0L) runtime.totalBytes.set(est)
+                    },
+                    onMuxingStarted = {
+                        dao.updateTaskStatus(task.id, DownloadStatus.MUXING, "")
+                    }
+                )
+            }
+            task.isHlsStream -> {
+                runtime.activeThreads.set(effectiveWorkers.coerceIn(4, 24))
+                try {
+                    hlsDownloader.downloadHlsStream(
+                        taskId = task.id,
+                        playlistUrl = task.finalUrl.ifBlank { task.url },
+                        outputFile = partFile,
+                        selection = selection,
+                        userAgent = task.userAgent,
+                        referer = task.referer,
+                        cookieHeader = task.cookieHeader,
+                        maxParallelWorkers = effectiveWorkers,
+                        autoRetry = settings.autoRetry,
+                        registerCall = { registerCall(task.id, it) },
+                        unregisterCall = { unregisterCall(task.id, it) },
+                        onBytesDelta = { delta -> speedTracker.recordBytes(task.id, delta) },
+                        onProgressEstimate = { done, est ->
+                            runtime.downloadedBytes.set(done)
+                            if (est > 0L) runtime.totalBytes.set(est)
+                        },
+                        onMuxingStarted = {
+                            dao.updateTaskStatus(task.id, DownloadStatus.MUXING, "")
+                        }
+                    )
+                } catch (liveEx: HlsDownloader.LiveHlsPlaylistException) {
+                    // Automatically route live HLS stream into LiveProtocolRecorder with Stop & Save!
+                    val stopSignal = AtomicBoolean(false)
+                    liveStopSignals[task.id] = stopSignal
+                    runtime.activeThreads.set(1)
+                    liveRecorder.recordStream(
+                        streamUrl = liveEx.mediaUrl,
+                        outputFile = partFile,
+                        outputContainer = selection?.outputContainer ?: targetFile.extension.ifBlank { "mp4" },
+                        audioOnly = selection?.audioOnly == true,
+                        userAgent = task.userAgent,
+                        referer = task.referer,
+                        cookieHeader = task.cookieHeader,
+                        stopAndSaveRequested = stopSignal,
+                        onBytesDelta = { delta -> speedTracker.recordBytes(task.id, delta) },
+                        onProgressBytes = { bytes -> runtime.downloadedBytes.set(bytes) }
+                    )
+                }
+            }
+            task.supportsRanges && task.totalBytes > 512 * 1024L && effectiveWorkers > 1 -> {
+                val taskCalls = activeCalls.computeIfAbsent(task.id) { ConcurrentHashMap.newKeySet() }
+                segmentDownloader.downloadSegmented(
+                    task = task,
+                    partFile = partFile,
+                    totalBytes = task.totalBytes,
+                    segmentCount = effectiveWorkers,
+                    turboMode = settings.turboModeEnabled,
+                    workStealingEnabled = settings.workStealingEnabled,
+                    bufferSizeKb = settings.bufferSizeKb,
+                    autoRetryEnabled = settings.autoRetry,
+                    activeCalls = taskCalls,
+                    onRuntimeSegmentsReady = { segs -> runtime.segments = segs },
+                    onBytesDelta = { delta ->
+                        speedTracker.recordBytes(task.id, delta)
+                        runtime.downloadedBytes.addAndGet(delta)
+                    },
+                    onCheckpoint = { downloadedBytes, snapshots ->
+                        runtime.downloadedBytes.set(downloadedBytes)
+                        val activeSegThreads = runtime.segments.count { it.active.get() }
+                        runtime.activeThreads.set(activeSegThreads)
+                        dao.checkpointTaskAndSegments(
+                            taskId = task.id,
+                            downloadedBytes = downloadedBytes,
+                            speed = _telemetry.value.taskMetrics[task.id]?.speedBytesPerSec ?: 0L,
+                            segments = snapshots
+                        )
+                    }
+                )
+            }
+            else -> {
+                val taskCalls = activeCalls.computeIfAbsent(task.id) { ConcurrentHashMap.newKeySet() }
+                runtime.activeThreads.set(1)
+                segmentDownloader.downloadSingleStream(
+                    task = task,
+                    partFile = partFile,
+                    knownTotalBytes = task.totalBytes,
+                    bufferSizeKb = settings.bufferSizeKb,
+                    autoRetryEnabled = settings.autoRetry,
+                    activeCalls = taskCalls,
+                    onBytesDelta = { delta ->
+                        speedTracker.recordBytes(task.id, delta)
+                        runtime.downloadedBytes.addAndGet(delta)
+                    },
+                    onProgressCommit = { written ->
+                        runtime.downloadedBytes.set(written)
+                        dao.updateTaskProgress(
+                            taskId = task.id,
+                            downloadedBytes = written,
+                            speed = _telemetry.value.taskMetrics[task.id]?.speedBytesPerSec ?: 0L
+                        )
+                    }
+                )
+            }
+        }
+
+        // Move .veloxpart -> final target file atomically
+        if (targetFile.exists()) targetFile.delete()
+        if (!partFile.renameTo(targetFile)) {
+            partFile.copyTo(targetFile, overwrite = true)
+            partFile.delete()
+        }
+
+        val resolvedMime = storage.resolveCleanMimeType(task.fileName, task.mimeType)
+        val (finalSavePath, mediaStoreUri) = storage.finalizeCompletedFile(
+            privateFile = targetFile,
+            displayName = task.fileName,
+            mimeType = resolvedMime,
+            exportToPublicDownloads = settings.exportToPublicDownloads
+        )
+
+        dao.markTaskCompleted(
+            taskId = task.id,
+            finalBytes = finalBytes.coerceAtLeast(if (targetFile.exists()) targetFile.length() else finalBytes),
+            savePath = finalSavePath,
+            mediaStoreUri = mediaStoreUri,
+            completedAt = System.currentTimeMillis()
+        )
+        // Clean up finished segment rows so SQLite stays lean and snappy
+        dao.deleteSegmentsForTask(task.id)
+        storage.deleteStreamCachesForTask(task.id)
+
+        VeloxDownloadService.notifyCompleted(context, task.id, task.fileName, finalBytes)
+
+        // Auto-verify checksum when user supplied an expected hash (supports MD5/SHA-1/SHA-256/SHA-512)
+        if (task.expectedChecksum.isNotBlank()) {
+            runCatching {
+                val algo = storage.detectChecksumAlgorithm(task.expectedChecksum)
+                val digest = storage.computeDigest(finalSavePath, mediaStoreUri, algo)
+                dao.updateComputedSha256(task.id, digest)
+            }
+        }
+    }
+
+    // ───────────────────────── Task Lifecycle Controls ─────────────────────────
+
+    suspend fun pauseTask(taskId: Long, reason: String = "") = withContext(Dispatchers.IO) {
+        val task = dao.getTaskById(taskId) ?: return@withContext
+        if (task.status == DownloadStatus.COMPLETED) return@withContext
+        dao.updateTaskStatus(taskId, DownloadStatus.PAUSED, reason)
+        cancelTaskExecution(taskId)
+    }
+
+    suspend fun resumeTask(taskId: Long) = withContext(Dispatchers.IO) {
+        val task = dao.getTaskById(taskId) ?: return@withContext
+        if (task.status == DownloadStatus.COMPLETED) return@withContext
         dao.updateTaskStatus(taskId, DownloadStatus.QUEUED, "")
         scheduleQueuedTasks()
     }
 
-    suspend fun retryTask(taskId: Long) {
-        val task = dao.getTaskById(taskId) ?: return
-        pauseTask(taskId)
-        probeCache.keys.removeIf { it.startsWith("${task.url}|") || it.startsWith("${task.finalUrl}|") }
-        storage.partFileFor(task.savePath).delete()
-        storage.deleteStreamCachesForTask(taskId)
+    suspend fun retryTask(taskId: Long) = withContext(Dispatchers.IO) {
+        val task = dao.getTaskById(taskId) ?: return@withContext
+        cancelTaskExecution(taskId)
         dao.deleteSegmentsForTask(taskId)
+        if (task.savePath.isNotBlank()) {
+            runCatching { storage.partFileFor(task.savePath).delete() }
+        }
+        storage.deleteStreamCachesForTask(taskId)
         dao.updateTask(
             task.copy(
                 status = DownloadStatus.QUEUED,
@@ -1422,138 +983,97 @@ class VeloxDownloadEngine(
         scheduleQueuedTasks()
     }
 
-    /**
-     * Replaces an expired CDN/temporary download URL while preserving existing .part data and segments.
-     */
+    suspend fun prioritizeTask(taskId: Long) = withContext(Dispatchers.IO) {
+        dao.prioritizeQueuedTask(taskId, System.currentTimeMillis() - 86_400_000L * 365L)
+        scheduleQueuedTasks()
+    }
+
+    fun stopAndSaveLiveTask(taskId: Long): Boolean {
+        val sig = liveStopSignals[taskId] ?: return false
+        sig.set(true)
+        return true
+    }
+
     suspend fun updateTaskUrl(taskId: Long, newUrl: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val clean = UrlParser.extractFirstUrl(newUrl)
-                ?: throw IllegalArgumentException("Enter a valid HTTP or HTTPS link")
-            val oldTask = dao.getTaskById(taskId)
-            pauseTask(taskId)
-            if (oldTask != null) {
-                probeCache.keys.removeIf { it.startsWith("${oldTask.url}|") || it.startsWith("${oldTask.finalUrl}|") }
-            }
-            probeCache.keys.removeIf { it.startsWith("$clean|") }
+            val clean = newUrl.trim()
+            require(UrlParser.isValidHttpUrl(clean)) { "Enter a valid HTTP or HTTPS link" }
             dao.updateTaskUrl(taskId, clean)
-            resumeTask(taskId)
+            dao.updateTaskStatus(taskId, DownloadStatus.QUEUED, "")
+            scheduleQueuedTasks()
         }
     }
 
-    /**
-     * Renames a download task and its backing file cleanly on disk.
-     */
     suspend fun renameTask(taskId: Long, newFileName: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val task = dao.getTaskById(taskId) ?: error("Download not found")
-            if (task.status.isActive) error("Pause the download before renaming")
-
-            val sanitized = UrlParser.sanitizeFileName(newFileName)
-            if (sanitized == task.fileName) return@runCatching
-            val unique = storage.resolveUniqueFileName(sanitized)
-            val newTarget = storage.confinedTargetFile(unique)
-
-            val updatedSavePath = if (task.savePath.isNotBlank()) {
-                val oldFile = File(task.savePath)
-                if (oldFile.exists() && storage.isInsideDownloadsDir(oldFile)) {
-                    if (!oldFile.renameTo(newTarget)) {
-                        oldFile.copyTo(newTarget, overwrite = true)
-                        oldFile.delete()
+            val task = dao.getTaskById(taskId) ?: error("Task not found")
+            val sanitized = UrlParser.sanitizeFileName(newFileName.trim())
+            require(sanitized.isNotBlank()) { "Filename cannot be empty" }
+            var newSavePath = task.savePath
+            if (task.status == DownloadStatus.COMPLETED) {
+                if (task.savePath.isNotBlank()) {
+                    val oldFile = File(task.savePath)
+                    if (oldFile.exists() && storage.isInsideDownloadsDir(oldFile)) {
+                        val dest = storage.confinedTargetFile(storage.resolveUniqueFileName(sanitized))
+                        if (oldFile.renameTo(dest)) {
+                            newSavePath = dest.absolutePath
+                        }
                     }
                 }
-                val oldPart = storage.partFileFor(task.savePath)
-                if (oldPart.exists() && storage.isInsideDownloadsDir(oldPart)) {
-                    val newPart = storage.partFileFor(newTarget.absolutePath)
-                    oldPart.renameTo(newPart)
+                if (task.mediaStoreUri.isNotBlank()) {
+                    storage.renameMediaStoreEntry(task.mediaStoreUri, sanitized)
                 }
-                newTarget.absolutePath
-            } else {
-                ""
             }
-
-            dao.updateTaskFileName(
-                taskId = taskId,
-                fileName = unique,
-                savePath = updatedSavePath,
-                category = CategoryClassifier.classify(unique, task.mimeType)
-            )
-            storage.renameMediaStoreEntry(task.mediaStoreUri, unique)
+            val category = CategoryClassifier.classify(sanitized, task.mimeType)
+            dao.updateTaskFileName(taskId, sanitized, newSavePath, category)
         }
     }
 
-    suspend fun deleteTask(taskId: Long, deleteFileFromDisk: Boolean) {
+    suspend fun deleteTask(taskId: Long, deleteFileFromDisk: Boolean) = withContext(Dispatchers.IO) {
         val task = dao.getTaskById(taskId)
-        val handle = activeHandles.remove(taskId)
-        handle?.abortNow()
-        if (task?.status == DownloadStatus.MUXING) muxer.cancelTask(taskId)
-        speedTracker.clearTask(taskId)
-        storage.deleteStreamCachesForTask(taskId)
+        cancelTaskExecution(taskId)
         if (task != null) {
             if (task.savePath.isNotBlank()) {
-                storage.partFileFor(task.savePath).delete()
-                val f = File(task.savePath)
-                // Always remove private duplicate if already exported, or when deleteFileFromDisk is requested
-                val hasPublicCopy = task.mediaStoreUri.isNotBlank() && storage.isMediaStoreUriReadable(task.mediaStoreUri)
-                if ((deleteFileFromDisk || hasPublicCopy) && storage.isInsideDownloadsDir(f)) {
-                    runCatching { f.delete() }
+                runCatching { storage.partFileFor(task.savePath).delete() }
+                if (deleteFileFromDisk) {
+                    val f = File(task.savePath)
+                    if (f.exists() && storage.isInsideDownloadsDir(f)) {
+                        runCatching { f.delete() }
+                    }
                 }
             }
             if (deleteFileFromDisk && task.mediaStoreUri.isNotBlank()) {
                 storage.deleteMediaStoreEntry(task.mediaStoreUri)
             }
+            storage.deleteStreamCachesForTask(taskId)
         }
         dao.deleteTaskById(taskId)
-        scheduleQueuedTasks()
     }
 
-    suspend fun deleteTasks(taskIds: Collection<Long>, deleteFilesFromDisk: Boolean) {
-        for (id in taskIds) {
-            val handle = activeHandles.remove(id)
-            handle?.abortNow()
-            muxer.cancelTask(id)
-            speedTracker.clearTask(id)
-            storage.deleteStreamCachesForTask(id)
-            val task = dao.getTaskById(id)
-            if (task != null) {
-                if (task.savePath.isNotBlank()) {
-                    storage.partFileFor(task.savePath).delete()
-                    val f = File(task.savePath)
-                    val hasPublicCopy = task.mediaStoreUri.isNotBlank() && storage.isMediaStoreUriReadable(task.mediaStoreUri)
-                    if ((deleteFilesFromDisk || hasPublicCopy) && storage.isInsideDownloadsDir(f)) {
-                        runCatching { f.delete() }
-                    }
-                }
-                if (deleteFilesFromDisk && task.mediaStoreUri.isNotBlank()) {
-                    storage.deleteMediaStoreEntry(task.mediaStoreUri)
-                }
-            }
-            dao.deleteTaskById(id)
-        }
-        scheduleQueuedTasks()
+    suspend fun deleteTasks(taskIds: Collection<Long>, deleteFilesFromDisk: Boolean) = withContext(Dispatchers.IO) {
+        taskIds.forEach { deleteTask(it, deleteFilesFromDisk) }
     }
 
-    suspend fun pauseAll(reason: String = "") = pauseAllInternal(reason)
+    suspend fun pauseAll(reason: String = "") = withContext(Dispatchers.IO) {
+        val ids = activeJobs.keys.toList()
+        dao.pauseAllActiveTasksInDb(reason)
+        ids.forEach { cancelTaskExecution(it) }
+    }
 
-    suspend fun resumeAll() {
-        val paused = dao.getTasksByStatus(DownloadStatus.PAUSED) + dao.getTasksByStatus(DownloadStatus.FAILED)
-        for (task in paused) {
-            dao.updateTaskStatus(task.id, DownloadStatus.QUEUED, "")
-        }
+    suspend fun resumeAll() = withContext(Dispatchers.IO) {
+        val paused = dao.getTasksByStatus(DownloadStatus.PAUSED)
+        paused.forEach { dao.updateTaskStatus(it.id, DownloadStatus.QUEUED, "") }
         scheduleQueuedTasks()
     }
 
     suspend fun clearCompleted() = withContext(Dispatchers.IO) {
         val completed = dao.getTasksByStatus(DownloadStatus.COMPLETED)
         for (task in completed) {
-            if (task.savePath.isNotBlank()) {
+            // Clean private-only files so clearing completed doesn't leave invisible orphaned bytes in App Data
+            if (task.mediaStoreUri.isBlank() && task.savePath.isNotBlank()) {
                 val f = File(task.savePath)
-                if (storage.isInsideDownloadsDir(f) && f.exists()) {
-                    // If exported to public Downloads, always remove private duplicate;
-                    // if private-only, remove orphaned private file when clearing completed history
-                    val hasPublicCopy = task.mediaStoreUri.isNotBlank() && storage.isMediaStoreUriReadable(task.mediaStoreUri)
-                    if (hasPublicCopy) {
-                        runCatching { f.delete() }
-                    }
+                if (f.exists() && storage.isInsideDownloadsDir(f)) {
+                    runCatching { f.delete() }
                 }
             }
         }
@@ -1561,462 +1081,247 @@ class VeloxDownloadEngine(
         onCheckpointDatabase()
     }
 
-    suspend fun clearTempPartFiles(): Int = withContext(Dispatchers.IO) {
-        val report = reclaimAppStorage(purgeBrowserData = currentSettings.ephemeralBrowserMode)
-        report.deletedFilesCount + report.deduplicatedTasksCount
+    // ───────────────────────── Media Studio, Archive & Storage Delegation ─────────────────────────
+
+    suspend fun inspectLocalMedia(taskId: Long): MediaCodecDetails = mediaStudio.inspectLocalMediaDetails(taskId)
+
+    suspend fun extractAudioFromTask(taskId: Long, format: String = "m4a"): Result<DownloadTaskEntity> =
+        mediaStudio.extractAudioFromTask(taskId, format, currentSettings.exportToPublicDownloads)
+
+    suspend fun remuxTaskToMp4(taskId: Long): Result<DownloadTaskEntity> =
+        mediaStudio.remuxTaskToMp4(taskId, currentSettings.exportToPublicDownloads)
+
+    suspend fun muteVideoTask(taskId: Long): Result<DownloadTaskEntity> =
+        mediaStudio.muteVideoTask(taskId, currentSettings.exportToPublicDownloads)
+
+    suspend fun trimMediaTask(taskId: Long, startSeconds: Double, endSeconds: Double): Result<DownloadTaskEntity> =
+        mediaStudio.trimMediaTask(taskId, startSeconds, endSeconds, currentSettings.exportToPublicDownloads)
+
+    suspend fun exportGifFromTask(taskId: Long, startSeconds: Double, durationSeconds: Double): Result<DownloadTaskEntity> =
+        mediaStudio.exportAnimatedGifFromTask(taskId, startSeconds, durationSeconds, currentSettings.exportToPublicDownloads)
+
+    suspend fun captureVideoFrame(taskId: Long, timestampSeconds: Double): Result<DownloadTaskEntity> =
+        mediaStudio.captureVideoFrameSnapshot(taskId, timestampSeconds, currentSettings.exportToPublicDownloads)
+
+    suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = withContext(Dispatchers.IO) {
+        val task = dao.getTaskById(taskId) ?: return@withContext ArchiveSummary()
+        if (task.status != DownloadStatus.COMPLETED || !ArchiveEngine.isSupportedArchive(task.fileName)) {
+            return@withContext ArchiveSummary()
+        }
+        runCatching {
+            storage.withReadableLocalFile(task.savePath, task.mediaStoreUri, task.fileName) { file ->
+                ArchiveEngine.inspectArchive(file, task.fileName)
+            }
+        }.getOrDefault(ArchiveSummary())
     }
 
-    /**
-     * Deep Storage & Cache Reclamation:
-     * 1) Deduplicates any completed tasks that still have an old private copy alongside a valid MediaStore file
-     * 2) Deletes all orphaned private files, leftover .veloxpart, .hls_*, .dash_*, .audio_* temp artifacts
-     * 3) Purges internal & external caches (plus WebView app_webview Data/Cache when requested)
-     * 4) Truncates SQLite WAL so database footprint shrinks immediately
-     */
-    suspend fun reclaimAppStorage(purgeBrowserData: Boolean = true): StorageCleanupReport = withContext(Dispatchers.IO) {
-        var totalReclaimed = 0L
-        var totalDeletedFiles = 0
-        var deduplicatedTasks = 0
-
-        val allTasks = dao.getAllTasksSnapshot()
-        val retainedPaths = HashSet<String>()
-        val activePartPaths = HashSet<String>()
-        val retainedStreamCaches = HashSet<String>()
-
-        for (task in allTasks) {
-            val isActiveOrIncomplete = task.status != DownloadStatus.COMPLETED
-            if (isActiveOrIncomplete) {
-                storage.streamCacheDirsForTask(task.id).forEach { dir ->
-                    runCatching { dir.canonicalPath }.getOrNull()?.let { retainedStreamCaches.add(it) }
-                }
-            }
-            if (isActiveOrIncomplete && task.savePath.isNotBlank()) {
-                runCatching { File(task.savePath).canonicalPath }.getOrNull()?.let { retainedPaths.add(it) }
-                runCatching { storage.partFileFor(task.savePath).canonicalPath }.getOrNull()?.let { activePartPaths.add(it) }
-            } else if (task.status == DownloadStatus.COMPLETED && task.savePath.isNotBlank()) {
-                val localFile = File(task.savePath)
-                val hasValidPublicCopy = task.mediaStoreUri.isNotBlank() && storage.isMediaStoreUriReadable(task.mediaStoreUri)
-                if (hasValidPublicCopy) {
-                    if (localFile.exists() && storage.isInsideDownloadsDir(localFile)) {
-                        val size = localFile.length()
-                        if (localFile.delete()) {
-                            totalReclaimed += size
-                            totalDeletedFiles++
-                        }
-                    }
-                    dao.clearTaskSavePath(task.id)
-                    deduplicatedTasks++
-                } else if (localFile.exists()) {
-                    runCatching { localFile.canonicalPath }.getOrNull()?.let { retainedPaths.add(it) }
-                }
+    suspend fun extractArchiveTask(taskId: Long): Result<ArchiveExtractResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val task = dao.getTaskById(taskId) ?: error("Task not found")
+            require(task.status == DownloadStatus.COMPLETED) { "Download must finish before extracting" }
+            storage.withReadableLocalFile(task.savePath, task.mediaStoreUri, task.fileName) { file ->
+                ArchiveEngine.extractArchive(file, task.fileName, storage, currentSettings.exportToPublicDownloads)
             }
         }
-
-        val (orphanCount, orphanBytes) = storage.purgeOrphanedPrivateFiles(
-            retainedCanonicalPaths = retainedPaths,
-            activePartCanonicalPaths = activePartPaths,
-            hasActiveDownloads = activeHandles.isNotEmpty(),
-            retainedStreamCacheCanonicalPaths = retainedStreamCaches
-        )
-        totalDeletedFiles += orphanCount
-        totalReclaimed += orphanBytes
-
-        if (purgeBrowserData) {
-            val (webCount, webBytes) = storage.purgeWebViewStorageAndCache(clearCookiesAndSiteData = true)
-            totalDeletedFiles += webCount
-            totalReclaimed += webBytes
-        }
-
-        if (activeHandles.isEmpty()) {
-            val (cacheCount, cacheBytes) = storage.purgeAppCaches()
-            totalDeletedFiles += cacheCount
-            totalReclaimed += cacheBytes
-        }
-
-        onCheckpointDatabase()
-
-        StorageCleanupReport(
-            reclaimedBytes = totalReclaimed,
-            deletedFilesCount = totalDeletedFiles,
-            deduplicatedTasksCount = deduplicatedTasks
-        )
-    }
-
-    suspend fun purgeBrowserStorage(clearCookies: Boolean = true): Long = withContext(Dispatchers.IO) {
-        val (_, bytes) = storage.purgeWebViewStorageAndCache(clearCookiesAndSiteData = clearCookies)
-        bytes
     }
 
     suspend fun computeFileSha256(taskId: Long): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val task = dao.getTaskById(taskId) ?: error("Download not found")
-            val hex = storage.computeSha256(task.savePath, task.mediaStoreUri)
-            dao.updateComputedSha256(taskId, hex)
-            hex
+            val task = dao.getTaskById(taskId) ?: error("Task not found")
+            require(task.status == DownloadStatus.COMPLETED) { "File is not completed yet" }
+            val algo = if (task.expectedChecksum.isNotBlank()) {
+                storage.detectChecksumAlgorithm(task.expectedChecksum)
+            } else {
+                "SHA-256"
+            }
+            val digest = storage.computeDigest(task.savePath, task.mediaStoreUri, algo)
+            dao.updateComputedSha256(taskId, digest)
+            digest
         }
+    }
+
+    suspend fun clearTempPartFiles(): Int = maintenance.clearIncompleteTempFiles(hasActiveTasks())
+
+    suspend fun reclaimAppStorage(purgeBrowserData: Boolean = true): StorageCleanupReport {
+        val report = if (purgeBrowserData) {
+            maintenance.deepCleanAppData(hasActiveTasks())
+        } else {
+            maintenance.reclaimAppStorage(hasActiveTasks())
+        }
+        onCheckpointDatabase()
+        return report
+    }
+
+    suspend fun purgeBrowserStorage(clearCookies: Boolean = true): Long {
+        val (_, bytes) = maintenance.shredBrowserData(clearCookies)
+        return bytes
     }
 
     fun inspectStorageBreakdown(): StorageBreakdown = storage.inspectStorageBreakdown()
     fun calculateLocalStorageBytes(): Long = storage.calculateLocalStorageBytes()
     fun calculateAvailableStorageBytes(): Long = storage.calculateAvailableStorageBytes()
 
-    private suspend fun pauseAllInternal(reason: String = "") {
-        val handles = activeHandles.values.toList()
-        activeHandles.clear()
-        handles.forEach {
-            it.abortNow()
-            speedTracker.clearTask(it.taskId)
-        }
-        muxer.cancelAllActive()
-        dao.pauseAllActiveTasksInDb(reason)
-        syncForegroundService(0)
-    }
+    // ───────────────────────── Telemetry & OS Lifecycle Guards ─────────────────────────
 
-    private suspend fun resumeNetworkWaitingTasks(allowWifiTasks: Boolean) {
-        val paused = dao.getTasksByStatus(DownloadStatus.PAUSED)
-        var resumedAny = false
-        for (task in paused) {
-            val shouldResume = (allowWifiTasks && task.errorMessage == WIFI_WAIT_REASON) ||
-                (currentSettings.autoRetry && task.errorMessage == NETWORK_WAIT_REASON && allowWifiTasks)
-            if (shouldResume) {
-                dao.updateTaskStatus(task.id, DownloadStatus.QUEUED, "")
-                resumedAny = true
-            }
-        }
-        if (resumedAny) scheduleQueuedTasks()
-    }
+    private fun ensureTelemetryLoopRunning() {
+        engineScope.launch {
+            telemetryMutex.withLock {
+                if (telemetryLoopJob?.isActive == true) return@withLock
+                telemetryLoopJob = engineScope.launch {
+                    var lastBatteryCheckMs = 0L
+                    var lastSampleMs = System.currentTimeMillis()
+                    while (isActive) {
+                        if (activeStates.isEmpty()) {
+                            speedTracker.resetGlobal()
+                            _telemetry.value = EngineTelemetry()
+                            break
+                        }
 
-    private suspend fun scheduleQueuedTasks() {
-        schedulerMutex.withLock {
-            val settings = preferences.settingsFlow.first()
-            currentSettings = settings
-            if (settings.wifiOnly && !isOnUnmeteredWifi()) return
-            if (settings.pauseOnLowBattery && isBatteryCriticallyLow()) return
+                        val now = System.currentTimeMillis()
+                        val intervalMs = (now - lastSampleMs).coerceAtLeast(100L)
+                        lastSampleMs = now
+                        val (aggSpeed, perTask) = speedTracker.sampleInterval(intervalMs, activeStates.keys)
+                        val metricsMap = LinkedHashMap<Long, TaskLiveMetrics>(activeStates.size)
+                        var totalThreads = 0
 
-            val slotsAvailable = settings.maxConcurrentTasks - activeHandles.size
-            if (slotsAvailable <= 0) return
+                        for ((id, rt) in activeStates) {
+                            val pair = perTask[id]
+                            val tSpeed = pair?.first ?: 0L
+                            val tHistory = pair?.second.orEmpty()
+                            val segs = rt.segments
+                            val done = if (segs.isNotEmpty()) {
+                                segs.sumOf { (it.currentByte.get() - it.startByte).coerceAtLeast(0L) }
+                            } else {
+                                rt.downloadedBytes.get()
+                            }
+                            val total = rt.totalBytes.get()
+                            val eta = if (total > 0L && tSpeed > 0L && done < total) {
+                                ((total - done) / tSpeed).coerceAtLeast(1L)
+                            } else -1L
+                            val threads = if (segs.isNotEmpty()) {
+                                segs.count { it.active.get() }.coerceAtLeast(1)
+                            } else {
+                                rt.activeThreads.get().coerceAtLeast(0)
+                            }
+                            totalThreads += threads
 
-            val queued = dao.getTasksByStatus(DownloadStatus.QUEUED)
-            for (task in queued.take(slotsAvailable)) {
-                if (activeHandles.containsKey(task.id)) continue
-                launchTaskWorker(task.id, task.fileName)
-            }
-            if (activeHandles.isNotEmpty()) {
-                ensureTelemetryLoopRunning()
-                syncForegroundService(activeHandles.size)
-            }
-        }
-    }
+                            metricsMap[id] = TaskLiveMetrics(
+                                taskId = id,
+                                fileName = rt.fileName,
+                                downloadedBytes = done,
+                                totalBytes = total,
+                                speedBytesPerSec = tSpeed,
+                                etaSeconds = eta,
+                                activeThreads = threads,
+                                speedHistory = tHistory,
+                                segments = segs.map { it.toSnapshot() }
+                            )
 
-    private fun launchTaskWorker(taskId: Long, initialFileName: String) {
-        val segmentsList = CopyOnWriteArrayList<MutableSegmentRuntime>()
-        val totalBytesAtomic = AtomicLong(-1L)
-        val downloadedAtomic = AtomicLong(0L)
-        val nextSegIdx = AtomicInteger(0)
-        val activeCalls = CopyOnWriteArrayList<Call>()
-        val stopAndSaveFlag = AtomicBoolean(false)
+                            if (now - rt.lastDbCheckpointMs >= DB_CHECKPOINT_INTERVAL_MS && segs.isEmpty()) {
+                                rt.lastDbCheckpointMs = now
+                                runCatching { dao.updateTaskProgress(id, done, tSpeed) }
+                            }
+                        }
 
-        lateinit var handle: ActiveTaskHandle
-        // CoroutineStart.LAZY guarantees activeHandles[taskId] is registered BEFORE worker execution or finally() can ever run
-        val job = engineScope.launch(start = CoroutineStart.LAZY) {
-            try {
-                executeTask(
-                    taskId = taskId,
-                    totalBytesAtomic = totalBytesAtomic,
-                    downloadedAtomic = downloadedAtomic,
-                    segmentsList = segmentsList,
-                    nextSegIdx = nextSegIdx,
-                    stopAndSaveFlag = stopAndSaveFlag,
-                    onFileNameResolved = { handle.fileName = it },
-                    registerCall = { activeCalls.add(it) },
-                    unregisterCall = { activeCalls.remove(it) }
-                )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                val isNetworkDrop = (t is IOException || t.cause is IOException) && !hasActiveInternet()
-                if (isNetworkDrop && currentSettings.autoRetry) {
-                    dao.updateTaskStatus(taskId, DownloadStatus.PAUSED, NETWORK_WAIT_REASON)
-                } else {
-                    val msg = t.message?.take(220) ?: "Transfer interrupted"
-                    dao.updateTaskStatus(taskId, DownloadStatus.FAILED, msg)
-                }
-            } finally {
-                activeHandles.remove(taskId)
-                speedTracker.clearTask(taskId)
-                scheduleQueuedTasks()
-            }
-        }
+                        _telemetry.value = EngineTelemetry(
+                            aggregateSpeedBytesPerSec = aggSpeed,
+                            activeTaskCount = metricsMap.size,
+                            activeThreadCount = totalThreads,
+                            aggregateSpeedHistory = speedTracker.globalHistorySnapshot(),
+                            taskMetrics = metricsMap
+                        )
 
-        handle = ActiveTaskHandle(
-            taskId = taskId,
-            fileName = initialFileName,
-            job = job,
-            totalBytes = totalBytesAtomic,
-            downloadedBytes = downloadedAtomic,
-            segments = segmentsList,
-            nextSegmentIndex = nextSegIdx,
-            activeCalls = activeCalls,
-            stopAndSaveRequested = stopAndSaveFlag
-        )
-        activeHandles[taskId] = handle
-        job.start()
-    }
+                        if (currentSettings.pauseOnLowBattery && now - lastBatteryCheckMs >= BATTERY_CHECK_INTERVAL_MS) {
+                            lastBatteryCheckMs = now
+                            if (isBatteryCriticallyLow()) {
+                                pauseAll(LOW_BATTERY_REASON)
+                                break
+                            }
+                        }
 
-    private suspend fun executeTask(
-        taskId: Long,
-        totalBytesAtomic: AtomicLong,
-        downloadedAtomic: AtomicLong,
-        segmentsList: CopyOnWriteArrayList<MutableSegmentRuntime>,
-        nextSegIdx: AtomicInteger,
-        stopAndSaveFlag: AtomicBoolean,
-        onFileNameResolved: (String) -> Unit,
-        registerCall: (Call) -> Unit,
-        unregisterCall: (Call) -> Unit
-    ) {
-        var task = dao.getTaskById(taskId) ?: return
-        val settings = currentSettings
-
-        val isLiveProtoUrl = CategoryClassifier.isLiveStreamProtocolUrl(task.finalUrl)
-        if (!isLiveProtoUrl && !task.isHlsStream && !task.isDashStream && (task.totalBytes <= 0L || !task.supportsRanges)) {
-            dao.updateTaskStatus(taskId, DownloadStatus.PROBING, "")
-            val probe = probeUrl(task.url, task.userAgent, task.referer, task.cookieHeader).getOrNull()
-            if (probe != null) {
-                if (probe.isHtmlPage && !task.fileName.endsWith(".html", ignoreCase = true) && !task.fileName.endsWith(".htm", ignoreCase = true)) {
-                    dao.deleteTaskById(taskId)
-                    _webpageCaptureRequests.tryEmit(probe.finalUrl)
-                    return
-                }
-                val shouldAdoptProbeName = task.fileName.startsWith("download_") ||
-                    task.fileName.endsWith(".bin") ||
-                    (probe.isAdaptiveStream && !task.fileName.endsWith(".mp4", ignoreCase = true) &&
-                        !task.fileName.endsWith(".mkv", ignoreCase = true) && !task.fileName.endsWith(".webm", ignoreCase = true))
-                val updatedName = if (shouldAdoptProbeName) {
-                    storage.resolveUniqueFileName(probe.suggestedFileName)
-                } else {
-                    task.fileName
-                }
-                val updatedPath = if (updatedName != task.fileName || task.savePath.isBlank()) {
-                    storage.confinedTargetFile(updatedName).absolutePath
-                } else {
-                    task.savePath
-                }
-                task = task.copy(
-                    finalUrl = probe.finalUrl,
-                    fileName = updatedName,
-                    category = CategoryClassifier.classify(updatedName, probe.mimeType),
-                    totalBytes = probe.contentLength,
-                    supportsRanges = probe.supportsRanges,
-                    mimeType = probe.mimeType,
-                    etag = probe.etag,
-                    savePath = updatedPath,
-                    isHlsStream = probe.isHlsStream,
-                    isDashStream = probe.isDashStream
-                )
-                onFileNameResolved(updatedName)
-                dao.updateTask(task)
-            }
-        }
-
-        if (task.totalBytes > 0L && !storage.hasSufficientSpace(task.totalBytes)) {
-            throw IllegalStateException("Not enough free device storage for this file")
-        }
-
-        totalBytesAtomic.set(task.totalBytes)
-        dao.updateTaskStatus(taskId, DownloadStatus.DOWNLOADING, "")
-
-        val finalFile = if (task.savePath.isNotBlank()) File(task.savePath) else storage.confinedTargetFile(task.fileName)
-        finalFile.parentFile?.mkdirs()
-        val partFile = storage.partFileFor(finalFile.absolutePath)
-        val bufferSizeBytes = settings.bufferSizeKb * 1024
-        val selection = if (task.streamConfigJson.isNotBlank()) {
-            runCatching { json.decodeFromString<StreamSelectionSpec>(task.streamConfigJson) }.getOrNull()
-        } else null
-
-        if (CategoryClassifier.isLiveStreamProtocolUrl(task.finalUrl) ||
-            selection?.protocol == StreamProtocol.RTMP ||
-            selection?.protocol == StreamProtocol.RTSP ||
-            selection?.protocol == StreamProtocol.LIVE_STREAM
-        ) {
-            val container = selection?.outputContainer?.ifBlank { "mp4" }
-                ?: finalFile.extension.lowercase().ifBlank { "mp4" }
-            liveRecorder.recordStream(
-                streamUrl = task.finalUrl,
-                outputFile = partFile,
-                outputContainer = container,
-                audioOnly = selection?.audioOnly == true,
-                userAgent = task.userAgent,
-                referer = task.referer,
-                cookieHeader = task.cookieHeader,
-                stopAndSaveRequested = stopAndSaveFlag,
-                onBytesDelta = { delta -> speedTracker.recordBytes(task.id, delta) },
-                onProgressBytes = { doneBytes -> downloadedAtomic.set(doneBytes) }
-            )
-        } else if (task.isDashStream || CategoryClassifier.isDashUrlOrMime(task.finalUrl, task.mimeType)) {
-            dashDownloader.downloadDashStream(
-                taskId = taskId,
-                mpdUrl = task.finalUrl,
-                outputFile = partFile,
-                selection = selection,
-                userAgent = task.userAgent,
-                referer = task.referer,
-                cookieHeader = task.cookieHeader,
-                maxParallelWorkers = effectiveWorkerCap(task.segmentCount.coerceIn(6, 24)),
-                autoRetry = settings.autoRetry,
-                registerCall = registerCall,
-                unregisterCall = unregisterCall,
-                onBytesDelta = { delta -> speedTracker.recordBytes(task.id, delta) },
-                onProgressEstimate = { doneBytes, estTotal ->
-                    downloadedAtomic.set(doneBytes)
-                    totalBytesAtomic.set(estTotal)
-                },
-                onMuxingStarted = {
-                    engineScope.launch { dao.updateTaskStatus(taskId, DownloadStatus.MUXING, "") }
-                }
-            )
-        } else if (task.isHlsStream || CategoryClassifier.isHlsUrlOrMime(task.finalUrl, task.mimeType)) {
-            hlsDownloader.downloadHlsStream(
-                taskId = taskId,
-                playlistUrl = task.finalUrl,
-                outputFile = partFile,
-                selection = selection,
-                userAgent = task.userAgent,
-                referer = task.referer,
-                cookieHeader = task.cookieHeader,
-                maxParallelWorkers = effectiveWorkerCap(task.segmentCount.coerceIn(6, 24)),
-                autoRetry = settings.autoRetry,
-                registerCall = registerCall,
-                unregisterCall = unregisterCall,
-                onBytesDelta = { delta -> speedTracker.recordBytes(task.id, delta) },
-                onProgressEstimate = { doneBytes, estTotal ->
-                    downloadedAtomic.set(doneBytes)
-                    totalBytesAtomic.set(estTotal)
-                },
-                onMuxingStarted = {
-                    engineScope.launch { dao.updateTaskStatus(taskId, DownloadStatus.MUXING, "") }
-                }
-            )
-        } else {
-            val optimalSegments = effectiveWorkerCap(
-                segmentDownloader.computeOptimalSegments(
-                    totalBytes = task.totalBytes,
-                    requestedMax = task.segmentCount,
-                    turboEnabled = settings.turboModeEnabled
-                )
-            )
-            val canMultiSegment = task.supportsRanges &&
-                task.totalBytes >= SegmentDownloader.MIN_MULTI_SEGMENT_BYTES &&
-                optimalSegments > 1
-
-            if (canMultiSegment) {
-                segmentDownloader.downloadMultiSegmentOrFallback(
-                    task = task,
-                    workerCount = optimalSegments,
-                    partFile = partFile,
-                    totalBytesAtomic = totalBytesAtomic,
-                    downloadedAtomic = downloadedAtomic,
-                    segmentsList = segmentsList,
-                    nextSegIdx = nextSegIdx,
-                    bufferSizeBytes = bufferSizeBytes,
-                    registerCall = registerCall,
-                    unregisterCall = unregisterCall
-                )
-            } else {
-                segmentDownloader.runSingleStreamDownload(
-                    task = task,
-                    partFile = partFile,
-                    totalBytesAtomic = totalBytesAtomic,
-                    downloadedAtomic = downloadedAtomic,
-                    bufferSizeBytes = bufferSizeBytes,
-                    registerCall = registerCall,
-                    unregisterCall = unregisterCall
-                )
-            }
-
-            if (selection?.audioOnly == true) {
-                dao.updateTaskStatus(taskId, DownloadStatus.MUXING, "")
-                val extractedTemp = File(finalFile.parentFile, ".audio_${System.currentTimeMillis()}.${selection.outputContainer.ifBlank { "m4a" }}")
-                try {
-                    muxer.extractAudio(partFile, extractedTemp, selection.outputContainer.ifBlank { "m4a" }, taskId = taskId)
-                    partFile.delete()
-                    if (!extractedTemp.renameTo(partFile)) {
-                        extractedTemp.copyTo(partFile, overwrite = true)
-                        extractedTemp.delete()
+                        val cadence = when {
+                            !isAppInForeground -> BACKGROUND_TELEMETRY_MS
+                            isPowerSaveOrThermallyThrottled() -> POWER_SAVE_TELEMETRY_MS
+                            else -> FOREGROUND_TELEMETRY_MS
+                        }
+                        delay(cadence)
                     }
-                } catch (t: Throwable) {
-                    extractedTemp.delete()
-                    throw t
                 }
             }
         }
-
-        if (finalFile.exists()) finalFile.delete()
-        if (!partFile.renameTo(finalFile)) {
-            partFile.copyTo(finalFile, overwrite = true)
-            partFile.delete()
-        }
-
-        val finalSize = finalFile.length()
-        if (finalSize <= 0L && task.totalBytes != 0L) {
-            runCatching { finalFile.delete() }
-            throw IllegalStateException("Server returned an empty file (0 B)")
-        }
-
-        // Automatic SHA-256 verification when an expected checksum was supplied
-        if (task.expectedChecksum.isNotBlank()) {
-            val expectedClean = task.expectedChecksum.trim().lowercase()
-            val computed = storage.computeSha256(finalFile.absolutePath, "")
-            dao.updateComputedSha256(taskId, computed)
-            if (computed != expectedClean) {
-                runCatching { finalFile.delete() }
-                throw IllegalStateException("SHA-256 checksum mismatch (got ${computed.take(12)}…)")
-            }
-        }
-
-        val resolvedMime = storage.resolveCleanMimeType(task.fileName, task.mimeType)
-        val (finalSavePath, mediaUri) = storage.finalizeCompletedFile(
-            privateFile = finalFile,
-            displayName = task.fileName,
-            mimeType = resolvedMime,
-            exportToPublicDownloads = currentSettings.exportToPublicDownloads
-        )
-
-        dao.markTaskCompleted(
-            taskId = taskId,
-            finalBytes = finalSize,
-            savePath = finalSavePath,
-            mediaStoreUri = mediaUri,
-            completedAt = System.currentTimeMillis()
-        )
-        VeloxDownloadService.notifyCompleted(context, taskId, task.fileName, finalSize)
     }
 
-    private fun buildRequest(
-        url: String,
-        userAgent: String,
-        referer: String,
-        cookieHeader: String
-    ): Request.Builder {
-        return Request.Builder()
-            .url(url)
-            .header("User-Agent", userAgent.ifBlank { currentSettings.defaultUserAgentPreset.value })
-            .header("Accept", "*/*")
-            .header("Accept-Encoding", "identity")
-            .header("Connection", "keep-alive")
-            .apply {
-                if (referer.isNotBlank()) header("Referer", referer)
-                if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
-            }
+    private fun cancelTaskExecution(taskId: Long) {
+        muxer.cancelTask(taskId)
+        cancelAllCallsForTask(taskId)
+        activeJobs.remove(taskId)?.cancel()
     }
 
-    private fun hasActiveInternet(): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    private fun registerCall(taskId: Long, call: Call) {
+        activeCalls.computeIfAbsent(taskId) { ConcurrentHashMap.newKeySet() }.add(call)
     }
 
-    private fun isOnUnmeteredWifi(): Boolean {
+    private fun unregisterCall(taskId: Long, call: Call) {
+        activeCalls[taskId]?.remove(call)
+    }
+
+    private fun cancelAllCallsForTask(taskId: Long) {
+        activeCalls.remove(taskId)?.forEach { runCatching { it.cancel() } }
+    }
+
+    private suspend fun recoverInterruptedTasksOnStartup() {
+        val running = dao.getRunningTasks()
+        for (task in running) {
+            dao.updateTaskStatus(task.id, DownloadStatus.PAUSED, "Interrupted — tap Resume to continue")
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    engineScope.launch {
+                        resumeAutoPausedTasks(NETWORK_WAIT_REASON)
+                        if (isOnUnmeteredOrWifi()) {
+                            resumeAutoPausedTasks(WIFI_WAIT_REASON)
+                        }
+                    }
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    val onWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                    engineScope.launch {
+                        if (onWifi) {
+                            resumeAutoPausedTasks(WIFI_WAIT_REASON)
+                        } else if (currentSettings.wifiOnly && hasActiveTasks()) {
+                            pauseAll(WIFI_WAIT_REASON)
+                        }
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    engineScope.launch {
+                        delay(1_200L)
+                        if (cm.activeNetwork == null && hasActiveTasks()) {
+                            pauseAll(NETWORK_WAIT_REASON)
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    private suspend fun resumeAutoPausedTasks(reason: String) {
+        val paused = dao.getTasksByStatus(DownloadStatus.PAUSED)
+            .filter { it.errorMessage == reason }
+        if (paused.isEmpty()) return
+        paused.forEach { dao.updateTaskStatus(it.id, DownloadStatus.QUEUED, "") }
+        scheduleQueuedTasks()
+    }
+
+    private fun isOnUnmeteredOrWifi(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
         val network = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(network) ?: return false
@@ -2032,8 +1337,7 @@ class VeloxDownloadEngine(
         val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
         val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
         if (level < 0 || scale <= 0) return false
-        val pct = (level * 100) / scale
-        return pct < 15
+        return (level * 100) / scale < 15
     }
 
     private fun isPowerSaveOrThermallyThrottled(): Boolean {
@@ -2043,32 +1347,20 @@ class VeloxDownloadEngine(
         }.getOrDefault(false)
     }
 
-    /**
-     * Gentle thermal & battery-saver governor: scales back parallel worker count smoothly
-     * if Android Battery Saver is active or thermal pressure reaches MODERATE+, preventing
-     * overheating and excessive battery drain without stopping transfers.
-     */
     private fun effectiveWorkerCap(requested: Int): Int {
-        return if (isPowerSaveOrThermallyThrottled()) {
-            requested.coerceAtMost(6)
-        } else {
-            requested
-        }
+        return if (isPowerSaveOrThermallyThrottled()) requested.coerceAtMost(6) else requested
     }
 
     private fun syncForegroundService(activeCount: Int) {
-        if (activeCount > 0) {
-            VeloxDownloadService.start(context)
-        } else {
-            VeloxDownloadService.stop(context)
-        }
+        if (activeCount > 0) VeloxDownloadService.start(context)
+        else VeloxDownloadService.stop(context)
     }
 
     companion object {
         private const val WIFI_WAIT_REASON = "Waiting for Wi-Fi connection"
         private const val NETWORK_WAIT_REASON = "Waiting for network to return"
         private const val LOW_BATTERY_REASON = "Paused — low battery (<15%)"
-        private const val FOREGROUND_TELEMETRY_MS = 300L
+        private const val FOREGROUND_TELEMETRY_MS = 280L
         private const val POWER_SAVE_TELEMETRY_MS = 750L
         private const val BACKGROUND_TELEMETRY_MS = 2_000L
         private const val DB_CHECKPOINT_INTERVAL_MS = 4_000L

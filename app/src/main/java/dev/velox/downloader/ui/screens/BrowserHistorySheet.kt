@@ -322,24 +322,24 @@ internal fun BrowserHistorySheet(
                                     }
                                     IconButton(
                                         onClick = { onCopyUrl(entry.url) },
-                                        modifier = Modifier.size(38.dp)
+                                        modifier = Modifier.size(48.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.ContentCopy,
                                             contentDescription = "Copy website URL",
                                             tint = VeloxColors.TextSecondary,
-                                            modifier = Modifier.size(16.dp)
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                     IconButton(
                                         onClick = { onDeleteEntry(entry.id) },
-                                        modifier = Modifier.size(38.dp)
+                                        modifier = Modifier.size(48.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.DeleteOutline,
                                             contentDescription = "Delete history entry",
                                             tint = VeloxColors.TextTertiary,
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier.size(19.dp)
                                         )
                                     }
                                 }

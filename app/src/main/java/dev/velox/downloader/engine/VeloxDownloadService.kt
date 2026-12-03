@@ -57,6 +57,8 @@ class VeloxDownloadService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var screenReceiverRegistered = false
+    private var inForeground = false
+    private var startGeneration = 0L
 
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -86,25 +88,32 @@ class VeloxDownloadService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as VeloxApplication
+        startGeneration++
+        val myGen = startGeneration
+
+        if (!inForeground) {
+            val initialNotification = buildProgressNotification(
+                headline = "DownloaderX Active",
+                subtitle = if (intent?.action == ACTION_PAUSE_ALL) "Pausing transfers…" else "Starting multi-connection transfer…",
+                progressPercent = -1
+            )
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                initialNotification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+            inForeground = true
+        }
+
         if (intent?.action == ACTION_PAUSE_ALL) {
             serviceScope.launch {
                 app.downloadEngine.pauseAll()
-                stopSelfSafely()
+                stopSelfSafely(myGen)
             }
             return START_NOT_STICKY
         }
 
-        val initialNotification = buildProgressNotification(
-            headline = "DownloaderX Active",
-            subtitle = "Starting multi-connection transfer…",
-            progressPercent = -1
-        )
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            initialNotification,
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        )
         running = true
 
         if (app.downloadEngine.hasActiveTasks()) {
@@ -117,9 +126,10 @@ class VeloxDownloadService : Service() {
                 app.downloadEngine.telemetry.collectLatest { state ->
                     if (state.activeTaskCount == 0) {
                         if (app.downloadEngine.hasActiveTasks()) return@collectLatest
+                        val idleGen = startGeneration
                         delay(450L)
-                        if (!app.downloadEngine.hasActiveTasks()) {
-                            stopSelfSafely()
+                        if (!app.downloadEngine.hasActiveTasks() && startGeneration == idleGen) {
+                            stopSelfSafely(idleGen)
                         }
                     } else {
                         syncTransferLocks()
@@ -255,8 +265,10 @@ class VeloxDownloadService : Service() {
             PackageManager.PERMISSION_GRANTED
     }
 
-    private fun stopSelfSafely() {
+    private fun stopSelfSafely(expectedGen: Long = startGeneration) {
+        if (expectedGen != startGeneration) return
         running = false
+        inForeground = false
         releaseTransferLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -264,6 +276,7 @@ class VeloxDownloadService : Service() {
 
     override fun onDestroy() {
         running = false
+        inForeground = false
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenStateReceiver) }
             screenReceiverRegistered = false

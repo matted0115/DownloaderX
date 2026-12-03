@@ -59,7 +59,7 @@
     <string name="add_advanced_options">Headers, Cookies &amp; Checksum</string>
     <string name="add_referer_label">Referer (Optional)</string>
     <string name="add_cookie_label">Cookie Header (Optional)</string>
-    <string name="add_checksum_label">Expected SHA-256 (Optional)</string>
+    <string name="add_checksum_label">Expected Checksum (MD5 / SHA-1 / SHA-256 / SHA-512)</string>
     <string name="add_user_agent_label">User-Agent</string>
     <string name="add_start_button">Start Max-Speed Download</string>
     <string name="add_start_batch_button">Download %1$d Links</string>
@@ -71,8 +71,8 @@
     <!-- Task Detail Sheet -->
     <string name="detail_segments_title">Live TCP Segments</string>
     <string name="detail_file_info_title">File Details</string>
-    <string name="detail_verify_hash">Verify SHA-256</string>
-    <string name="detail_verifying_hash">Calculating hash…</string>
+    <string name="detail_verify_hash">Verify Checksum</string>
+    <string name="detail_verifying_hash">Calculating digest…</string>
     <string name="detail_hash_match">Checksum verified</string>
     <string name="detail_hash_mismatch">Checksum mismatch</string>
     <string name="detail_open_file">Open</string>

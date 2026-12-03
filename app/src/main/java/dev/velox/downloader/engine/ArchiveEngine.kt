@@ -4,7 +4,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
-import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -35,21 +34,24 @@ data class ArchiveExtractResult(
 )
 
 /**
- * Native Zero-Duplication Multi-Archive Engine (ZIP, JAR, GZ, TAR.GZ / TGZ):
- * - Inspects ZIP/JAR and TAR.GZ/TGZ/GZ archives safely on IO dispatcher
+ * Native Zero-Duplication Multi-Archive Engine (ZIP, JAR, TAR, TAR.GZ / TGZ, GZ):
+ * - Supports GNU LongLink ('L'), PAX ('x') extended >100-char paths, and GNU base-256 large sizes
  * - Streams extracted files directly into public Downloads/DownloaderX/<folder> via MediaStore
  *   when public export is enabled — leaving 0 bytes of duplicate data in private app storage
+ * - Verifies every MediaStore export succeeded before counting extracted files
  * - Enforces canonical Zip-Slip path confinement and a 2 GB extraction cap (zip-bomb protection)
  */
 object ArchiveEngine {
 
     private const val MAX_EXTRACT_TOTAL_BYTES = 2L * 1024L * 1024L * 1024L // 2 GB safety cap
     private const val MAX_EXTRACT_ENTRIES = 2_000
+    private const val MAX_METADATA_BLOCK_BYTES = 64 * 1024
 
     fun isSupportedArchive(fileName: String): Boolean {
         val lower = fileName.lowercase(Locale.US)
         return lower.endsWith(".zip") ||
             lower.endsWith(".jar") ||
+            lower.endsWith(".tar") ||
             lower.endsWith(".tar.gz") ||
             lower.endsWith(".tgz") ||
             lower.endsWith(".gz")
@@ -62,6 +64,11 @@ object ArchiveEngine {
         return lower.endsWith(".tar.gz") || lower.endsWith(".tgz")
     }
 
+    private fun isPlainTar(fileName: String): Boolean {
+        val lower = fileName.lowercase(Locale.US)
+        return lower.endsWith(".tar")
+    }
+
     private fun isPlainGz(fileName: String): Boolean {
         val lower = fileName.lowercase(Locale.US)
         return lower.endsWith(".gz") && !lower.endsWith(".tar.gz")
@@ -70,7 +77,8 @@ object ArchiveEngine {
     suspend fun inspectArchive(file: File, displayName: String = file.name): ArchiveSummary = withContext(Dispatchers.IO) {
         if (!file.exists() || !file.isFile || file.length() <= 0L) return@withContext ArchiveSummary()
         when {
-            isTarGz(displayName) -> inspectTarGz(file)
+            isTarGz(displayName) -> inspectTarStream(file, gzipped = true)
+            isPlainTar(displayName) -> inspectTarStream(file, gzipped = false)
             isPlainGz(displayName) -> inspectPlainGz(file, displayName)
             else -> inspectZip(file)
         }
@@ -117,21 +125,41 @@ object ArchiveEngine {
         )
     }
 
-    private fun inspectTarGz(file: File): ArchiveSummary {
+    private fun inspectTarStream(file: File, gzipped: Boolean): ArchiveSummary {
         return runCatching {
             var files = 0
             var totalBytes = 0L
             val preview = mutableListOf<ArchiveEntryInfo>()
-            GZIPInputStream(BufferedInputStream(FileInputStream(file), 64 * 1024)).use { gz ->
+            openTarInputStream(file, gzipped).use { tar ->
                 val header = ByteArray(512)
+                var nextLongName: String? = null
+                var nextPaxSize: Long? = null
                 while (true) {
-                    if (!readFully(gz, header)) break
+                    if (!readFully(tar, header)) break
                     if (isAllZeroBlock(header)) break
+                    val rawSize = parseTarSize(header, 124, 12)
+                    val typeFlag = header[156].toInt().toChar()
+
+                    // Handle GNU LongLink ('L') and PAX extended header ('x')
+                    if (typeFlag == 'L' || typeFlag == 'x') {
+                        val metaBytes = readTarMetadataBytes(tar, rawSize)
+                        if (typeFlag == 'L') {
+                            nextLongName = String(metaBytes, Charsets.UTF_8).trimEnd('\u0000', '\n', '\r')
+                        } else {
+                            val pax = parsePaxRecords(metaBytes)
+                            pax["path"]?.let { nextLongName = it }
+                            pax["size"]?.toLongOrNull()?.let { nextPaxSize = it }
+                        }
+                        continue
+                    }
+
+                    val size = nextPaxSize ?: rawSize
                     val name = parseTarString(header, 0, 100)
                     val prefix = parseTarString(header, 345, 155)
-                    val fullName = if (prefix.isNotBlank()) "$prefix/$name" else name
-                    val size = parseTarOctal(header, 124, 12)
-                    val typeFlag = header[156].toInt().toChar()
+                    val fullName = nextLongName ?: if (prefix.isNotBlank()) "$prefix/$name" else name
+                    nextLongName = null
+                    nextPaxSize = null
+
                     val isDir = typeFlag == '5' || fullName.endsWith("/")
                     if (!isDir && fullName.isNotBlank() && (typeFlag == '0' || typeFlag == '\u0000')) {
                         files++
@@ -141,7 +169,7 @@ object ArchiveEngine {
                         }
                     }
                     val paddedSize = ((size + 511L) / 512L) * 512L
-                    if (paddedSize > 0L) skipFully(gz, paddedSize)
+                    if (paddedSize > 0L) skipFully(tar, paddedSize)
                     if (files >= MAX_EXTRACT_ENTRIES) break
                 }
             }
@@ -149,7 +177,7 @@ object ArchiveEngine {
                 fileCount = files,
                 totalUncompressedBytes = totalBytes,
                 previewEntries = preview,
-                formatLabel = "TAR.GZ",
+                formatLabel = if (gzipped) "TAR.GZ" else "TAR",
                 isInspectable = files > 0
             )
         }.getOrDefault(ArchiveSummary())
@@ -163,7 +191,8 @@ object ArchiveEngine {
     ): ArchiveExtractResult = withContext(Dispatchers.IO) {
         require(archiveFile.exists() && archiveFile.isFile) { "Archive file not found on storage" }
         when {
-            isTarGz(displayName) -> extractTarGz(archiveFile, displayName, storage, exportToPublicDownloads)
+            isTarGz(displayName) -> extractTarStream(archiveFile, displayName, gzipped = true, storage, exportToPublicDownloads)
+            isPlainTar(displayName) -> extractTarStream(archiveFile, displayName, gzipped = false, storage, exportToPublicDownloads)
             isPlainGz(displayName) -> extractPlainGz(archiveFile, displayName, storage, exportToPublicDownloads)
             else -> extractZip(archiveFile, displayName, storage, exportToPublicDownloads)
         }
@@ -184,8 +213,6 @@ object ArchiveEngine {
         var extractedBytes = 0L
 
         if (exportToPublicDownloads) {
-            // Stream every entry directly into public MediaStore Downloads/DownloaderX/<folderName>
-            // with ZERO persistent private copy in App Data!
             ZipFile(zipFile).use { zip ->
                 val entries = zip.entries()
                 while (entries.hasMoreElements()) {
@@ -200,16 +227,18 @@ object ArchiveEngine {
                     val mime = storage.resolveCleanMimeType(leafName, null)
 
                     val bounded = BoundedInputStream(zip.getInputStream(entry), MAX_EXTRACT_TOTAL_BYTES - extractedBytes)
-                    bounded.use { input ->
+                    val exportedUri = bounded.use { input ->
                         storage.exportStreamToMediaStoreDownloads(
                             input = input,
                             displayName = leafName,
                             mimeType = mime,
                             subFolder = targetSubFolder
                         )
-                        extractedBytes += bounded.bytesRead
                     }
-                    extractedFiles++
+                    if (exportedUri != null) {
+                        extractedBytes += bounded.bytesRead
+                        extractedFiles++
+                    }
                 }
             }
         } else {
@@ -281,7 +310,9 @@ object ArchiveEngine {
             val bounded = BoundedInputStream(gz, MAX_EXTRACT_TOTAL_BYTES)
             if (exportToPublicDownloads) {
                 val mime = storage.resolveCleanMimeType(innerName, null)
-                storage.exportStreamToMediaStoreDownloads(bounded, innerName, mime)
+                val uri = storage.exportStreamToMediaStoreDownloads(bounded, innerName, mime)
+                    ?: throw IllegalStateException("Could not write decompressed file to Downloads")
+                require(uri.isNotBlank())
                 totalBytes = bounded.bytesRead
             } else {
                 val outFile = storage.confinedTargetFile(storage.resolveUniqueFileName(innerName))
@@ -299,9 +330,10 @@ object ArchiveEngine {
         )
     }
 
-    private fun extractTarGz(
-        tarGzFile: File,
+    private fun extractTarStream(
+        tarFile: File,
         displayName: String,
+        gzipped: Boolean,
         storage: StorageHelper,
         exportToPublicDownloads: Boolean
     ): ArchiveExtractResult {
@@ -309,6 +341,7 @@ object ArchiveEngine {
             displayName
                 .replace(Regex("""\.tar\.gz$""", RegexOption.IGNORE_CASE), "")
                 .replace(Regex("""\.tgz$""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""\.tar$""", RegexOption.IGNORE_CASE), "")
                 .ifBlank { "extracted_tar" }
         )
         var extractedFiles = 0
@@ -327,17 +360,37 @@ object ArchiveEngine {
         } else null
         val canonicalRoot = localTargetDir?.let { it.canonicalPath + File.separator }
 
-        GZIPInputStream(BufferedInputStream(FileInputStream(tarGzFile), 64 * 1024)).use { gz ->
+        openTarInputStream(tarFile, gzipped).use { tar ->
             val header = ByteArray(512)
+            var nextLongName: String? = null
+            var nextPaxSize: Long? = null
+
             while (true) {
-                if (!readFully(gz, header)) break
+                if (!readFully(tar, header)) break
                 if (isAllZeroBlock(header)) break
 
+                val rawSize = parseTarSize(header, 124, 12)
+                val typeFlag = header[156].toInt().toChar()
+
+                if (typeFlag == 'L' || typeFlag == 'x') {
+                    val metaBytes = readTarMetadataBytes(tar, rawSize)
+                    if (typeFlag == 'L') {
+                        nextLongName = String(metaBytes, Charsets.UTF_8).trimEnd('\u0000', '\n', '\r')
+                    } else {
+                        val pax = parsePaxRecords(metaBytes)
+                        pax["path"]?.let { nextLongName = it }
+                        pax["size"]?.toLongOrNull()?.let { nextPaxSize = it }
+                    }
+                    continue
+                }
+
+                val size = nextPaxSize ?: rawSize
                 val name = parseTarString(header, 0, 100)
                 val prefix = parseTarString(header, 345, 155)
-                val rawFull = if (prefix.isNotBlank()) "$prefix/$name" else name
-                val size = parseTarOctal(header, 124, 12)
-                val typeFlag = header[156].toInt().toChar()
+                val rawFull = nextLongName ?: if (prefix.isNotBlank()) "$prefix/$name" else name
+                nextLongName = null
+                nextPaxSize = null
+
                 val paddedSize = ((size + 511L) / 512L) * 512L
                 val padding = paddedSize - size
 
@@ -345,7 +398,7 @@ object ArchiveEngine {
                 val isRegularFile = cleanRel != null && (typeFlag == '0' || typeFlag == '\u0000') && !rawFull.endsWith("/")
 
                 if (!isRegularFile || extractedFiles >= MAX_EXTRACT_ENTRIES) {
-                    if (paddedSize > 0L) skipFully(gz, paddedSize)
+                    if (paddedSize > 0L) skipFully(tar, paddedSize)
                     continue
                 }
 
@@ -353,16 +406,17 @@ object ArchiveEngine {
                     throw IllegalStateException("Archive exceeds 2 GB extraction safety limit")
                 }
 
-                val entryStream = FixedLengthInputStream(gz, size)
+                val entryStream = FixedLengthInputStream(tar, size)
+                var wroteOk = true
                 if (exportToPublicDownloads) {
                     val leafName = UrlParser.sanitizeFileName(cleanRel!!.substringAfterLast('/'))
                     val subDir = cleanRel.substringBeforeLast('/', "")
                     val targetSubFolder = if (subDir.isBlank()) folderName else "$folderName/$subDir"
                     val mime = storage.resolveCleanMimeType(leafName, null)
-                    storage.exportStreamToMediaStoreDownloads(entryStream, leafName, mime, targetSubFolder)
-                    // Drain any unread bytes of this entry if export failed
+                    val exportedUri = storage.exportStreamToMediaStoreDownloads(entryStream, leafName, mime, targetSubFolder)
+                    wroteOk = exportedUri != null
                     val remaining = size - entryStream.bytesRead
-                    if (remaining > 0L) skipFully(gz, remaining)
+                    if (remaining > 0L) skipFully(tar, remaining)
                 } else {
                     val outFile = File(localTargetDir!!, cleanRel!!)
                     if (!outFile.canonicalPath.startsWith(canonicalRoot!!)) {
@@ -373,19 +427,59 @@ object ArchiveEngine {
                         entryStream.copyTo(out, bufferSize = 64 * 1024)
                     }
                 }
-                if (padding > 0L) skipFully(gz, padding)
-                extractedBytes += size
-                extractedFiles++
+                if (padding > 0L) skipFully(tar, padding)
+                if (wroteOk) {
+                    extractedBytes += size
+                    extractedFiles++
+                }
             }
         }
 
-        require(extractedFiles > 0) { "TAR.GZ archive contained no extractable files" }
+        require(extractedFiles > 0) { "TAR archive contained no extractable files" }
         return ArchiveExtractResult(
             extractedCount = extractedFiles,
             totalExtractedBytes = extractedBytes,
             outputFolderName = folderName,
             exportedToPublic = exportToPublicDownloads
         )
+    }
+
+    private fun openTarInputStream(file: File, gzipped: Boolean): InputStream {
+        val buffered = BufferedInputStream(FileInputStream(file), 64 * 1024)
+        return if (gzipped) GZIPInputStream(buffered) else buffered
+    }
+
+    private fun readTarMetadataBytes(tar: InputStream, size: Long): ByteArray {
+        val padded = ((size + 511L) / 512L) * 512L
+        if (size <= 0L || size > MAX_METADATA_BLOCK_BYTES) {
+            if (padded > 0L) skipFully(tar, padded)
+            return ByteArray(0)
+        }
+        val data = ByteArray(size.toInt())
+        readFully(tar, data)
+        val pad = padded - size
+        if (pad > 0L) skipFully(tar, pad)
+        return data
+    }
+
+    private fun parsePaxRecords(data: ByteArray): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        val text = String(data, Charsets.UTF_8)
+        var pos = 0
+        while (pos < text.length) {
+            val spaceIdx = text.indexOf(' ', pos)
+            if (spaceIdx <= pos) break
+            val recLen = text.substring(pos, spaceIdx).toIntOrNull() ?: break
+            val end = (pos + recLen).coerceAtMost(text.length)
+            val kv = text.substring(spaceIdx + 1, end).trimEnd('\n', '\r')
+            val eq = kv.indexOf('=')
+            if (eq > 0) {
+                out[kv.substring(0, eq)] = kv.substring(eq + 1)
+            }
+            if (recLen <= 0) break
+            pos += recLen
+        }
+        return out
     }
 
     private fun sanitizeArchiveRelativePath(rawName: String): String? {
@@ -426,10 +520,20 @@ object ArchiveEngine {
         return String(buf, offset, end - offset, Charsets.UTF_8).trim()
     }
 
-    private fun parseTarOctal(buf: ByteArray, offset: Int, length: Int): Long {
+    /**
+     * Parses both standard POSIX octal sizes and GNU base-256 binary sizes (>8 GB entries).
+     */
+    private fun parseTarSize(buf: ByteArray, offset: Int, length: Int): Long {
+        if (offset < buf.size && (buf[offset].toInt() and 0x80) != 0) {
+            var value = 0L
+            for (i in 1 until length) {
+                value = (value shl 8) or (buf[offset + i].toInt() and 0xFF).toLong()
+            }
+            return value.coerceAtLeast(0L)
+        }
         val raw = parseTarString(buf, offset, length).trim()
         if (raw.isEmpty()) return 0L
-        return raw.toLongOrNull(8) ?: 0L
+        return raw.toLongOrNull(8)?.coerceAtLeast(0L) ?: 0L
     }
 
     private class BoundedInputStream(
@@ -482,7 +586,6 @@ object ArchiveEngine {
             return n
         }
 
-        // Do not close underlying tar stream!
         override fun close() = Unit
     }
 }

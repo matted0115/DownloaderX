@@ -76,6 +76,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -114,12 +115,16 @@ import java.io.FileOutputStream
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+private const val MAX_STAGED_BLOB_BYTES = 134_217_728L // 128 MB hard safety cap
 
 private class StagedBlobTransfer(
     val fileName: String,
     val mimeType: String,
     val tempFile: File,
-    val outStream: BufferedOutputStream
+    val outStream: BufferedOutputStream,
+    val bytesWritten: AtomicLong = AtomicLong(0L)
 )
 
 /**
@@ -521,7 +526,8 @@ fun BrowserScreen(
 
             @JavascriptInterface
             fun onBlobChunkStart(token: String, transferId: String, fileName: String, mimeType: String, totalBytes: Long) {
-                if (token != bridgeToken || transferId.isBlank() || totalBytes > 134_217_728L) return
+                if (token != bridgeToken || transferId.isBlank() || totalBytes <= 0L || totalBytes > MAX_STAGED_BLOB_BYTES) return
+                if (stagedBlobs.size >= 4) return
                 runCatching {
                     val tempFile = File.createTempFile("blob_", ".tmp", context.cacheDir)
                     val out = BufferedOutputStream(FileOutputStream(tempFile), 64 * 1024)
@@ -540,7 +546,23 @@ fun BrowserScreen(
                 val transfer = stagedBlobs[transferId] ?: return
                 runCatching {
                     val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+                    val written = transfer.bytesWritten.addAndGet(bytes.size.toLong())
+                    if (written > MAX_STAGED_BLOB_BYTES) {
+                        stagedBlobs.remove(transferId)?.let { aborted ->
+                            runCatching { aborted.outStream.close() }
+                            runCatching { aborted.tempFile.delete() }
+                        }
+                        hostWebView.post {
+                            onBannerMessage("Blob capture exceeded 128 MB limit and was aborted")
+                        }
+                        return
+                    }
                     transfer.outStream.write(bytes)
+                }.onFailure {
+                    stagedBlobs.remove(transferId)?.let { failed ->
+                        runCatching { failed.outStream.close() }
+                        runCatching { failed.tempFile.delete() }
+                    }
                 }
             }
 
@@ -785,10 +807,14 @@ fun BrowserScreen(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(if (isWideScreen) 38.dp else 42.dp)
+                    .height(if (isWideScreen) 40.dp else 44.dp)
                     .clip(RoundedCornerShape(22.dp))
                     .background(VeloxColors.ObsidianCard)
-                    .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(22.dp))
+                    .border(
+                        0.75.dp,
+                        if (addressBarFocused) VeloxColors.CyanPrimary.copy(alpha = 0.7f) else VeloxColors.HairlineBorder,
+                        RoundedCornerShape(22.dp)
+                    )
                     .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -833,27 +859,34 @@ fun BrowserScreen(
                 }
             }
 
-            // Tab Switcher Counter Pill
+            // Tab Switcher Counter Pill (48dp touch target)
             Box(
                 modifier = Modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(VeloxColors.ObsidianCard)
-                    .border(
-                        1.5.dp,
-                        if (tabs.size > 1) VeloxColors.CyanPrimary.copy(alpha = 0.7f) else VeloxColors.HairlineBorder,
-                        RoundedCornerShape(12.dp)
-                    )
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(14.dp))
                     .clickable { showTabsSheet = true }
                     .testTag("browser_tabs_button"),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = if (tabs.size > 99) "99" else tabs.size.toString(),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (tabs.size > 1) VeloxColors.CyanPrimary else VeloxColors.TextPrimary,
-                    fontWeight = FontWeight.Bold
-                )
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(VeloxColors.ObsidianCard)
+                        .border(
+                            1.25.dp,
+                            if (tabs.size > 1) VeloxColors.CyanPrimary.copy(alpha = 0.72f) else VeloxColors.HairlineBorder,
+                            RoundedCornerShape(10.dp)
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (tabs.size > 99) "99" else tabs.size.toString(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (tabs.size > 1) VeloxColors.CyanPrimary else VeloxColors.TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
 
             IconButton(
@@ -863,7 +896,7 @@ fun BrowserScreen(
                     else if (currentUrl.isNotBlank()) wv?.reload()
                     else navigateToInput(addressText)
                 },
-                modifier = Modifier.size(38.dp).testTag("browser_reload_button")
+                modifier = Modifier.size(48.dp).testTag("browser_reload_button")
             ) {
                 Icon(
                     imageVector = if (isLoading) Icons.Rounded.Close else Icons.Rounded.Refresh,
@@ -876,7 +909,7 @@ fun BrowserScreen(
             Box {
                 IconButton(
                     onClick = { showToolsMenu = true },
-                    modifier = Modifier.size(38.dp).testTag("browser_tools_menu_button")
+                    modifier = Modifier.size(48.dp).testTag("browser_tools_menu_button")
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.MoreVert,
@@ -1134,20 +1167,20 @@ fun BrowserScreen(
                 IconButton(
                     onClick = { webViewRef?.findNext(false) },
                     enabled = findTotalMatches > 0,
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Previous match", tint = if (findTotalMatches > 0) VeloxColors.TextPrimary else VeloxColors.TextTertiary, modifier = Modifier.size(20.dp))
                 }
                 IconButton(
                     onClick = { webViewRef?.findNext(true) },
                     enabled = findTotalMatches > 0,
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Next match", tint = if (findTotalMatches > 0) VeloxColors.TextPrimary else VeloxColors.TextTertiary, modifier = Modifier.size(20.dp))
                 }
                 IconButton(
                     onClick = { closeFindBar() },
-                    modifier = Modifier.size(36.dp).testTag("browser_find_close")
+                    modifier = Modifier.size(48.dp).testTag("browser_find_close")
                 ) {
                     Icon(Icons.Rounded.Close, contentDescription = "Close find", tint = VeloxColors.TextSecondary, modifier = Modifier.size(18.dp))
                 }
@@ -1296,7 +1329,9 @@ fun BrowserScreen(
                                     readerModeActive = false
                                     if (!url.isNullOrBlank()) {
                                         currentUrl = url
-                                        addressText = url
+                                        if (!addressBarFocused) {
+                                            addressText = url
+                                        }
                                         val fallbackTitle = pageTitle.ifBlank { FormatUtils.hostFromUrl(url) }
                                         syncActiveTab(url, fallbackTitle)
                                         onUrlChanged(url)
@@ -1604,24 +1639,26 @@ fun BrowserScreen(
                         }
                         IconButton(
                             onClick = { scanActivePage() },
-                            modifier = Modifier.size(40.dp).testTag("popup_scan_button")
+                            modifier = Modifier.size(48.dp).testTag("popup_scan_button")
                         ) {
                             Icon(Icons.Rounded.Radar, contentDescription = "Scan pop-up", tint = VeloxColors.CyanPrimary, modifier = Modifier.size(20.dp))
                         }
                         IconButton(
                             onClick = { closeActivePopup() },
-                            modifier = Modifier.size(40.dp).testTag("popup_close_button")
+                            modifier = Modifier.size(48.dp).testTag("popup_close_button")
                         ) {
                             Icon(Icons.Rounded.Close, contentDescription = "Close pop-up", tint = VeloxColors.TextPrimary, modifier = Modifier.size(20.dp))
                         }
                     }
-                    AndroidView(
-                        factory = {
-                            (popupView.parent as? ViewGroup)?.removeView(popupView)
-                            popupView
-                        },
-                        modifier = Modifier.weight(1f).fillMaxWidth()
-                    )
+                    key(popupView) {
+                        AndroidView(
+                            factory = {
+                                (popupView.parent as? ViewGroup)?.removeView(popupView)
+                                popupView
+                            },
+                            modifier = Modifier.weight(1f).fillMaxWidth()
+                        )
+                    }
                 }
             }
 
@@ -1697,7 +1734,7 @@ fun BrowserScreen(
                                 sniffedList.clear()
                             }
                         },
-                        modifier = Modifier.size(40.dp).testTag("browser_back_button")
+                        modifier = Modifier.size(48.dp).testTag("browser_back_button")
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -1709,7 +1746,7 @@ fun BrowserScreen(
                     IconButton(
                         onClick = { webViewRef?.goForward() },
                         enabled = canGoForward,
-                        modifier = Modifier.size(40.dp).testTag("browser_forward_button")
+                        modifier = Modifier.size(48.dp).testTag("browser_forward_button")
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
@@ -1720,7 +1757,7 @@ fun BrowserScreen(
                     }
                     IconButton(
                         onClick = { showHistorySheet = true },
-                        modifier = Modifier.size(40.dp).testTag("browser_history_button")
+                        modifier = Modifier.size(48.dp).testTag("browser_history_button")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.History,

@@ -1,8 +1,10 @@
 package dev.velox.downloader.engine
 
+import android.graphics.Bitmap
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
@@ -11,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -92,20 +95,6 @@ class MediaMuxerEngine {
                 outPath
             )
             if (runFfmpegArgs(transcodeAudioArgs, taskId) && outputFile.exists() && outputFile.length() > 0L) {
-                return@withContext outputFile.length()
-            }
-
-            // 2b) Matroska fallback if video codec itself (e.g., VP9/AV1 odd profile) fails MP4 muxing
-            val mkvFallbackArgs = arrayOf(
-                "-y", "-hide_banner", "-loglevel", "error",
-                "-i", videoPath,
-                "-i", audioPath,
-                "-map", "0:v:0", "-map", "1:a:0",
-                "-c", "copy",
-                "-f", "matroska",
-                outPath
-            )
-            if (runFfmpegArgs(mkvFallbackArgs, taskId) && outputFile.exists() && outputFile.length() > 0L) {
                 return@withContext outputFile.length()
             }
         }
@@ -212,14 +201,17 @@ class MediaMuxerEngine {
         require(inputFile.exists() && inputFile.length() > 0L) { "Input media file is empty" }
         outputFile.parentFile?.mkdirs()
 
-        val ext = outputFormat.lowercase(Locale.US).removePrefix(".")
-        val muxerFmt = resolveFfmpegFormat(ext)
+        val normalizedExt = when (val raw = outputFormat.lowercase(Locale.US).removePrefix(".")) {
+            "m4a", "flac", "opus", "wav", "aac" -> raw
+            else -> "m4a"
+        }
+        val muxerFmt = resolveFfmpegFormat(normalizedExt)
         val inPath = inputFile.absolutePath
         val outPath = outputFile.absolutePath
 
         // 1) Try zero-loss stream-copy first when container supports the original codec
-        if (ext in setOf("m4a", "opus", "aac", "mp3", "flac")) {
-            val copyArgs = if (ext == "m4a") {
+        if (normalizedExt in setOf("m4a", "opus", "aac", "flac")) {
+            val copyArgs = if (normalizedExt == "m4a") {
                 arrayOf(
                     "-y", "-hide_banner", "-loglevel", "error",
                     "-i", inPath,
@@ -243,7 +235,7 @@ class MediaMuxerEngine {
         }
 
         // 2) Built-in FFmpeg encoder (100% bundled in ffmpeg-kit-min)
-        val encodeArgs = when (ext) {
+        val encodeArgs = when (normalizedExt) {
             "flac" -> arrayOf(
                 "-y", "-hide_banner", "-loglevel", "error",
                 "-i", inPath,
@@ -265,6 +257,13 @@ class MediaMuxerEngine {
                 "-f", "ogg",
                 outPath
             )
+            "aac" -> arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", inPath,
+                "-vn", "-c:a", "aac", "-b:a", "256k",
+                "-f", "adts",
+                outPath
+            )
             else -> arrayOf(
                 "-y", "-hide_banner", "-loglevel", "error",
                 "-i", inPath,
@@ -279,11 +278,11 @@ class MediaMuxerEngine {
         }
 
         // 3) Native Android MediaMuxer audio-track extraction fallback (for M4A/AAC)
-        if (ext == "m4a" && extractAudioNative(inputFile, outputFile) && outputFile.length() > 0L) {
+        if (normalizedExt == "m4a" && extractAudioNative(inputFile, outputFile) && outputFile.length() > 0L) {
             return@withContext outputFile.length()
         }
 
-        throw IllegalStateException("Could not extract $ext audio track from this media file")
+        throw IllegalStateException("Could not extract $normalizedExt audio track from this media file")
     }
 
     /**
@@ -409,6 +408,58 @@ class MediaMuxerEngine {
             return@withContext outputFile.length()
         }
         throw IllegalStateException("Could not render animated GIF from this video")
+    }
+
+    /**
+     * Captures a full-resolution lossless PNG frame snapshot at [timestampSec].
+     * Uses FFmpeg first and seamlessly falls back to Android 15 hardware MediaMetadataRetriever.
+     */
+    suspend fun captureVideoFrame(
+        inputFile: File,
+        outputFile: File,
+        timestampSec: Double,
+        taskId: Long = 0L
+    ): Long = withContext(Dispatchers.IO) {
+        require(inputFile.exists() && inputFile.length() > 0L) { "Input video file is empty" }
+        val safeTs = timestampSec.coerceAtLeast(0.0)
+        outputFile.parentFile?.mkdirs()
+
+        val tsStr = String.format(Locale.US, "%.2f", safeTs)
+        val args = arrayOf(
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", tsStr,
+            "-i", inputFile.absolutePath,
+            "-frames:v", "1",
+            "-f", "image2",
+            "-c:v", "png",
+            outputFile.absolutePath
+        )
+        if (runFfmpegArgs(args, taskId) && outputFile.exists() && outputFile.length() > 0L) {
+            return@withContext outputFile.length()
+        }
+
+        // Hardware fallback via Android MediaMetadataRetriever
+        val retriever = MediaMetadataRetriever()
+        var bitmap: Bitmap? = null
+        try {
+            retriever.setDataSource(inputFile.absolutePath)
+            val timeUs = (safeTs * 1_000_000.0).toLong()
+            bitmap = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            if (bitmap != null) {
+                FileOutputStream(outputFile).use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                if (outputFile.exists() && outputFile.length() > 0L) {
+                    return@withContext outputFile.length()
+                }
+            }
+        } finally {
+            bitmap?.recycle()
+            runCatching { retriever.release() }
+        }
+
+        throw IllegalStateException("Could not extract PNG video frame at ${tsStr}s")
     }
 
     /**

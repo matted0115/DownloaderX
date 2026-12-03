@@ -99,7 +99,7 @@ fun OneUiSurfaceCard(
         modifier = interactiveMod,
         shape = shape,
         color = containerColor,
-        border = BorderStroke(1.dp, borderColor)
+        border = BorderStroke(0.75.dp, borderColor)
     ) {
         Column(content = content)
     }
@@ -182,14 +182,34 @@ fun SegmentProgressStrip(
                 val segDoneFrac = (seg.downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
                 if (segDoneFrac <= 0f) continue
                 val segX = startFrac * w
-                val segW = (segDoneFrac * w).coerceAtLeast(2.5f).coerceAtMost(w - segX)
-                val color = if (seg.active && status == DownloadStatus.DOWNLOADING) glowColor else activeColor
+                val segW = (segDoneFrac * w).coerceAtLeast(3f).coerceAtMost(w - segX)
+                val isActiveSeg = seg.active && status == DownloadStatus.DOWNLOADING
                 drawRoundRect(
-                    color = color,
+                    brush = if (isActiveSeg) {
+                        Brush.horizontalGradient(
+                            colors = listOf(activeColor, VeloxColors.CyanGlow),
+                            startX = segX,
+                            endX = segX + segW
+                        )
+                    } else {
+                        Brush.horizontalGradient(
+                            colors = listOf(activeColor.copy(alpha = 0.85f), glowColor.copy(alpha = 0.9f)),
+                            startX = segX,
+                            endX = segX + segW
+                        )
+                    },
                     topLeft = Offset(segX, 0f),
                     size = Size(segW, h),
                     cornerRadius = CornerRadius(h / 3f, h / 3f)
                 )
+                // Crisp luminous leading edge for active TCP workers
+                if (isActiveSeg && segW > 4f) {
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.85f),
+                        radius = (h * 0.36f).coerceAtLeast(1.8f),
+                        center = Offset((segX + segW - h * 0.35f).coerceIn(segX, w), h / 2f)
+                    )
+                }
             }
         } else if (totalBytes > 0L) {
             val fraction = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
@@ -202,11 +222,11 @@ fun SegmentProgressStrip(
                 )
             }
         } else if (isIndeterminate) {
-            val bandW = w * 0.42f
+            val bandW = w * 0.44f
             val startX = (sweepFraction * w) - (bandW * 0.5f)
             drawRoundRect(
                 brush = Brush.horizontalGradient(
-                    colors = listOf(Color.Transparent, activeColor, glowColor, Color.Transparent),
+                    colors = listOf(Color.Transparent, activeColor, VeloxColors.CyanGlow, Color.Transparent),
                     startX = startX,
                     endX = startX + bandW
                 ),
@@ -297,17 +317,27 @@ fun SpeedSparklineChart(
                 path = fillPath,
                 brush = Brush.verticalGradient(
                     colors = listOf(
-                        lineColor.copy(alpha = 0.34f),
-                        lineColor.copy(alpha = 0.05f),
+                        lineColor.copy(alpha = 0.36f),
+                        lineColor.copy(alpha = 0.08f),
                         Color.Transparent
                     )
+                )
+            )
+            // Subtle OLED outer bloom stroke for oscilloscope clarity on 480 DPI panels
+            drawPath(
+                path = linePath,
+                color = lineColor.copy(alpha = 0.24f),
+                style = Stroke(
+                    width = 5.5.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round
                 )
             )
             drawPath(
                 path = linePath,
                 color = lineColor,
                 style = Stroke(
-                    width = 2.2.dp.toPx(),
+                    width = 2.dp.toPx(),
                     cap = StrokeCap.Round,
                     join = StrokeJoin.Round
                 )
@@ -316,26 +346,34 @@ fun SpeedSparklineChart(
             val lastNorm = (samples.last().toFloat() / maxVal).coerceIn(0f, 1f)
             val lastY = h - (lastNorm * (h - 6.dp.toPx())) - 3.dp.toPx()
             drawCircle(
-                color = lineColor.copy(alpha = 0.28f),
-                radius = 6.dp.toPx(),
+                color = lineColor.copy(alpha = 0.32f),
+                radius = 6.5.dp.toPx(),
                 center = Offset(w, lastY)
             )
             drawCircle(
-                color = lineColor,
-                radius = 3.2.dp.toPx(),
+                color = Color.White,
+                radius = 2.4.dp.toPx(),
                 center = Offset(w, lastY)
             )
         }
 
         if (showPeakLabel && peak > 0L) {
-            Text(
-                text = "Peak ${FormatUtils.formatSpeed(peak)}",
-                style = MaterialTheme.typography.labelSmall,
-                color = VeloxColors.TextSecondary,
+            Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
-            )
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(percent = 50))
+                    .background(VeloxColors.ObsidianElevated.copy(alpha = 0.92f))
+                    .border(0.75.dp, VeloxColors.HairlineBorder, RoundedCornerShape(percent = 50))
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = "PEAK ${FormatUtils.formatSpeed(peak)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = VeloxColors.TextSecondary,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
         }
     }
 }

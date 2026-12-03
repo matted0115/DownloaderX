@@ -49,6 +49,9 @@ class HlsDownloader(
     private val muxer: MediaMuxerEngine
 ) {
 
+    class LiveHlsPlaylistException(val mediaUrl: String) :
+        IllegalStateException("Live HLS stream detected — switching to live recorder")
+
     private data class HlsKeySpec(
         val keyUri: String,
         val explicitIv: ByteArray?
@@ -184,7 +187,7 @@ class HlsDownloader(
         unregisterCall: (Call) -> Unit,
         onBytesDelta: (Long) -> Unit,
         onProgressEstimate: (downloadedBytes: Long, estimatedTotalBytes: Long) -> Unit,
-        onMuxingStarted: () -> Unit = {}
+        onMuxingStarted: suspend () -> Unit = {}
     ): Long = withContext(Dispatchers.IO) {
         val outputContainer = selection?.outputContainer?.lowercase()?.ifBlank { "mp4" } ?: "mp4"
         val audioOnly = selection?.audioOnly == true
@@ -251,7 +254,7 @@ class HlsDownloader(
                     )
                 }
                 onMuxingStarted()
-                val audioFormat = outputContainer.takeIf { it in setOf("m4a", "aac", "opus", "flac", "wav", "mp3") } ?: "m4a"
+                val audioFormat = outputContainer.takeIf { it in setOf("m4a", "aac", "opus", "flac", "wav") } ?: "m4a"
                 val result = muxer.extractAudio(audioRaw, outputFile, audioFormat, taskId = taskId)
                 completed = true
                 return@withContext result
@@ -276,7 +279,7 @@ class HlsDownloader(
                     )
                 }
                 onMuxingStarted()
-                val audioFormat = outputContainer.takeIf { it in setOf("m4a", "aac", "opus", "flac", "wav", "mp3") } ?: "m4a"
+                val audioFormat = outputContainer.takeIf { it in setOf("m4a", "aac", "opus", "flac", "wav") } ?: "m4a"
                 val result = muxer.extractAudio(videoRaw, outputFile, audioFormat, taskId = taskId)
                 completed = true
                 return@withContext result
@@ -422,6 +425,9 @@ class HlsDownloader(
         }
         if (parsed.segments.isEmpty()) {
             throw IllegalStateException("HLS playlist contains no playable segments")
+        }
+        if (!parsed.hasEndList && parsed.segments.size <= 12) {
+            throw LiveHlsPlaylistException(mediaPlaylistUrl)
         }
 
         tempSubDir.mkdirs()
@@ -670,7 +676,10 @@ class HlsDownloader(
                     val fps = attrs["FRAME-RATE"]?.toFloatOrNull() ?: 0f
                     val codecs = attrs["CODECS"].orEmpty()
                     val audioGroup = attrs["AUDIO"].orEmpty()
-                    val badge = formatVideoCodecBadge(codecs)
+                    val videoRange = attrs["VIDEO-RANGE"]?.uppercase(Locale.US).orEmpty()
+                    val isHdr = videoRange == "PQ" || videoRange == "HLG"
+                    val baseBadge = formatVideoCodecBadge(codecs)
+                    val badge = if (isHdr && baseBadge.isNotBlank()) "$baseBadge HDR" else if (isHdr) "HDR" else baseBadge
 
                     val qualityLabel = buildString {
                         if (height > 0) append("${height}p") else if (bw > 0) append("${bw / 1000} kbps") else append("Stream ${videoIdx + 1}")
@@ -959,6 +968,12 @@ class HlsDownloader(
             registerCall(call)
             try {
                 call.execute().use { resp ->
+                    if (resp.code == 429 || resp.code == 503) {
+                        val retryAfterMs = resp.header("Retry-After")?.trim()?.toLongOrNull()
+                            ?.coerceIn(1L, 12L)?.times(1000L)
+                            ?: (900L * (attempt + 1))
+                        throw RateLimitBackoffException(resp.code, retryAfterMs)
+                    }
                     if (!resp.isSuccessful && resp.code != 206) throw IllegalStateException("Segment HTTP ${resp.code}")
                     val body = resp.body ?: throw IllegalStateException("Empty segment")
                     var total = 0L
@@ -979,6 +994,10 @@ class HlsDownloader(
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (rl: RateLimitBackoffException) {
+                if (attempt >= maxRetries) throw IllegalStateException("HLS server throttled (HTTP ${rl.httpCode})")
+                attempt++
+                delay(rl.delayMs)
             } catch (t: Throwable) {
                 if (attempt >= maxRetries) throw t
                 attempt++
@@ -1007,6 +1026,12 @@ class HlsDownloader(
             registerCall(call)
             try {
                 call.execute().use { resp ->
+                    if (resp.code == 429 || resp.code == 503) {
+                        val retryAfterMs = resp.header("Retry-After")?.trim()?.toLongOrNull()
+                            ?.coerceIn(1L, 12L)?.times(1000L)
+                            ?: (900L * (attempt + 1))
+                        throw RateLimitBackoffException(resp.code, retryAfterMs)
+                    }
                     if (!resp.isSuccessful && resp.code != 206) throw IllegalStateException("Segment HTTP ${resp.code}")
                     val body = resp.body ?: throw IllegalStateException("Empty segment")
                     val input = body.byteStream()
@@ -1024,6 +1049,10 @@ class HlsDownloader(
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (rl: RateLimitBackoffException) {
+                if (attempt >= maxRetries) throw IllegalStateException("HLS server throttled (HTTP ${rl.httpCode})")
+                attempt++
+                delay(rl.delayMs)
             } catch (t: Throwable) {
                 if (attempt >= maxRetries) throw t
                 attempt++
@@ -1033,6 +1062,8 @@ class HlsDownloader(
             }
         }
     }
+
+    private class RateLimitBackoffException(val httpCode: Int, val delayMs: Long) : RuntimeException()
 
     private fun buildRequest(
         url: String,
@@ -1065,6 +1096,9 @@ class HlsDownloader(
     }
 
     private fun decryptAes128(data: ByteArray, key: ByteArray, explicitIv: ByteArray?, sequenceNumber: Long): ByteArray {
+        require(key.size == 16) {
+            "Invalid AES-128 decryption key (${key.size} bytes; stream key may require login or expired)"
+        }
         val iv = explicitIv ?: ByteArray(16).also { arr ->
             ByteBuffer.wrap(arr, 8, 8).putLong(sequenceNumber)
         }

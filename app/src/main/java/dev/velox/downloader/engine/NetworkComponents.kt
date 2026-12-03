@@ -53,7 +53,6 @@ class FastDnsCache(
             }
         }
 
-        // Prefer IPv4 edges first when mixed IPv4/IPv6 exist to prevent carrier IPv6 half-open connect delays
         val primaryPool = if (entry.ipv4.isNotEmpty()) entry.ipv4 else entry.ipv6
         val secondaryPool = if (entry.ipv4.isNotEmpty()) entry.ipv6 else emptyList()
 
@@ -69,7 +68,6 @@ class FastDnsCache(
         val combined = if (secondaryPool.isEmpty()) rotatedPrimary else rotatedPrimary + secondaryPool
         if (failedEdgeCooldowns.isEmpty()) return combined
 
-        // Move any recently failed edge IPs to the back without dropping them completely
         val healthy = ArrayList<InetAddress>(combined.size)
         val cooledDown = ArrayList<InetAddress>(2)
         for (addr in combined) {
@@ -119,47 +117,106 @@ class HighThroughputSocketFactory(
 }
 
 /**
- * Thread-safe token-bucket bandwidth cap shared across all concurrent download segments.
+ * Smooth low-jitter token-bucket bandwidth cap shared across all concurrent download workers.
  * Fast-path zero overhead when limitBytesPerSec == 0 (Unlimited).
+ * Resets stale token accumulation on dynamic limit changes and paces arbitrarily large deficits accurately.
  */
 class TokenBucketLimiter {
 
     private val limitBytesPerSec = AtomicLong(0L)
+    private val limitVersion = AtomicInteger(0)
     private val mutex = Mutex()
+    private var observedVersion: Int = 0
     private var availableTokens: Double = 0.0
     private var lastRefillNanos: Long = System.nanoTime()
 
     fun setLimitKbps(limitKbps: Long) {
         val bytesPerSec = if (limitKbps <= 0L) 0L else limitKbps * 1024L
-        limitBytesPerSec.set(bytesPerSec)
+        if (limitBytesPerSec.getAndSet(bytesPerSec) != bytesPerSec) {
+            limitVersion.incrementAndGet()
+        }
     }
 
     suspend fun acquire(bytes: Int) {
-        val limit = limitBytesPerSec.get()
-        if (limit <= 0L || bytes <= 0) return
+        val initialLimit = limitBytesPerSec.get()
+        if (initialLimit <= 0L || bytes <= 0) return
 
-        var waitMs = 0L
-        mutex.withLock {
+        var remaining = bytes.toDouble()
+        while (remaining > 0.0) {
             val currentLimit = limitBytesPerSec.get()
             if (currentLimit <= 0L) return
 
-            val now = System.nanoTime()
-            val elapsedSec = ((now - lastRefillNanos).coerceAtLeast(0L)) / 1_000_000_000.0
-            lastRefillNanos = now
+            var waitMs = 0L
+            mutex.withLock {
+                val lockedLimit = limitBytesPerSec.get()
+                if (lockedLimit <= 0L) return
 
-            val capacity = (currentLimit.toDouble() * 0.5).coerceAtLeast(bytes.toDouble())
-            availableTokens = (availableTokens + elapsedSec * currentLimit).coerceAtMost(capacity)
+                val ver = limitVersion.get()
+                val now = System.nanoTime()
+                if (ver != observedVersion) {
+                    observedVersion = ver
+                    availableTokens = (lockedLimit * 0.15).coerceAtLeast(32_768.0)
+                    lastRefillNanos = now
+                } else {
+                    val elapsedSec = ((now - lastRefillNanos).coerceAtLeast(0L)) / 1_000_000_000.0
+                    lastRefillNanos = now
+                    val burstCapacity = (lockedLimit * 0.25).coerceAtLeast(65_536.0)
+                    availableTokens = (availableTokens + elapsedSec * lockedLimit).coerceAtMost(burstCapacity)
+                }
 
-            if (availableTokens >= bytes) {
-                availableTokens -= bytes
-            } else {
-                val deficit = bytes - availableTokens
-                availableTokens = 0.0
-                waitMs = ((deficit / currentLimit) * 1000.0).toLong().coerceIn(1L, 1000L)
+                val grant = minOf(remaining, availableTokens)
+                if (grant > 0.0) {
+                    availableTokens -= grant
+                    remaining -= grant
+                }
+
+                if (remaining > 0.0) {
+                    val chunkToWait = minOf(remaining, lockedLimit * 0.15)
+                    waitMs = ((chunkToWait / lockedLimit) * 1000.0).toLong().coerceIn(8L, 250L)
+                }
+            }
+
+            if (waitMs > 0L) {
+                delay(waitMs)
             }
         }
+    }
+}
 
-        if (waitMs > 0L) delay(waitMs)
+/**
+ * AIMD (Additive Increase, Multiplicative Decrease) adaptive concurrency controller.
+ * Reacts to HTTP 429 / 503 rate limits or server throttling by halving the effective ceiling,
+ * then gradually probes upward as healthy bytes flow.
+ */
+class AimdConcurrencyController(
+    private val maxWorkers: Int
+) {
+    private val currentCeiling = AtomicInteger(maxWorkers.coerceAtLeast(1))
+    private val healthyBytesSinceDecrease = AtomicLong(0L)
+    private val lastDecreaseAtMs = AtomicLong(0L)
+
+    fun effectiveLimit(): Int = currentCeiling.get().coerceIn(1, maxWorkers.coerceAtLeast(1))
+
+    fun onRateLimited(): Int {
+        lastDecreaseAtMs.set(System.currentTimeMillis())
+        healthyBytesSinceDecrease.set(0L)
+        return currentCeiling.updateAndGet { prev ->
+            if (prev <= 1) 1 else (prev / 2).coerceAtLeast(1)
+        }
+    }
+
+    fun onHealthyBytes(deltaBytes: Long) {
+        if (deltaBytes <= 0L) return
+        val ceiling = currentCeiling.get()
+        if (ceiling >= maxWorkers) return
+        val accumulated = healthyBytesSinceDecrease.addAndGet(deltaBytes)
+        val now = System.currentTimeMillis()
+        // Probe +1 worker after 8 MB healthy flow and at least 12s since last back-off
+        if (accumulated >= 8L * 1024L * 1024L && (now - lastDecreaseAtMs.get()) >= 12_000L) {
+            if (healthyBytesSinceDecrease.compareAndSet(accumulated, 0L)) {
+                currentCeiling.updateAndGet { (it + 1).coerceAtMost(maxWorkers) }
+            }
+        }
     }
 }
 
@@ -199,7 +256,7 @@ data class EngineTelemetry(
     val taskMetrics: Map<Long, TaskLiveMetrics> = emptyMap()
 )
 
-class SpeedTracker(private val historyCapacity: Int = 40) {
+class SpeedTracker(private val historyCapacity: Int = 44) {
 
     private class RingBuffer(private val capacity: Int) {
         private val buffer = LongArray(capacity)
