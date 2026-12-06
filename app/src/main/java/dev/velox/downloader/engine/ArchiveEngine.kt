@@ -464,19 +464,25 @@ object ArchiveEngine {
 
     private fun parsePaxRecords(data: ByteArray): Map<String, String> {
         val out = LinkedHashMap<String, String>()
-        val text = String(data, Charsets.UTF_8)
         var pos = 0
-        while (pos < text.length) {
-            val spaceIdx = text.indexOf(' ', pos)
-            if (spaceIdx <= pos) break
-            val recLen = text.substring(pos, spaceIdx).toIntOrNull() ?: break
-            val end = (pos + recLen).coerceAtMost(text.length)
-            val kv = text.substring(spaceIdx + 1, end).trimEnd('\n', '\r')
+        while (pos < data.size) {
+            var spaceIdx = pos
+            while (spaceIdx < data.size && data[spaceIdx] != ' '.code.toByte()) {
+                spaceIdx++
+            }
+            if (spaceIdx <= pos || spaceIdx >= data.size) break
+            val recLen = String(data, pos, spaceIdx - pos, Charsets.US_ASCII).toIntOrNull() ?: break
+            if (recLen <= 0) break
+            val end = (pos + recLen).coerceAtMost(data.size)
+            if (spaceIdx + 1 >= end) {
+                pos += recLen
+                continue
+            }
+            val kv = String(data, spaceIdx + 1, end - (spaceIdx + 1), Charsets.UTF_8).trimEnd('\n', '\r')
             val eq = kv.indexOf('=')
             if (eq > 0) {
                 out[kv.substring(0, eq)] = kv.substring(eq + 1)
             }
-            if (recLen <= 0) break
             pos += recLen
         }
         return out

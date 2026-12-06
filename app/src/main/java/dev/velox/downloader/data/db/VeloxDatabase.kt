@@ -9,10 +9,13 @@ import androidx.room.TypeConverters
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import dev.velox.downloader.data.model.BrowserHistoryEntity
+import dev.velox.downloader.data.model.CustomModelEntity
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadSegmentEntity
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.DownloadTaskEntity
+import dev.velox.downloader.data.model.ModelRole
+import dev.velox.downloader.data.model.ModelSourceType
 import dev.velox.downloader.data.model.SegmentState
 
 class VeloxTypeConverters {
@@ -36,11 +39,30 @@ class VeloxTypeConverters {
     @TypeConverter
     fun toSegmentState(value: String): SegmentState =
         runCatching { SegmentState.valueOf(value) }.getOrDefault(SegmentState.PENDING)
+
+    @TypeConverter
+    fun fromModelSourceType(value: ModelSourceType): String = value.name
+
+    @TypeConverter
+    fun toModelSourceType(value: String): ModelSourceType =
+        runCatching { ModelSourceType.valueOf(value) }.getOrDefault(ModelSourceType.OPENAI_COMPATIBLE)
+
+    @TypeConverter
+    fun fromModelRole(value: ModelRole): String = value.name
+
+    @TypeConverter
+    fun toModelRole(value: String): ModelRole =
+        runCatching { ModelRole.valueOf(value) }.getOrDefault(ModelRole.AI_ASSISTANT)
 }
 
 @Database(
-    entities = [DownloadTaskEntity::class, DownloadSegmentEntity::class, BrowserHistoryEntity::class],
-    version = 4,
+    entities = [
+        DownloadTaskEntity::class,
+        DownloadSegmentEntity::class,
+        BrowserHistoryEntity::class,
+        CustomModelEntity::class
+    ],
+    version = 5,
     exportSchema = false
 )
 @TypeConverters(VeloxTypeConverters::class)
@@ -83,6 +105,35 @@ abstract class VeloxDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `custom_models` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `sourceType` TEXT NOT NULL,
+                        `role` TEXT NOT NULL,
+                        `baseUrl` TEXT NOT NULL,
+                        `modelId` TEXT NOT NULL,
+                        `apiKey` TEXT NOT NULL,
+                        `customHeadersJson` TEXT NOT NULL,
+                        `systemPrompt` TEXT NOT NULL,
+                        `extractorRulesJson` TEXT NOT NULL,
+                        `temperature` REAL NOT NULL,
+                        `maxTokens` INTEGER NOT NULL,
+                        `isBuiltIn` INTEGER NOT NULL,
+                        `isEnabled` INTEGER NOT NULL,
+                        `isDefault` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_custom_models_sourceType` ON `custom_models` (`sourceType`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_custom_models_role` ON `custom_models` (`role`)")
+            }
+        }
+
         fun getInstance(context: Context): VeloxDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -90,7 +141,7 @@ abstract class VeloxDatabase : RoomDatabase() {
                     VeloxDatabase::class.java,
                     "velox_engine.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                     .build()
                     .also { instance = it }

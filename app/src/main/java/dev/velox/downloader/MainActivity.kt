@@ -47,7 +47,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         val app = application as VeloxApplication
         app.downloadEngine.setAppInForeground(false)
-        if (viewModel.uiState.value.settings.ephemeralBrowserMode) {
+        if (isFinishing && !isChangingConfigurations && viewModel.uiState.value.settings.ephemeralBrowserMode) {
             viewModel.purgeBrowserData(silent = true)
         }
         super.onStop()

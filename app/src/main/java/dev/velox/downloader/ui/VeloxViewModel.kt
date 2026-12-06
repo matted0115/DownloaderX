@@ -6,9 +6,18 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import dev.velox.downloader.data.model.ArticleExportOptions
 import dev.velox.downloader.data.model.BrowserHistoryEntity
+import dev.velox.downloader.data.model.CustomModelEntity
+import dev.velox.downloader.data.model.DocumentCaptureBundle
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.ExtractedArticle
+import dev.velox.downloader.data.model.GalleryItem
+import dev.velox.downloader.data.model.ModelAnalysisResult
+import dev.velox.downloader.data.model.ModelConnectionTestResult
+import dev.velox.downloader.data.model.ModelRole
+import dev.velox.downloader.data.model.ParsedLinkEntry
+import dev.velox.downloader.data.model.PdfCompileOptions
+import dev.velox.downloader.data.model.PdfInspectionInfo
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SniffedResource
 import dev.velox.downloader.data.model.SortMode
@@ -23,8 +32,10 @@ import dev.velox.downloader.engine.ArchiveSummary
 import dev.velox.downloader.engine.BatchEnqueueItem
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.MediaCodecDetails
+import dev.velox.downloader.engine.MetalinkAria2Parser
 import dev.velox.downloader.engine.StorageBreakdown
 import dev.velox.downloader.engine.UrlParser
+import dev.velox.downloader.engine.WebDownloadSniffer
 import dev.velox.downloader.ui.components.FormatUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -66,6 +77,21 @@ sealed interface StreamUiState {
     data class Error(val message: String) : StreamUiState
 }
 
+sealed interface DocumentCaptureUiState {
+    data object Idle : DocumentCaptureUiState
+    data class Scanning(val label: String) : DocumentCaptureUiState
+    data class Ready(val bundle: DocumentCaptureBundle) : DocumentCaptureUiState
+    data class CompilingPdf(val bundle: DocumentCaptureBundle, val current: Int, val total: Int) : DocumentCaptureUiState
+    data class Error(val message: String) : DocumentCaptureUiState
+}
+
+sealed interface ModelAnalysisUiState {
+    data object Idle : ModelAnalysisUiState
+    data class Analyzing(val modelName: String) : ModelAnalysisUiState
+    data class Ready(val result: ModelAnalysisResult) : ModelAnalysisUiState
+    data class Error(val message: String) : ModelAnalysisUiState
+}
+
 @Immutable
 data class VeloxUiState(
     val allTasks: List<TaskWithSegments> = emptyList(),
@@ -103,6 +129,18 @@ class VeloxViewModel(
 
     private val _streamState = MutableStateFlow<StreamUiState>(StreamUiState.Idle)
     val streamState: StateFlow<StreamUiState> = _streamState.asStateFlow()
+
+    private val _documentCaptureState = MutableStateFlow<DocumentCaptureUiState>(DocumentCaptureUiState.Idle)
+    val documentCaptureState: StateFlow<DocumentCaptureUiState> = _documentCaptureState.asStateFlow()
+
+    private val _modelAnalysisState = MutableStateFlow<ModelAnalysisUiState>(ModelAnalysisUiState.Idle)
+    val modelAnalysisState: StateFlow<ModelAnalysisUiState> = _modelAnalysisState.asStateFlow()
+
+    private val _modelTestResults = MutableStateFlow<Map<Long, ModelConnectionTestResult>>(emptyMap())
+    val modelTestResults: StateFlow<Map<Long, ModelConnectionTestResult>> = _modelTestResults.asStateFlow()
+
+    private val _testingModelIds = MutableStateFlow<Set<Long>>(emptySet())
+    val testingModelIds: StateFlow<Set<Long>> = _testingModelIds.asStateFlow()
 
     private val _extractingAudioTaskIds = MutableStateFlow<Set<Long>>(emptySet())
     val extractingAudioTaskIds: StateFlow<Set<Long>> = _extractingAudioTaskIds.asStateFlow()
@@ -143,6 +181,12 @@ class VeloxViewModel(
     val telemetry: StateFlow<EngineTelemetry> = repository.telemetry
 
     val browserHistory: StateFlow<List<BrowserHistoryEntity>> = repository.browserHistory.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = emptyList()
+    )
+
+    val customModels: StateFlow<List<CustomModelEntity>> = repository.customModels.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = emptyList()
@@ -427,22 +471,51 @@ class VeloxViewModel(
         cookieHeader: String,
         expectedChecksum: String
     ): Int {
-        val curl = UrlParser.parseCurlCommand(rawUrlInput)
-        val entries = if (curl != null) {
-            listOf(
-                dev.velox.downloader.data.model.ParsedLinkEntry(
+        val aria2 = MetalinkAria2Parser.parseAria2Command(rawUrlInput)
+        val curl = if (aria2 == null) UrlParser.parseCurlCommand(rawUrlInput) else null
+        val metalink = if (aria2 == null && curl == null && MetalinkAria2Parser.looksLikeMetalink(rawUrlInput)) {
+            MetalinkAria2Parser.parseMetalinkXml(rawUrlInput)
+        } else emptyList()
+
+        val entries: List<ParsedLinkEntry> = when {
+            aria2 != null -> listOf(
+                ParsedLinkEntry(
+                    url = aria2.url,
+                    explicitFileName = aria2.explicitFileName,
+                    expectedChecksum = aria2.expectedChecksum
+                )
+            )
+            curl != null -> listOf(
+                ParsedLinkEntry(
                     url = curl.url,
                     explicitFileName = curl.explicitFileName
                 )
             )
-        } else {
-            UrlParser.parseBatchInput(rawUrlInput)
+            metalink.isNotEmpty() -> MetalinkAria2Parser.toBatchLinkEntries(metalink)
+            else -> UrlParser.parseBatchInput(rawUrlInput)
         }
         if (entries.isEmpty()) return 0
 
-        val effectiveUa = if (curl != null && curl.userAgent.isNotBlank()) curl.userAgent else userAgent
-        val effectiveReferer = if (curl != null && curl.referer.isNotBlank() && referer.isBlank()) curl.referer else referer
-        val effectiveCookie = if (curl != null && curl.cookieHeader.isNotBlank() && cookieHeader.isBlank()) curl.cookieHeader else cookieHeader
+        val effectiveUa = when {
+            aria2 != null && aria2.userAgent.isNotBlank() -> aria2.userAgent
+            curl != null && curl.userAgent.isNotBlank() -> curl.userAgent
+            else -> userAgent
+        }
+        val effectiveReferer = when {
+            aria2 != null && aria2.referer.isNotBlank() && referer.isBlank() -> aria2.referer
+            curl != null && curl.referer.isNotBlank() && referer.isBlank() -> curl.referer
+            else -> referer
+        }
+        val effectiveCookie = when {
+            aria2 != null && aria2.cookieHeader.isNotBlank() && cookieHeader.isBlank() -> aria2.cookieHeader
+            curl != null && curl.cookieHeader.isNotBlank() && cookieHeader.isBlank() -> curl.cookieHeader
+            else -> cookieHeader
+        }
+        val effectiveSegments = if (aria2 != null && aria2.splitConnections > 0) {
+            aria2.splitConnections
+        } else {
+            segmentCount
+        }
 
         val probed = (_probeState.value as? ProbeUiState.Success)?.result
         val batchProbes = _batchProbeResults.value
@@ -465,7 +538,7 @@ class VeloxViewModel(
                 BatchEnqueueItem(
                     url = entry.url,
                     explicitFileName = name,
-                    segmentCount = segmentCount,
+                    segmentCount = effectiveSegments,
                     userAgent = effectiveUa,
                     referer = effectiveReferer,
                     cookieHeader = effectiveCookie,
@@ -477,10 +550,11 @@ class VeloxViewModel(
             resetProbe()
             dismissClipboardBanner()
             refreshStorageUsage()
-            _statusBanner.value = if (entries.size == 1) {
-                "Download started"
-            } else {
-                "Queued ${entries.size} downloads"
+            _statusBanner.value = when {
+                aria2 != null -> "Aria2c command queued (${effectiveSegments}× TCP)"
+                metalink.isNotEmpty() -> "Metalink queued (${entries.size} file${if (entries.size == 1) "" else "s"})"
+                entries.size == 1 -> "Download started"
+                else -> "Queued ${entries.size} downloads"
             }
         }
         return entries.size
@@ -489,6 +563,22 @@ class VeloxViewModel(
     fun importFileText(rawText: String, fileNameHint: String = "") {
         val lowerName = fileNameHint.lowercase()
         val trimmed = rawText.trimStart()
+
+        if (MetalinkAria2Parser.looksLikeMetalink(rawText, fileNameHint)) {
+            val settings = uiState.value.settings
+            val count = enqueueFromInput(
+                rawUrlInput = rawText,
+                explicitFileName = "",
+                segmentCount = settings.defaultSegments,
+                userAgent = settings.defaultUserAgentPreset.value,
+                referer = "",
+                cookieHeader = "",
+                expectedChecksum = ""
+            )
+            if (count == 0) _statusBanner.value = "No valid mirror URLs found in Metalink file"
+            return
+        }
+
         val looksLikeHtml = lowerName.endsWith(".html") || lowerName.endsWith(".htm") ||
             trimmed.startsWith("<!doctype html", ignoreCase = true) ||
             trimmed.startsWith("<html", ignoreCase = true) ||
@@ -510,7 +600,231 @@ class VeloxViewModel(
             expectedChecksum = ""
         )
         if (count == 0) {
-            _statusBanner.value = "No valid links or HTML article found in file"
+            _statusBanner.value = "No valid links, Metalink, Aria2c, or HTML article found in file"
+        }
+    }
+
+    // ───────────────────────── Universal Document Capture, Gallery-DL & PDFBox Studio ─────────────────────────
+
+    fun onBrowserUniversalScan(
+        payloadJson: String,
+        htmlSnapshot: String,
+        fallbackUrl: String,
+        referer: String,
+        cookieHeader: String,
+        userAgent: String
+    ) {
+        viewModelScope.launch {
+            _documentCaptureState.value = DocumentCaptureUiState.Scanning("Analyzing page documents, gallery & viewer frames…")
+            _modelAnalysisState.value = ModelAnalysisUiState.Idle
+            val bundle = repository.buildBundleFromWebScan(
+                payloadJson = payloadJson,
+                htmlSnapshot = htmlSnapshot,
+                fallbackUrl = fallbackUrl,
+                referer = referer,
+                cookieHeader = cookieHeader,
+                userAgent = userAgent
+            )
+            _documentCaptureState.value = DocumentCaptureUiState.Ready(bundle)
+        }
+    }
+
+    fun scanUrlForGalleryAndDocs(
+        url: String,
+        userAgent: String = uiState.value.settings.defaultUserAgentPreset.value,
+        referer: String = "",
+        cookieHeader: String = ""
+    ) {
+        val clean = UrlParser.extractFirstUrl(url) ?: url.trim()
+        if (clean.isBlank()) {
+            _statusBanner.value = "Enter a valid webpage URL to scan"
+            return
+        }
+        viewModelScope.launch {
+            val host = clean.substringAfter("://").substringBefore('/')
+            _documentCaptureState.value = DocumentCaptureUiState.Scanning("Scanning $host with Gallery-DL & DOM Extractor…")
+            _modelAnalysisState.value = ModelAnalysisUiState.Idle
+            repository.extractGalleryFromUrl(clean, userAgent, referer, cookieHeader)
+                .onSuccess { bundle -> _documentCaptureState.value = DocumentCaptureUiState.Ready(bundle) }
+                .onFailure { err -> _documentCaptureState.value = DocumentCaptureUiState.Error(err.message ?: "Scan failed") }
+        }
+    }
+
+    fun clearDocumentCaptureState() {
+        _documentCaptureState.value = DocumentCaptureUiState.Idle
+        _modelAnalysisState.value = ModelAnalysisUiState.Idle
+    }
+
+    fun compileGalleryItemsToPdf(
+        bundle: DocumentCaptureBundle,
+        selectedItems: List<GalleryItem>,
+        options: PdfCompileOptions
+    ) {
+        if (selectedItems.isEmpty()) {
+            _statusBanner.value = "Select at least one image or viewer page"
+            return
+        }
+        viewModelScope.launch {
+            _documentCaptureState.value = DocumentCaptureUiState.CompilingPdf(bundle, 0, selectedItems.size)
+            val ua = bundle.userAgent.ifBlank { uiState.value.settings.defaultUserAgentPreset.value }
+            repository.compileGalleryToPdf(
+                items = selectedItems,
+                options = options.copy(sourceUrl = bundle.pageUrl),
+                userAgent = ua,
+                referer = bundle.referer,
+                cookieHeader = bundle.cookieHeader,
+                onPageProgress = { cur, total ->
+                    _documentCaptureState.value = DocumentCaptureUiState.CompilingPdf(bundle, cur, total)
+                }
+            ).onSuccess { savedTask ->
+                refreshStorageUsage()
+                _documentCaptureState.value = DocumentCaptureUiState.Idle
+                _statusBanner.value = "PDFBox compiled ${savedTask.fileName} (${FormatUtils.formatBytes(savedTask.totalBytes)})"
+            }.onFailure { err ->
+                _documentCaptureState.value = DocumentCaptureUiState.Ready(bundle)
+                _statusBanner.value = err.message ?: "PDFBox compilation failed"
+            }
+        }
+    }
+
+    fun downloadGalleryItems(
+        bundle: DocumentCaptureBundle,
+        selectedItems: List<GalleryItem>,
+        segmentCount: Int = uiState.value.settings.defaultSegments
+    ) {
+        if (selectedItems.isEmpty()) return
+        viewModelScope.launch {
+            val ua = bundle.userAgent.ifBlank { uiState.value.settings.defaultUserAgentPreset.value }
+            val canvasItems = selectedItems.filter { it.dataUri.startsWith("data:", ignoreCase = true) }
+            val remoteItems = selectedItems.filter { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
+
+            var savedCount = 0
+            for (c in canvasItems) {
+                val decoded = WebDownloadSniffer.decodeDataUri(c.dataUri, c.fileName)
+                if (decoded != null) {
+                    val (name, mime, bytes) = decoded
+                    repository.importBlobBytes(name, mime, bundle.pageUrl, bytes)
+                        .onSuccess { savedCount++ }
+                }
+            }
+            if (remoteItems.isNotEmpty()) {
+                val batch = remoteItems.map { item ->
+                    BatchEnqueueItem(
+                        url = item.url,
+                        explicitFileName = item.fileName,
+                        segmentCount = segmentCount,
+                        userAgent = ua,
+                        referer = bundle.referer,
+                        cookieHeader = bundle.cookieHeader
+                    )
+                }
+                repository.enqueueBatchDownloads(batch)
+                savedCount += remoteItems.size
+            }
+            refreshStorageUsage()
+            _statusBanner.value = "Queued $savedCount high-resolution item${if (savedCount == 1) "" else "s"}"
+        }
+    }
+
+    suspend fun inspectPdfTask(taskId: Long): PdfInspectionInfo = repository.inspectPdfTask(taskId)
+
+    // ───────────────────────── Multi-Source Custom Models CRUD, Test & Analysis ─────────────────────────
+
+    fun saveCustomModel(model: CustomModelEntity) {
+        viewModelScope.launch {
+            repository.saveCustomModel(model)
+            _statusBanner.value = "Saved model ${model.name}"
+        }
+    }
+
+    fun deleteCustomModel(model: CustomModelEntity) {
+        viewModelScope.launch {
+            repository.deleteCustomModel(model.id)
+            _modelTestResults.value = _modelTestResults.value - model.id
+            _statusBanner.value = "Removed ${model.name}"
+        }
+    }
+
+    fun toggleCustomModelEnabled(model: CustomModelEntity, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.toggleCustomModelEnabled(model, enabled)
+        }
+    }
+
+    fun setDefaultCustomModel(model: CustomModelEntity) {
+        viewModelScope.launch {
+            repository.setDefaultCustomModel(model.id, model.role)
+            _statusBanner.value = "${model.name} set as active default"
+        }
+    }
+
+    fun testCustomModel(model: CustomModelEntity) {
+        if (model.id in _testingModelIds.value) return
+        viewModelScope.launch {
+            _testingModelIds.value = _testingModelIds.value + model.id
+            val result = repository.testCustomModel(model)
+            _modelTestResults.value = _modelTestResults.value + (model.id to result)
+            _testingModelIds.value = _testingModelIds.value - model.id
+        }
+    }
+
+    fun analyzeCaptureWithModel(bundle: DocumentCaptureBundle, preferredModel: CustomModelEntity? = null) {
+        val aiModels = customModels.value.filter { it.isEnabled && it.role == ModelRole.AI_ASSISTANT }
+        val chosen = preferredModel
+            ?: aiModels.firstOrNull { it.isDefault }
+            ?: aiModels.firstOrNull { it.apiKey.isNotBlank() || !it.sourceType.requiresApiKey }
+            ?: aiModels.firstOrNull()
+
+        if (chosen == null) {
+            _modelAnalysisState.value = ModelAnalysisUiState.Error("Add or enable an AI Model in Models Studio first")
+            return
+        }
+
+        viewModelScope.launch {
+            _modelAnalysisState.value = ModelAnalysisUiState.Analyzing(chosen.name)
+            val excerpt = if (bundle.htmlSnapshot.isNotBlank()) {
+                runCatching { org.jsoup.Jsoup.parse(bundle.htmlSnapshot).text().take(3000) }.getOrDefault("")
+            } else ""
+            val summary = buildString {
+                append("${bundle.embeddedDocuments.size} embedded documents, ")
+                append("${bundle.viewerPages.size} rendered viewer pages, ")
+                append("${bundle.items.size} gallery items")
+                if (bundle.detectedViewerType.isNotBlank()) append(" (${bundle.detectedViewerType})")
+            }
+            repository.analyzeWithModel(
+                model = chosen,
+                pageUrl = bundle.pageUrl,
+                pageTitle = bundle.pageTitle,
+                textExcerpt = excerpt,
+                detectedSummary = summary
+            ).onSuccess { res ->
+                _modelAnalysisState.value = ModelAnalysisUiState.Ready(res)
+            }.onFailure { err ->
+                _modelAnalysisState.value = ModelAnalysisUiState.Error(err.message ?: "Model analysis failed")
+            }
+        }
+    }
+
+    fun clearModelAnalysis() {
+        _modelAnalysisState.value = ModelAnalysisUiState.Idle
+    }
+
+    fun exportModelsJson(onReady: (String) -> Unit) {
+        viewModelScope.launch {
+            val exported = repository.exportModelsJson()
+            onReady(exported)
+        }
+    }
+
+    fun importModelsJson(rawJson: String) {
+        viewModelScope.launch {
+            repository.importModelsJson(rawJson)
+                .onSuccess { count ->
+                    _statusBanner.value = "Imported $count custom model${if (count == 1) "" else "s"}"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "Invalid model JSON bundle"
+                }
         }
     }
 

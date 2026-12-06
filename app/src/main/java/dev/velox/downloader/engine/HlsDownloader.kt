@@ -426,7 +426,7 @@ class HlsDownloader(
         if (parsed.segments.isEmpty()) {
             throw IllegalStateException("HLS playlist contains no playable segments")
         }
-        if (!parsed.hasEndList && parsed.segments.size <= 12) {
+        if (!parsed.hasEndList && parsed.segments.size <= 40) {
             throw LiveHlsPlaylistException(mediaPlaylistUrl)
         }
 

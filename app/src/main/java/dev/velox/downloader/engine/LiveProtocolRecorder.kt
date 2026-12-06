@@ -159,6 +159,9 @@ class LiveProtocolRecorder {
 
             // Fallback without aac_adtstoasc if stream already has ASC or non-AAC audio (e.g., Opus/MP3)
             if (args.contains("aac_adtstoasc")) {
+                if (outputFile.exists()) outputFile.delete()
+                lastObservedSize = 0L
+                onProgressBytes(0L)
                 val fallbackArgs = args.toMutableList().apply {
                     val idx = indexOf("-bsf:a")
                     if (idx >= 0 && idx + 1 < size) {

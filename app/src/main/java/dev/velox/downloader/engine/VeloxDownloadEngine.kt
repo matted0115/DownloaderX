@@ -12,10 +12,18 @@ import dev.velox.downloader.data.db.VeloxDao
 import dev.velox.downloader.data.model.ArticleExportFormat
 import dev.velox.downloader.data.model.ArticleExportOptions
 import dev.velox.downloader.data.model.CategoryClassifier
+import dev.velox.downloader.data.model.CustomModelEntity
+import dev.velox.downloader.data.model.DocumentCaptureBundle
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.DownloadTaskEntity
 import dev.velox.downloader.data.model.ExtractedArticle
+import dev.velox.downloader.data.model.GalleryItem
+import dev.velox.downloader.data.model.ModelAnalysisResult
+import dev.velox.downloader.data.model.ModelConnectionTestResult
+import dev.velox.downloader.data.model.ModelRole
+import dev.velox.downloader.data.model.PdfCompileOptions
+import dev.velox.downloader.data.model.PdfInspectionInfo
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.StreamManifestInfo
 import dev.velox.downloader.data.model.StreamProtocol
@@ -156,6 +164,8 @@ class VeloxDownloadEngine(
     private val hlsDownloader = HlsDownloader(okHttpClient, turboOkHttpClient, limiter, muxer)
     private val dashDownloader = DashDownloader(okHttpClient, turboOkHttpClient, limiter, muxer)
     private val pdfRenderer = ArticlePdfRenderer(okHttpClient)
+    private val pdfBoxStudio = PdfBoxStudioEngine(okHttpClient)
+    private val customModelEngine = CustomModelEngine(okHttpClient)
 
     private val activeJobs = ConcurrentHashMap<Long, Job>()
     private val activeStates = ConcurrentHashMap<Long, ActiveTaskRuntime>()
@@ -210,6 +220,7 @@ class VeloxDownloadEngine(
 
         engineScope.launch {
             recoverInterruptedTasksOnStartup()
+            seedDefaultModelsIfNeeded()
             val cleaned = maintenance.reclaimAppStorage(hasActiveDownloads = hasActiveTasks())
             if (cleaned.reclaimedBytes > 0L || cleaned.deletedFilesCount > 0) {
                 onCheckpointDatabase()
@@ -643,7 +654,7 @@ class VeloxDownloadEngine(
     private suspend fun scheduleQueuedTasks() {
         schedulerMutex.withLock {
             val settings = currentSettings
-            val maxConcurrent = settings.maxConcurrentTasks.coerceIn(1, 5)
+            val maxConcurrent = settings.maxConcurrentTasks.coerceIn(1, 8)
             val queued = dao.getTasksByStatus(DownloadStatus.QUEUED)
             if (queued.isEmpty()) return
 
@@ -767,7 +778,6 @@ class VeloxDownloadEngine(
             if (settings.turboModeEnabled) task.segmentCount.coerceIn(1, 32)
             else task.segmentCount.coerceIn(1, 8)
         )
-        val bufferBytes = settings.bufferSizeKb.coerceIn(64, 1024) * 1024
 
         val finalBytes: Long = when {
             isLiveProtocol || selection?.protocol in setOf(StreamProtocol.RTMP, StreamProtocol.RTSP, StreamProtocol.LIVE_STREAM) -> {
@@ -918,6 +928,7 @@ class VeloxDownloadEngine(
         }
 
         val resolvedMime = storage.resolveCleanMimeType(task.fileName, task.mimeType)
+        val actualFileBytes = if (targetFile.exists()) targetFile.length() else 0L
         val (finalSavePath, mediaStoreUri) = storage.finalizeCompletedFile(
             privateFile = targetFile,
             displayName = task.fileName,
@@ -925,9 +936,10 @@ class VeloxDownloadEngine(
             exportToPublicDownloads = settings.exportToPublicDownloads
         )
 
+        val completedBytes = maxOf(finalBytes, actualFileBytes)
         dao.markTaskCompleted(
             taskId = task.id,
-            finalBytes = finalBytes.coerceAtLeast(if (targetFile.exists()) targetFile.length() else finalBytes),
+            finalBytes = completedBytes,
             savePath = finalSavePath,
             mediaStoreUri = mediaStoreUri,
             completedAt = System.currentTimeMillis()
@@ -972,10 +984,13 @@ class VeloxDownloadEngine(
             runCatching { storage.partFileFor(task.savePath).delete() }
         }
         storage.deleteStreamCachesForTask(taskId)
+        val resetPath = task.savePath.ifBlank { storage.confinedTargetFile(task.fileName).absolutePath }
         dao.updateTask(
             task.copy(
                 status = DownloadStatus.QUEUED,
                 downloadedBytes = 0L,
+                savePath = resetPath,
+                mediaStoreUri = "",
                 errorMessage = "",
                 computedSha256 = ""
             )
@@ -1160,6 +1175,145 @@ class VeloxDownloadEngine(
     fun inspectStorageBreakdown(): StorageBreakdown = storage.inspectStorageBreakdown()
     fun calculateLocalStorageBytes(): Long = storage.calculateLocalStorageBytes()
     fun calculateAvailableStorageBytes(): Long = storage.calculateAvailableStorageBytes()
+
+    // ───────────────────────── PDFBox Studio, Gallery-DL & Multi-Source Models ─────────────────────────
+
+    private suspend fun seedDefaultModelsIfNeeded() {
+        runCatching {
+            if (dao.getCustomModelsSnapshot().isEmpty()) {
+                dao.insertCustomModels(CustomModelEngine.defaultBuiltInModels())
+            }
+        }
+    }
+
+    suspend fun extractGalleryFromUrl(
+        url: String,
+        userAgent: String,
+        referer: String = "",
+        cookieHeader: String = ""
+    ): Result<DocumentCaptureBundle> = withContext(Dispatchers.IO) {
+        val extractors = dao.getCustomModelsSnapshot().filter {
+            it.isEnabled && it.role == ModelRole.SITE_EXTRACTOR
+        }
+        GalleryExtractorEngine.extractFromUrl(
+            client = okHttpClient,
+            url = url,
+            userAgent = userAgent,
+            referer = referer,
+            cookieHeader = cookieHeader,
+            customExtractors = extractors
+        )
+    }
+
+    suspend fun buildBundleFromWebScan(
+        payloadJson: String,
+        htmlSnapshot: String,
+        fallbackUrl: String,
+        referer: String,
+        cookieHeader: String,
+        userAgent: String
+    ): DocumentCaptureBundle = withContext(Dispatchers.IO) {
+        val extractors = dao.getCustomModelsSnapshot().filter {
+            it.isEnabled && it.role == ModelRole.SITE_EXTRACTOR
+        }
+        GalleryExtractorEngine.buildBundleFromWebScan(
+            payloadJson = payloadJson,
+            htmlSnapshot = htmlSnapshot,
+            fallbackUrl = fallbackUrl,
+            referer = referer,
+            cookieHeader = cookieHeader,
+            userAgent = userAgent,
+            customExtractors = extractors
+        )
+    }
+
+    suspend fun compileGalleryToPdf(
+        items: List<GalleryItem>,
+        options: PdfCompileOptions,
+        userAgent: String,
+        referer: String = "",
+        cookieHeader: String = "",
+        onPageProgress: (Int, Int) -> Unit = { _, _ -> }
+    ): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val settings = preferences.settingsFlow.first()
+            val cleanBase = UrlParser.sanitizeFileName(
+                options.fileName.trim().substringBeforeLast('.').ifBlank { "compiled_document" }
+            )
+            val uniqueName = storage.resolveUniqueFileName("$cleanBase.pdf")
+            val targetFile = storage.confinedTargetFile(uniqueName)
+            val writtenBytes = pdfBoxStudio.compileItemsToPdf(
+                items = items,
+                options = options.copy(fileName = uniqueName),
+                outputFile = targetFile,
+                userAgent = userAgent.ifBlank { settings.defaultUserAgentPreset.value },
+                referer = referer,
+                cookieHeader = cookieHeader,
+                onPageProgress = onPageProgress
+            )
+            val (finalPath, mediaUri) = storage.finalizeCompletedFile(
+                privateFile = targetFile,
+                displayName = uniqueName,
+                mimeType = "application/pdf",
+                exportToPublicDownloads = settings.exportToPublicDownloads
+            )
+            val entity = DownloadTaskEntity(
+                url = options.sourceUrl.ifBlank { "local://pdfbox/$uniqueName" },
+                finalUrl = options.sourceUrl.ifBlank { "local://pdfbox/$uniqueName" },
+                fileName = uniqueName,
+                category = DownloadCategory.DOCUMENT,
+                status = DownloadStatus.COMPLETED,
+                totalBytes = writtenBytes,
+                downloadedBytes = writtenBytes,
+                segmentCount = 1,
+                mimeType = "application/pdf",
+                savePath = finalPath,
+                mediaStoreUri = mediaUri,
+                completedAt = System.currentTimeMillis()
+            )
+            entity.copy(id = dao.insertTask(entity))
+        }
+    }
+
+    suspend fun inspectPdfTask(taskId: Long): PdfInspectionInfo = withContext(Dispatchers.IO) {
+        val task = dao.getTaskById(taskId) ?: return@withContext PdfInspectionInfo()
+        if (task.status != DownloadStatus.COMPLETED || !task.fileName.endsWith(".pdf", ignoreCase = true)) {
+            return@withContext PdfInspectionInfo()
+        }
+        runCatching {
+            storage.withReadableLocalFile(task.savePath, task.mediaStoreUri, task.fileName) { file ->
+                pdfBoxStudio.inspectPdf(file)
+            }
+        }.getOrDefault(PdfInspectionInfo())
+    }
+
+    suspend fun testCustomModel(model: CustomModelEntity): ModelConnectionTestResult =
+        customModelEngine.testModelConnection(model)
+
+    suspend fun analyzeWithModel(
+        model: CustomModelEntity,
+        pageUrl: String,
+        pageTitle: String,
+        textExcerpt: String,
+        detectedSummary: String
+    ): Result<ModelAnalysisResult> = customModelEngine.analyzePageOrDocument(
+        model = model,
+        pageUrl = pageUrl,
+        pageTitle = pageTitle,
+        textExcerpt = textExcerpt,
+        detectedSummary = detectedSummary
+    )
+
+    suspend fun exportModelsJson(): String = withContext(Dispatchers.IO) {
+        customModelEngine.exportModelsToJson(dao.getCustomModelsSnapshot())
+    }
+
+    suspend fun importModelsJson(rawJson: String): Result<Int> = withContext(Dispatchers.IO) {
+        customModelEngine.importModelsFromJson(rawJson).map { imported ->
+            dao.insertCustomModels(imported)
+            imported.size
+        }
+    }
 
     // ───────────────────────── Telemetry & OS Lifecycle Guards ─────────────────────────
 

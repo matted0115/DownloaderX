@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -71,6 +72,7 @@ import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.ParsedLinkEntry
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.UserAgentPreset
+import dev.velox.downloader.engine.MetalinkAria2Parser
 import dev.velox.downloader.engine.UrlParser
 import dev.velox.downloader.ui.ProbeUiState
 import dev.velox.downloader.ui.components.FormatUtils
@@ -93,6 +95,7 @@ fun AddDownloadSheet(
     onResetProbe: () -> Unit,
     onImportFile: () -> Unit,
     onSaveArticleAsPdf: (url: String, userAgent: String, referer: String, cookieHeader: String) -> Unit,
+    onScanGalleryAndDocs: (url: String, userAgent: String, referer: String, cookieHeader: String) -> Unit,
     onInspectStream: (url: String, userAgent: String, referer: String, cookieHeader: String) -> Unit,
     onOpenInBrowser: (url: String) -> Unit,
     onSubmit: (
@@ -118,22 +121,48 @@ fun AddDownloadSheet(
     var checksumText by remember { mutableStateOf("") }
     var showAdvanced by remember { mutableStateOf(false) }
 
-    val parsedCurl by remember(urlText) {
-        derivedStateOf { UrlParser.parseCurlCommand(urlText) }
+    val parsedAria2 by remember(urlText) {
+        derivedStateOf { MetalinkAria2Parser.parseAria2Command(urlText) }
     }
-    val parsedEntries by remember(urlText, parsedCurl) {
+    val parsedCurl by remember(urlText, parsedAria2) {
+        derivedStateOf { if (parsedAria2 == null) UrlParser.parseCurlCommand(urlText) else null }
+    }
+    val parsedMetalink by remember(urlText, parsedAria2, parsedCurl) {
         derivedStateOf {
-            val c = parsedCurl
-            if (c != null) {
-                listOf(ParsedLinkEntry(url = c.url, explicitFileName = c.explicitFileName))
-            } else {
-                UrlParser.parseBatchInput(urlText)
+            if (parsedAria2 == null && parsedCurl == null && MetalinkAria2Parser.looksLikeMetalink(urlText)) {
+                MetalinkAria2Parser.parseMetalinkXml(urlText)
+            } else emptyList()
+        }
+    }
+    val parsedEntries by remember(urlText, parsedAria2, parsedCurl, parsedMetalink) {
+        derivedStateOf {
+            when {
+                parsedAria2 != null -> listOf(
+                    ParsedLinkEntry(
+                        url = parsedAria2!!.url,
+                        explicitFileName = parsedAria2!!.explicitFileName,
+                        expectedChecksum = parsedAria2!!.expectedChecksum
+                    )
+                )
+                parsedCurl != null -> listOf(
+                    ParsedLinkEntry(url = parsedCurl!!.url, explicitFileName = parsedCurl!!.explicitFileName)
+                )
+                parsedMetalink.isNotEmpty() -> MetalinkAria2Parser.toBatchLinkEntries(parsedMetalink)
+                else -> UrlParser.parseBatchInput(urlText)
             }
         }
     }
 
-    // Automatically populate headers when a DevTools cURL command is pasted
-    LaunchedEffect(parsedCurl) {
+    // Automatically populate headers/checksum/threads when an aria2c or cURL command is pasted
+    LaunchedEffect(parsedAria2, parsedCurl) {
+        parsedAria2?.let { a ->
+            if (a.referer.isNotBlank() && refererText.isBlank()) refererText = a.referer
+            if (a.cookieHeader.isNotBlank() && cookieText.isBlank()) cookieText = a.cookieHeader
+            if (a.explicitFileName.isNotBlank() && fileNameText.isBlank()) fileNameText = a.explicitFileName
+            if (a.expectedChecksum.isNotBlank() && checksumText.isBlank()) checksumText = a.expectedChecksum
+            if (a.splitConnections > 0) segments = a.splitConnections.coerceIn(1, 32)
+            return@LaunchedEffect
+        }
         val c = parsedCurl ?: return@LaunchedEffect
         if (c.referer.isNotBlank() && refererText.isBlank()) refererText = c.referer
         if (c.cookieHeader.isNotBlank() && cookieText.isBlank()) cookieText = c.cookieHeader
@@ -147,7 +176,9 @@ fun AddDownloadSheet(
         val existingSuccess = (probeState as? ProbeUiState.Success)?.result
         if (existingSuccess != null && existingSuccess.originalUrl == singleTargetUrl) return@LaunchedEffect
         delay(400L)
-        val effUa = parsedCurl?.userAgent?.takeIf { it.isNotBlank() } ?: selectedUa.value
+        val effUa = parsedAria2?.userAgent?.takeIf { it.isNotBlank() }
+            ?: parsedCurl?.userAgent?.takeIf { it.isNotBlank() }
+            ?: selectedUa.value
         onProbeUrl(singleTargetUrl, effUa, refererText, cookieText)
     }
 
@@ -207,7 +238,13 @@ fun AddDownloadSheet(
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (parsedCurl != null) {
+                    val cliTag = when {
+                        parsedAria2 != null -> "aria2c"
+                        parsedCurl != null -> "cURL"
+                        parsedMetalink.isNotEmpty() -> "Metalink"
+                        else -> null
+                    }
+                    if (cliTag != null) {
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(percent = 50))
@@ -217,7 +254,7 @@ fun AddDownloadSheet(
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(Icons.Rounded.Terminal, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(13.dp))
-                            Text("cURL", style = MaterialTheme.typography.labelSmall, color = VeloxColors.EmeraldSuccess)
+                            Text(cliTag, style = MaterialTheme.typography.labelSmall, color = VeloxColors.EmeraldSuccess)
                         }
                     }
                     if (parsedEntries.isNotEmpty()) {
@@ -303,7 +340,7 @@ fun AddDownloadSheet(
                 ) {
                     Icon(Icons.Rounded.Description, contentDescription = null, tint = VeloxColors.TextSecondary, modifier = Modifier.size(17.dp))
                     Spacer(modifier = Modifier.width(5.dp))
-                    Text(".txt/.html", color = VeloxColors.TextPrimary, maxLines = 1)
+                    Text("Import", color = VeloxColors.TextPrimary, maxLines = 1)
                 }
 
                 OutlinedButton(
@@ -493,7 +530,9 @@ fun AddDownloadSheet(
                             )
                             Button(
                                 onClick = {
-                                    val effUa = parsedCurl?.userAgent?.takeIf { it.isNotBlank() } ?: selectedUa.value
+                                    val effUa = parsedAria2?.userAgent?.takeIf { it.isNotBlank() }
+                                        ?: parsedCurl?.userAgent?.takeIf { it.isNotBlank() }
+                                        ?: selectedUa.value
                                     onSaveArticleAsPdf(res.finalUrl, effUa, refererText, cookieText)
                                 },
                                 shape = RoundedCornerShape(16.dp),
@@ -509,6 +548,24 @@ fun AddDownloadSheet(
                                 Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(stringResource(R.string.article_save_pdf_action), fontWeight = FontWeight.Bold)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val effUa = parsedAria2?.userAgent?.takeIf { it.isNotBlank() }
+                                        ?: parsedCurl?.userAgent?.takeIf { it.isNotBlank() }
+                                        ?: selectedUa.value
+                                    onScanGalleryAndDocs(res.finalUrl, effUa, refererText, cookieText)
+                                },
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, VeloxColors.EmeraldSuccess.copy(alpha = 0.5f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("add_scan_gallery_docs_button")
+                            ) {
+                                Icon(Icons.Rounded.Collections, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Scan Gallery-DL, Docs & PDFBox Studio", color = VeloxColors.EmeraldSuccess, fontWeight = FontWeight.SemiBold)
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),

@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
@@ -55,6 +56,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.velox.downloader.BuildConfig
 import dev.velox.downloader.R
+import dev.velox.downloader.data.model.CustomModelEntity
+import dev.velox.downloader.data.model.ModelRole
 import dev.velox.downloader.data.model.UserAgentPreset
 import dev.velox.downloader.ui.VeloxUiState
 import dev.velox.downloader.ui.components.FormatUtils
@@ -75,9 +78,11 @@ private val speedCapPresetsKbps = listOf(
 @Composable
 fun SettingsScreen(
     uiState: VeloxUiState,
+    customModels: List<CustomModelEntity>,
     isWideScreen: Boolean,
     notificationsGranted: Boolean,
     onRequestNotifications: () -> Unit,
+    onOpenModelsStudio: () -> Unit,
     onSetTurboMode: (Boolean) -> Unit,
     onSetDefaultSegments: (Int) -> Unit,
     onSetMaxConcurrent: (Int) -> Unit,
@@ -124,6 +129,103 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.headlineLarge,
                 color = VeloxColors.TextPrimary
             )
+        }
+
+        // Multi-Source Custom Models Studio
+        item {
+            val aiCount = customModels.count { it.role == ModelRole.AI_ASSISTANT }
+            val extractorCount = customModels.count { it.role == ModelRole.SITE_EXTRACTOR }
+            val activeDefault = customModels.firstOrNull { it.isDefault && it.role == ModelRole.AI_ASSISTANT }
+                ?: customModels.firstOrNull { it.role == ModelRole.AI_ASSISTANT }
+
+            SectionHeader("Multi-Source Models & Extractors")
+            Spacer(modifier = Modifier.height(8.dp))
+            OneUiSurfaceCard(
+                containerColor = VeloxColors.ObsidianCard,
+                borderColor = VeloxColors.VioletAccent.copy(alpha = 0.42f),
+                cornerRadius = 24.dp,
+                onClick = onOpenModelsStudio,
+                modifier = Modifier.testTag("settings_models_studio_card")
+            ) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(VeloxColors.VioletContainer)
+                                    .border(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.4f), RoundedCornerShape(14.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = "Models Studio",
+                                    tint = VeloxColors.VioletAccent,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Column {
+                                Text(
+                                    text = "Multi-Source Models Studio",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = VeloxColors.TextPrimary
+                                )
+                                Text(
+                                    text = "$aiCount AI Models • $extractorCount Site Extractors",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = VeloxColors.TextSecondary
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(percent = 50))
+                                .background(VeloxColors.VioletContainer)
+                                .border(0.75.dp, VeloxColors.VioletAccent.copy(alpha = 0.45f), RoundedCornerShape(percent = 50))
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "${customModels.size} Total",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.VioletAccent,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Active AI: ${activeDefault?.name ?: "None"} (${activeDefault?.sourceType?.label ?: "Configure"}) — Gemini, OpenAI, Claude, OpenRouter, Groq, DeepSeek, Mistral, Ollama LAN & Custom CSS/Regex Extractors.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextSecondary
+                    )
+
+                    Button(
+                        onClick = onOpenModelsStudio,
+                        shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VeloxColors.VioletAccent,
+                            contentColor = VeloxColors.PitchBlack
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("settings_open_models_studio_button")
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Manage & Add Custom Models", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         }
 
         // Speed & Engine
@@ -520,7 +622,17 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        listOf("AIMD Multi-TCP", "HLS / DASH / Live", "FFmpeg Studio", "ARM64-V8A", "API 35+").forEach { badge ->
+                        listOf(
+                            "AIMD Multi-TCP",
+                            "Apache PDFBox",
+                            "Gallery-DL",
+                            "PrintDocumentAdapter",
+                            "Aria2 / Metalink",
+                            "HLS / DASH / Live",
+                            "Multi-Source Models",
+                            "ARM64-V8A",
+                            "API 35+"
+                        ).forEach { badge ->
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(percent = 50))

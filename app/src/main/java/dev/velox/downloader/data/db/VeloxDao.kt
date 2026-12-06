@@ -7,10 +7,12 @@ import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
 import dev.velox.downloader.data.model.BrowserHistoryEntity
+import dev.velox.downloader.data.model.CustomModelEntity
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadSegmentEntity
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.DownloadTaskEntity
+import dev.velox.downloader.data.model.ModelRole
 import dev.velox.downloader.data.model.SegmentState
 import dev.velox.downloader.data.model.TaskWithSegments
 import kotlinx.coroutines.flow.Flow
@@ -167,6 +169,40 @@ interface VeloxDao {
 
     @Query("DELETE FROM browser_history")
     suspend fun clearAllBrowserHistory()
+
+    // Multi-Source Custom Models (AI Analyzers & Custom Site Extractors)
+    @Query("SELECT * FROM custom_models ORDER BY isDefault DESC, isBuiltIn DESC, createdAt DESC")
+    fun observeAllCustomModels(): Flow<List<CustomModelEntity>>
+
+    @Query("SELECT * FROM custom_models ORDER BY isDefault DESC, isBuiltIn DESC, createdAt DESC")
+    suspend fun getCustomModelsSnapshot(): List<CustomModelEntity>
+
+    @Query("SELECT * FROM custom_models WHERE id = :id")
+    suspend fun getCustomModelById(id: Long): CustomModelEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCustomModel(model: CustomModelEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCustomModels(models: List<CustomModelEntity>)
+
+    @Update
+    suspend fun updateCustomModel(model: CustomModelEntity)
+
+    @Query("DELETE FROM custom_models WHERE id = :id")
+    suspend fun deleteCustomModel(id: Long)
+
+    @Query("UPDATE custom_models SET isDefault = 0 WHERE role = :role")
+    suspend fun clearDefaultModelForRole(role: ModelRole)
+
+    @Query("UPDATE custom_models SET isDefault = 1, isEnabled = 1 WHERE id = :id")
+    suspend fun setDefaultModel(id: Long)
+
+    @Transaction
+    suspend fun setExclusiveDefaultModel(id: Long, role: ModelRole) {
+        clearDefaultModelForRole(role)
+        setDefaultModel(id)
+    }
 
     companion object {
         const val MAX_BROWSER_HISTORY_ENTRIES = 250

@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -11,6 +12,7 @@ import android.graphics.pdf.PdfDocument
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import java.nio.ByteBuffer
 import dev.velox.downloader.data.model.ArticleBlock
 import dev.velox.downloader.data.model.ArticleExportOptions
 import dev.velox.downloader.data.model.ArticlePdfTheme
@@ -500,6 +502,28 @@ class ArticlePdfRenderer(
                     raw
                 }
                 if (bytes.isEmpty()) return@runCatching null
+
+                // Android 15 (API 35+) native ImageDecoder handles AVIF, HEIF, WebP, PNG, JPEG seamlessly
+                val decodedViaImageDecoder = runCatching {
+                    val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+                    ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        decoder.isMutableRequired = false
+                        val w = info.size.width
+                        val h = info.size.height
+                        if (w > 0 && h > 0 && maxOf(w, h) > maxDimPx) {
+                            val scale = maxDimPx.toFloat() / maxOf(w, h).toFloat()
+                            decoder.setTargetSize(
+                                (w * scale).toInt().coerceAtLeast(1),
+                                (h * scale).toInt().coerceAtLeast(1)
+                            )
+                        }
+                    }
+                }.getOrNull()
+
+                if (decodedViaImageDecoder != null && decodedViaImageDecoder.width > 32 && decodedViaImageDecoder.height > 32) {
+                    return@runCatching decodedViaImageDecoder
+                }
 
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)

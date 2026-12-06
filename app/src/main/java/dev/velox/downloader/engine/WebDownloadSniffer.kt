@@ -79,15 +79,29 @@ object WebDownloadSniffer {
         url: String,
         referer: String,
         cookies: String,
-        userAgent: String
+        userAgent: String,
+        acceptHeader: String = ""
     ): SniffedResource? {
-        val lower = url.lowercase()
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null
-        if (noiseKeywords.any { lower.contains(it) }) return null
+        val rawLower = url.lowercase()
+        if (!rawLower.startsWith("http://") && !rawLower.startsWith("https://")) return null
+        if (noiseKeywords.any { rawLower.contains(it) }) return null
+
+        // Unwrap embedded Office Web Viewer / Google Docs Viewer proxy URLs (?src= / ?url= / ?file=)
+        val effectiveUrl = unwrapViewerProxyUrl(url) ?: url
+        val lower = effectiveUrl.lowercase()
 
         val pathOnly = lower.substringBefore('?').substringBefore('#')
         val ext = pathOnly.substringAfterLast('/', "").substringAfterLast('.', "")
-        val hasStrongDownloadQuery = lower.contains("response-content-disposition=attachment") ||
+        val hasDocExportQuery = lower.contains("export?format=pdf") ||
+            lower.contains("export?format=docx") ||
+            lower.contains("export?format=xlsx") ||
+            lower.contains("export?format=pptx") ||
+            lower.contains("export?format=odt") ||
+            lower.contains("export?format=epub") ||
+            lower.contains("format=pdf") ||
+            lower.contains("output=pdf")
+        val hasStrongDownloadQuery = hasDocExportQuery ||
+            lower.contains("response-content-disposition=attachment") ||
             lower.contains("content-disposition=attachment") ||
             lower.contains("force-download") ||
             lower.contains("download=1") ||
@@ -97,18 +111,20 @@ object WebDownloadSniffer {
             lower.contains("mime=application") ||
             ((lower.contains("x-amz-signature=") || lower.contains("x-goog-signature=")) &&
                 (ext in downloadableExtensions || lower.contains("filename=")))
+        val acceptHintBinary = acceptHeader.contains("application/pdf", ignoreCase = true) ||
+            acceptHeader.contains("application/vnd.openxmlformats", ignoreCase = true)
 
-        if (ext in ignoredExtensions && !hasStrongDownloadQuery) return null
+        if (ext in ignoredExtensions && !hasStrongDownloadQuery && !acceptHintBinary) return null
 
         val isHls = ext == "m3u8" || lower.contains(".m3u8?") || lower.contains("format=m3u8") ||
             (lower.contains("/hls/") && (lower.contains("playlist") || lower.contains("master") || lower.contains("index")))
         val isDash = ext == "mpd" || lower.contains(".mpd?") || lower.contains("format=mpd") ||
             (lower.contains("/dash/") && (lower.contains("manifest") || lower.contains("stream")))
-        val isLiveProto = CategoryClassifier.isLiveStreamProtocolUrl(url)
+        val isLiveProto = CategoryClassifier.isLiveStreamProtocolUrl(effectiveUrl)
         val hasPathDownloadHint = (lower.contains("/download/") || lower.contains("/releases/download/") || lower.contains("/files/")) &&
             ext.isNotEmpty() && ext !in ignoredExtensions
 
-        if (ext !in downloadableExtensions && !isHls && !isDash && !isLiveProto && !hasStrongDownloadQuery && !hasPathDownloadHint) {
+        if (ext !in downloadableExtensions && !isHls && !isDash && !isLiveProto && !hasStrongDownloadQuery && !hasPathDownloadHint && !acceptHintBinary) {
             return null
         }
 
@@ -116,8 +132,14 @@ object WebDownloadSniffer {
             return null
         }
 
-        val mime = guessMimeFromExtension(ext, isHls, isDash)
-        val rawName = UrlParser.extractFileName(url, null, mime)
+        val mime = when {
+            lower.contains("format=pdf") || lower.contains("output=pdf") || acceptHeader.contains("application/pdf", ignoreCase = true) -> "application/pdf"
+            lower.contains("format=docx") -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            lower.contains("format=xlsx") -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            lower.contains("format=pptx") -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            else -> guessMimeFromExtension(ext, isHls, isDash)
+        }
+        val rawName = UrlParser.extractFileName(effectiveUrl, null, mime)
         val finalName = if ((isHls || isDash || isLiveProto) && !rawName.endsWith(".ts", ignoreCase = true) && !rawName.endsWith(".mp4", ignoreCase = true)) {
             rawName.substringBeforeLast('.') + ".mp4"
         } else {
@@ -125,7 +147,7 @@ object WebDownloadSniffer {
         }
 
         return SniffedResource(
-            url = url,
+            url = effectiveUrl,
             fileName = finalName,
             mimeType = mime,
             category = CategoryClassifier.classify(finalName, mime),
@@ -135,8 +157,33 @@ object WebDownloadSniffer {
             isStream = isHls || isDash || isLiveProto,
             isDash = isDash,
             isLiveProtocol = isLiveProto,
-            isPopupCapture = false
+            isPopupCapture = false,
+            mediaHint = if (effectiveUrl != url) "Viewer Source" else ""
         )
+    }
+
+    private fun unwrapViewerProxyUrl(url: String): String? {
+        val lower = url.lowercase()
+        val isViewerProxy = lower.contains("view.officeapps.live.com") ||
+            lower.contains("docs.google.com/gview") ||
+            lower.contains("docs.google.com/viewer") ||
+            lower.contains("pdfjs") ||
+            lower.contains("viewer.html?")
+        if (!isViewerProxy) return null
+        val query = url.substringAfter('?', "")
+        if (query.isBlank()) return null
+        for (pair in query.split('&')) {
+            val k = pair.substringBefore('=').lowercase()
+            if (k == "src" || k == "url" || k == "file") {
+                val decoded = runCatching {
+                    java.net.URLDecoder.decode(pair.substringAfter('=', ""), "UTF-8")
+                }.getOrDefault("")
+                if (decoded.startsWith("http://", ignoreCase = true) || decoded.startsWith("https://", ignoreCase = true)) {
+                    return decoded
+                }
+            }
+        }
+        return null
     }
 
     fun buildCapturedDownload(

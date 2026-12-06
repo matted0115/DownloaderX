@@ -98,8 +98,8 @@ class SegmentDownloader(
     ): Long {
         val effectiveWorkers = computeOptimalWorkerCount(totalBytes, segmentCount)
         val client = if (turboMode) turboClient else standardClient
-        val readBufSize = (bufferSizeKb.coerceIn(64, 512) * 1024)
-        val flushThreshold = (readBufSize * 2).coerceIn(256 * 1024, 1024 * 1024)
+        val readBufSize = (bufferSizeKb.coerceIn(64, 1024) * 1024)
+        val flushThreshold = (readBufSize * 2).coerceIn(256 * 1024, 2 * 1024 * 1024)
         val maxRetries = if (autoRetryEnabled) 8 else 2
 
         val initialSegments = loadOrCreateSegments(task.id, totalBytes, effectiveWorkers)
@@ -567,7 +567,7 @@ class SegmentDownloader(
         val maxRetries = if (autoRetryEnabled) 6 else 1
         var attempt = 0
         var lastError: Throwable? = null
-        val buf = ByteArray((bufferSizeKb.coerceIn(64, 512)) * 1024)
+        val buf = ByteArray((bufferSizeKb.coerceIn(64, 1024)) * 1024)
         var lastCommitMs = System.currentTimeMillis()
 
         while (attempt <= maxRetries) {
@@ -628,7 +628,10 @@ class SegmentDownloader(
                         out.flush()
                     }
                     onProgressCommit(written)
-                    return if (knownTotalBytes > 0L) maxOf(written, knownTotalBytes) else written
+                    if (knownTotalBytes > 0L && written < knownTotalBytes) {
+                        throw IOException("Connection closed early ($written / $knownTotalBytes bytes)")
+                    }
+                    return written
                 }
             } catch (ce: CancellationException) {
                 runCatching { call.cancel() }

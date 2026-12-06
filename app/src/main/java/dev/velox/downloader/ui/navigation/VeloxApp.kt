@@ -37,8 +37,11 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import android.webkit.WebView
 import dev.velox.downloader.data.model.DownloadTaskEntity
 import dev.velox.downloader.engine.EngineTelemetry
+import dev.velox.downloader.engine.PdfBoxStudioEngine
+import dev.velox.downloader.ui.DocumentCaptureUiState
 import dev.velox.downloader.ui.VeloxViewModel
 import dev.velox.downloader.ui.components.FormatUtils
 import dev.velox.downloader.ui.components.OpenFileOutcome
@@ -48,8 +51,10 @@ import dev.velox.downloader.ui.components.VeloxTab
 import dev.velox.downloader.ui.screens.AddDownloadSheet
 import dev.velox.downloader.ui.screens.ArticleExportSheet
 import dev.velox.downloader.ui.screens.BrowserScreen
+import dev.velox.downloader.ui.screens.DocumentCaptureSheet
 import dev.velox.downloader.ui.screens.DownloadsScreen
 import dev.velox.downloader.ui.screens.InAppFileViewerOverlay
+import dev.velox.downloader.ui.screens.ModelsStudioSheet
 import dev.velox.downloader.ui.screens.SettingsScreen
 import dev.velox.downloader.ui.screens.SpeedControlSheet
 import dev.velox.downloader.ui.screens.StreamQualitySheet
@@ -91,15 +96,35 @@ fun VeloxApp(
     val clipboardBannerUrl by viewModel.clipboardBannerUrl.collectAsStateWithLifecycle()
     val clipboardProbe by viewModel.clipboardProbe.collectAsStateWithLifecycle()
     val browserHistory by viewModel.browserHistory.collectAsStateWithLifecycle()
+    val customModels by viewModel.customModels.collectAsStateWithLifecycle()
+    val documentCaptureState by viewModel.documentCaptureState.collectAsStateWithLifecycle()
+    val modelAnalysisState by viewModel.modelAnalysisState.collectAsStateWithLifecycle()
+    val modelTestResults by viewModel.modelTestResults.collectAsStateWithLifecycle()
+    val testingModelIds by viewModel.testingModelIds.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
 
     var showAddSheet by rememberSaveable { mutableStateOf(false) }
     var showSpeedSheet by rememberSaveable { mutableStateOf(false) }
+    var showModelsStudio by rememberSaveable { mutableStateOf(false) }
     var addSheetInitialUrl by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedTaskId by rememberSaveable { mutableStateOf<Long?>(null) }
     var previewTaskId by rememberSaveable { mutableStateOf<Long?>(null) }
     var activeBrowserUrl by rememberSaveable { mutableStateOf<String?>(null) }
+    var activeBrowserWebView by remember { mutableStateOf<WebView?>(null) }
+
+    val importMimeTypes = remember {
+        arrayOf(
+            "text/plain",
+            "text/html",
+            "application/xhtml+xml",
+            "application/xml",
+            "text/xml",
+            "application/metalink4+xml",
+            "application/metalink+xml",
+            "text/*"
+        )
+    }
 
     fun openTaskFile(task: DownloadTaskEntity) {
         when (FormatUtils.openDownloadedFile(context, task)) {
@@ -287,7 +312,7 @@ fun VeloxApp(
                                 },
                                 onOpenSpeedSheet = { showSpeedSheet = true },
                                 onOpenBrowser = { navigateToTab(VeloxTab.BROWSER) },
-                                onImportTxtFile = { importFileLauncher.launch(arrayOf("text/plain", "text/html", "application/xhtml+xml", "text/*")) },
+                                onImportTxtFile = { importFileLauncher.launch(importMimeTypes) },
                                 onOpenTaskDetail = { taskId -> selectedTaskId = taskId },
                                 onOpenFile = ::openTaskFile,
                                 onPauseTask = viewModel::pauseTask,
@@ -340,6 +365,11 @@ fun VeloxApp(
                                 onCaptureArticleHtml = { html, url ->
                                     viewModel.extractArticleFromHtml(html, url)
                                 },
+                                onUniversalPageScanned = { payload, html, url, ref, cookies, ua ->
+                                    viewModel.onBrowserUniversalScan(payload, html, url, ref, cookies, ua)
+                                },
+                                onWebViewReady = { wv -> activeBrowserWebView = wv },
+                                onOpenModelsStudio = { showModelsStudio = true },
                                 onBlobDownloaded = { fileName, mimeType, sourceUrl, bytes ->
                                     viewModel.importBlobDownload(fileName, mimeType, sourceUrl, bytes)
                                 },
@@ -353,11 +383,13 @@ fun VeloxApp(
                         composable<SettingsRoute> {
                             SettingsScreen(
                                 uiState = uiState,
+                                customModels = customModels,
                                 isWideScreen = isWideScreen,
                                 notificationsGranted = notificationsGranted,
                                 onRequestNotifications = {
                                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                 },
+                                onOpenModelsStudio = { showModelsStudio = true },
                                 onSetTurboMode = viewModel::setTurboModeEnabled,
                                 onSetDefaultSegments = viewModel::setDefaultSegments,
                                 onSetMaxConcurrent = viewModel::setMaxConcurrentTasks,
@@ -373,7 +405,7 @@ fun VeloxApp(
                                 onSetDesktopBrowser = viewModel::setDesktopModeBrowser,
                                 onSetPublicExport = viewModel::setExportToPublicDownloads,
                                 onSetDefaultUserAgent = viewModel::setDefaultUserAgentPreset,
-                                onImportTxtFile = { importFileLauncher.launch(arrayOf("text/plain", "text/html", "application/xhtml+xml", "text/*")) },
+                                onImportTxtFile = { importFileLauncher.launch(importMimeTypes) },
                                 onClearTempFiles = viewModel::clearTempFiles,
                                 onPurgeBrowserData = { viewModel.purgeBrowserData(silent = false) },
                                 onClearHistory = viewModel::clearBrowserHistory
@@ -434,13 +466,19 @@ fun VeloxApp(
             onResetProbe = viewModel::resetProbe,
             onImportFile = {
                 showAddSheet = false
-                importFileLauncher.launch(arrayOf("text/plain", "text/html", "application/xhtml+xml", "text/*"))
+                importFileLauncher.launch(importMimeTypes)
             },
             onSaveArticleAsPdf = { url, ua, referer, cookie ->
                 showAddSheet = false
                 addSheetInitialUrl = null
                 viewModel.resetProbe()
                 viewModel.extractArticleFromUrl(url, ua, referer, cookie)
+            },
+            onScanGalleryAndDocs = { url, ua, referer, cookie ->
+                showAddSheet = false
+                addSheetInitialUrl = null
+                viewModel.resetProbe()
+                viewModel.scanUrlForGalleryAndDocs(url, ua, referer, cookie)
             },
             onInspectStream = { url, ua, referer, cookie ->
                 showAddSheet = false
@@ -487,6 +525,79 @@ fun VeloxApp(
         onConfirmDownload = viewModel::enqueueStreamDownload,
         onDismiss = viewModel::clearStreamState
     )
+
+    if (documentCaptureState !is DocumentCaptureUiState.Idle) {
+        DocumentCaptureSheet(
+            captureState = documentCaptureState,
+            analysisState = modelAnalysisState,
+            aiModels = customModels,
+            canPrintWebView = activeBrowserWebView != null && currentTab == VeloxTab.BROWSER,
+            onPrintWebView = {
+                val wv = activeBrowserWebView
+                if (wv != null) {
+                    val title = wv.title?.ifBlank { activeBrowserUrl.orEmpty() } ?: "DownloaderX_Document"
+                    val ok = PdfBoxStudioEngine.launchWebViewPrintToPdf(context, wv, title)
+                    if (ok) viewModel.clearDocumentCaptureState()
+                    else viewModel.showBanner("Print-to-PDF service unavailable")
+                }
+            },
+            onIsolateArticle = { bundle ->
+                viewModel.clearDocumentCaptureState()
+                if (bundle.htmlSnapshot.isNotBlank()) {
+                    viewModel.extractArticleFromHtml(bundle.htmlSnapshot, bundle.pageUrl)
+                } else {
+                    viewModel.extractArticleFromUrl(
+                        url = bundle.pageUrl,
+                        userAgent = bundle.userAgent.ifBlank { uiState.settings.defaultUserAgentPreset.value },
+                        referer = bundle.referer,
+                        cookieHeader = bundle.cookieHeader
+                    )
+                }
+            },
+            onCompileGalleryToPdf = { bundle, items, options ->
+                viewModel.compileGalleryItemsToPdf(bundle, items, options)
+            },
+            onDownloadGalleryItems = { bundle, items ->
+                viewModel.downloadGalleryItems(bundle, items)
+                viewModel.clearDocumentCaptureState()
+            },
+            onRunAiAnalysis = { bundle, model ->
+                viewModel.analyzeCaptureWithModel(bundle, model)
+            },
+            onDownloadExtractedLinks = { links ->
+                if (links.isNotEmpty()) {
+                    viewModel.enqueueFromInput(
+                        rawUrlInput = links.joinToString("\n"),
+                        explicitFileName = "",
+                        segmentCount = uiState.settings.defaultSegments,
+                        userAgent = uiState.settings.defaultUserAgentPreset.value,
+                        referer = "",
+                        cookieHeader = "",
+                        expectedChecksum = ""
+                    )
+                }
+            },
+            onOpenModelsStudio = { showModelsStudio = true },
+            onDismiss = viewModel::clearDocumentCaptureState
+        )
+    }
+
+    if (showModelsStudio) {
+        ModelsStudioSheet(
+            models = customModels,
+            testResults = modelTestResults,
+            testingIds = testingModelIds,
+            onSaveModel = viewModel::saveCustomModel,
+            onDeleteModel = viewModel::deleteCustomModel,
+            onToggleEnabled = viewModel::toggleCustomModelEnabled,
+            onSetDefault = viewModel::setDefaultCustomModel,
+            onTestModel = viewModel::testCustomModel,
+            onExportJson = viewModel::exportModelsJson,
+            onImportJson = viewModel::importModelsJson,
+            onShowToast = viewModel::showBanner,
+            onDismiss = { showModelsStudio = false }
+        )
+    }
 
     val detailItem = selectedTaskId?.let { id ->
         uiState.allTasks.firstOrNull { it.task.id == id }

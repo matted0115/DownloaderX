@@ -3,8 +3,16 @@ package dev.velox.downloader.data.repository
 import dev.velox.downloader.data.db.VeloxDao
 import dev.velox.downloader.data.model.ArticleExportOptions
 import dev.velox.downloader.data.model.BrowserHistoryEntity
+import dev.velox.downloader.data.model.CustomModelEntity
+import dev.velox.downloader.data.model.DocumentCaptureBundle
 import dev.velox.downloader.data.model.DownloadTaskEntity
 import dev.velox.downloader.data.model.ExtractedArticle
+import dev.velox.downloader.data.model.GalleryItem
+import dev.velox.downloader.data.model.ModelAnalysisResult
+import dev.velox.downloader.data.model.ModelConnectionTestResult
+import dev.velox.downloader.data.model.ModelRole
+import dev.velox.downloader.data.model.PdfCompileOptions
+import dev.velox.downloader.data.model.PdfInspectionInfo
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.StreamManifestInfo
 import dev.velox.downloader.data.model.StreamSelectionSpec
@@ -33,6 +41,7 @@ class DownloadRepository(
 ) {
     val allTasks: Flow<List<TaskWithSegments>> = dao.observeAllTasksWithSegments()
     val browserHistory: Flow<List<BrowserHistoryEntity>> = dao.observeBrowserHistory()
+    val customModels: Flow<List<CustomModelEntity>> = dao.observeAllCustomModels()
     val settings: Flow<VeloxSettings> = preferences.settingsFlow
     val telemetry: StateFlow<EngineTelemetry> = engine.telemetry
     val webpageCaptureRequests: SharedFlow<String> = engine.webpageCaptureRequests
@@ -166,6 +175,89 @@ class DownloadRepository(
     fun inspectStorageBreakdown(): StorageBreakdown = engine.inspectStorageBreakdown()
     fun localStorageBytes(): Long = engine.calculateLocalStorageBytes()
     fun availableStorageBytes(): Long = engine.calculateAvailableStorageBytes()
+
+    // PDFBox Studio, Gallery-DL & Multi-Source Custom Models
+    suspend fun extractGalleryFromUrl(
+        url: String,
+        userAgent: String,
+        referer: String = "",
+        cookieHeader: String = ""
+    ): Result<DocumentCaptureBundle> = engine.extractGalleryFromUrl(url, userAgent, referer, cookieHeader)
+
+    suspend fun buildBundleFromWebScan(
+        payloadJson: String,
+        htmlSnapshot: String,
+        fallbackUrl: String,
+        referer: String,
+        cookieHeader: String,
+        userAgent: String
+    ): DocumentCaptureBundle = engine.buildBundleFromWebScan(
+        payloadJson = payloadJson,
+        htmlSnapshot = htmlSnapshot,
+        fallbackUrl = fallbackUrl,
+        referer = referer,
+        cookieHeader = cookieHeader,
+        userAgent = userAgent
+    )
+
+    suspend fun compileGalleryToPdf(
+        items: List<GalleryItem>,
+        options: PdfCompileOptions,
+        userAgent: String,
+        referer: String = "",
+        cookieHeader: String = "",
+        onPageProgress: (Int, Int) -> Unit = { _, _ -> }
+    ): Result<DownloadTaskEntity> = engine.compileGalleryToPdf(
+        items = items,
+        options = options,
+        userAgent = userAgent,
+        referer = referer,
+        cookieHeader = cookieHeader,
+        onPageProgress = onPageProgress
+    )
+
+    suspend fun inspectPdfTask(taskId: Long): PdfInspectionInfo = engine.inspectPdfTask(taskId)
+
+    suspend fun saveCustomModel(model: CustomModelEntity): Long {
+        val savedId = if (model.id == 0L) {
+            dao.insertCustomModel(model)
+        } else {
+            dao.updateCustomModel(model)
+            model.id
+        }
+        if (model.isDefault) {
+            dao.setExclusiveDefaultModel(savedId, model.role)
+        }
+        return savedId
+    }
+
+    suspend fun deleteCustomModel(id: Long) = dao.deleteCustomModel(id)
+
+    suspend fun toggleCustomModelEnabled(model: CustomModelEntity, enabled: Boolean) =
+        dao.updateCustomModel(model.copy(isEnabled = enabled))
+
+    suspend fun setDefaultCustomModel(id: Long, role: ModelRole) =
+        dao.setExclusiveDefaultModel(id, role)
+
+    suspend fun testCustomModel(model: CustomModelEntity): ModelConnectionTestResult =
+        engine.testCustomModel(model)
+
+    suspend fun analyzeWithModel(
+        model: CustomModelEntity,
+        pageUrl: String,
+        pageTitle: String,
+        textExcerpt: String,
+        detectedSummary: String
+    ): Result<ModelAnalysisResult> = engine.analyzeWithModel(
+        model = model,
+        pageUrl = pageUrl,
+        pageTitle = pageTitle,
+        textExcerpt = textExcerpt,
+        detectedSummary = detectedSummary
+    )
+
+    suspend fun exportModelsJson(): String = engine.exportModelsJson()
+    suspend fun importModelsJson(rawJson: String): Result<Int> = engine.importModelsJson(rawJson)
 
     suspend fun setTurboModeEnabled(enabled: Boolean) = preferences.setTurboModeEnabled(enabled)
     suspend fun setDefaultSegments(value: Int) = preferences.setDefaultSegments(value)

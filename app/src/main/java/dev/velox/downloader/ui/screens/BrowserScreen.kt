@@ -42,11 +42,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Download
@@ -58,6 +60,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
@@ -104,6 +107,7 @@ import dev.velox.downloader.data.model.CategoryClassifier
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SniffedResource
 import dev.velox.downloader.data.model.UserAgentPreset
+import dev.velox.downloader.engine.PdfBoxStudioEngine
 import dev.velox.downloader.engine.UrlParser
 import dev.velox.downloader.engine.WebDownloadSniffer
 import dev.velox.downloader.ui.components.FormatUtils
@@ -126,6 +130,15 @@ private class StagedBlobTransfer(
     val outStream: BufferedOutputStream,
     val bytesWritten: AtomicLong = AtomicLong(0L)
 )
+
+private fun headerIgnoreCase(headers: Map<String, String>?, name: String): String {
+    if (headers.isNullOrEmpty()) return ""
+    headers[name]?.let { return it }
+    for ((k, v) in headers) {
+        if (k.equals(name, ignoreCase = true)) return v
+    }
+    return ""
+}
 
 /**
  * Unobstructed AMOLED Capture Browser:
@@ -159,6 +172,16 @@ fun BrowserScreen(
     onBatchDownloadCaptured: (resources: List<SniffedResource>, resolvedProbes: Map<String, ProbeResult>, segments: Int) -> Unit,
     onInspectStream: (SniffedResource) -> Unit,
     onCaptureArticleHtml: (html: String, sourceUrl: String) -> Unit,
+    onUniversalPageScanned: (
+        payloadJson: String,
+        htmlSnapshot: String,
+        pageUrl: String,
+        referer: String,
+        cookies: String,
+        userAgent: String
+    ) -> Unit,
+    onWebViewReady: (WebView?) -> Unit,
+    onOpenModelsStudio: () -> Unit,
     onBlobDownloaded: (fileName: String, mimeType: String, sourceUrl: String, bytes: ByteArray) -> Unit,
     onBlobFileDownloaded: (fileName: String, mimeType: String, sourceUrl: String, tempFile: File) -> Unit,
     onBannerMessage: (String) -> Unit,
@@ -633,6 +656,18 @@ fun BrowserScreen(
                     onCaptureArticleHtml(boundedHtml, safeUrl)
                 }
             }
+
+            @JavascriptInterface
+            fun onUniversalScanResult(token: String, payloadJson: String, html: String) {
+                if (token != bridgeToken) return
+                val boundedHtml = if (html.length > 3_000_000) html.take(3_000_000) else html
+                hostWebView.post {
+                    val activeUrl = if (isPopup) popupUrlDisplay.ifBlank { currentUrl } else currentUrl
+                    val cookies = runCatching { CookieManager.getInstance().getCookie(activeUrl) }.getOrNull().orEmpty()
+                    val ua = runCatching { hostWebView.settings.userAgentString }.getOrNull().orEmpty()
+                    onUniversalPageScanned(payloadJson, boundedHtml, activeUrl, activeUrl, cookies, ua)
+                }
+            }
         }
     }
 
@@ -643,6 +678,35 @@ fun BrowserScreen(
             return
         }
         targetView.evaluateJavascript(WebDownloadSniffer.buildHtmlDumpScript(bridgeToken), null)
+    }
+
+    fun launchUniversalCaptureStudio() {
+        val targetView = if (popupVisible && activePopupView != null) activePopupView else webViewRef
+        if (targetView == null || currentUrl.isBlank()) {
+            onBannerMessage("Open a webpage or document viewer first")
+            return
+        }
+        onWebViewReady(targetView)
+        targetView.evaluateJavascript(
+            PdfBoxStudioEngine.buildUniversalPageInspectorScript(bridgeToken),
+            null
+        )
+    }
+
+    fun launchPrintToPdf() {
+        val targetView = if (popupVisible && activePopupView != null) activePopupView else webViewRef
+        if (targetView == null || currentUrl.isBlank()) {
+            onBannerMessage("Open a webpage or document viewer first")
+            return
+        }
+        val launched = PdfBoxStudioEngine.launchWebViewPrintToPdf(
+            context = context,
+            webView = targetView,
+            documentTitle = pageTitle.ifBlank { FormatUtils.hostFromUrl(currentUrl) }
+        )
+        if (!launched) {
+            onBannerMessage("Print-to-PDF service unavailable on this device")
+        }
     }
 
     fun toggleReaderMode() {
@@ -777,6 +841,7 @@ fun BrowserScreen(
                 }
             }
             webViewRef = null
+            onWebViewReady(null)
             if (latestEphemeralMode) {
                 runCatching {
                     WebStorage.getInstance().deleteAllData()
@@ -941,7 +1006,31 @@ fun BrowserScreen(
                             }
                         )
                         DropdownMenuItem(
-                            text = { Text("Scan Gallery & Media", color = VeloxColors.TextPrimary) },
+                            text = { Text("Document & Gallery Studio", color = VeloxColors.CyanPrimary, fontWeight = FontWeight.SemiBold) },
+                            leadingIcon = { Icon(Icons.Rounded.Collections, contentDescription = null, tint = VeloxColors.CyanPrimary) },
+                            onClick = {
+                                showToolsMenu = false
+                                launchUniversalCaptureStudio()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Print / Save Vector PDF", color = VeloxColors.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Rounded.Print, contentDescription = null, tint = VeloxColors.VioletAccent) },
+                            onClick = {
+                                showToolsMenu = false
+                                launchPrintToPdf()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Clean Article → PDF", color = VeloxColors.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, tint = VeloxColors.EmeraldSuccess) },
+                            onClick = {
+                                showToolsMenu = false
+                                captureArticleFromActivePage()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Scan Direct Media", color = VeloxColors.TextPrimary) },
                             leadingIcon = { Icon(Icons.Rounded.Radar, contentDescription = null, tint = VeloxColors.CyanPrimary) },
                             onClick = {
                                 showToolsMenu = false
@@ -1039,6 +1128,14 @@ fun BrowserScreen(
                         onClick = {
                             showToolsMenu = false
                             onToggleDesktopMode(!desktopMode)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Multi-Source Models Studio", color = VeloxColors.VioletAccent) },
+                        leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = VeloxColors.VioletAccent) },
+                        onClick = {
+                            showToolsMenu = false
+                            onOpenModelsStudio()
                         }
                     )
                     DropdownMenuItem(
@@ -1394,10 +1491,11 @@ fun BrowserScreen(
                                     if (latestAdBlock && WebDownloadSniffer.isPassiveTrackerSubresource(reqUrl, request.isForMainFrame)) {
                                         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                     }
-                                    val referer = request.requestHeaders?.get("Referer").orEmpty().ifBlank { currentUrl }
-                                    val ua = request.requestHeaders?.get("User-Agent").orEmpty()
+                                    val referer = headerIgnoreCase(request.requestHeaders, "Referer").ifBlank { currentUrl }
+                                    val ua = headerIgnoreCase(request.requestHeaders, "User-Agent")
+                                    val accept = headerIgnoreCase(request.requestHeaders, "Accept")
                                     val cookies = runCatching { CookieManager.getInstance().getCookie(reqUrl) }.getOrNull().orEmpty()
-                                    val sniffed = WebDownloadSniffer.sniffRequestUrl(reqUrl, referer, cookies, ua)
+                                    val sniffed = WebDownloadSniffer.sniffRequestUrl(reqUrl, referer, cookies, ua, accept)
                                     if (sniffed != null) {
                                         post { addSniffedUnique(sniffed) }
                                     }
@@ -1564,10 +1662,11 @@ fun BrowserScreen(
                                                 if (latestAdBlock && WebDownloadSniffer.isPassiveTrackerSubresource(reqUrl, request.isForMainFrame)) {
                                                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                                                 }
-                                                val referer = request.requestHeaders?.get("Referer").orEmpty().ifBlank { popupUrlDisplay.ifBlank { currentUrl } }
-                                                val ua = request.requestHeaders?.get("User-Agent").orEmpty()
+                                                val referer = headerIgnoreCase(request.requestHeaders, "Referer").ifBlank { popupUrlDisplay.ifBlank { currentUrl } }
+                                                val ua = headerIgnoreCase(request.requestHeaders, "User-Agent")
+                                                val accept = headerIgnoreCase(request.requestHeaders, "Accept")
                                                 val cookies = runCatching { CookieManager.getInstance().getCookie(reqUrl) }.getOrNull().orEmpty()
-                                                val sniffed = WebDownloadSniffer.sniffRequestUrl(reqUrl, referer, cookies, ua)
+                                                val sniffed = WebDownloadSniffer.sniffRequestUrl(reqUrl, referer, cookies, ua, accept)
                                                 if (sniffed != null) {
                                                     post { addSniffedUnique(sniffed.copy(isPopupCapture = true)) }
                                                 }
@@ -1585,6 +1684,7 @@ fun BrowserScreen(
                             }
 
                             webViewRef = this@main
+                            onWebViewReady(this@main)
                             loadUrl(currentUrl)
                         }
                     },
@@ -1599,7 +1699,10 @@ fun BrowserScreen(
                             wv.removeJavascriptInterface("DownloaderXBridge")
                             wv.destroy()
                         }
-                        if (webViewRef === wv) webViewRef = null
+                        if (webViewRef === wv) {
+                            webViewRef = null
+                            onWebViewReady(null)
+                        }
                     }
                 )
             }
@@ -1772,13 +1875,13 @@ fun BrowserScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Compact Article -> PDF button docked cleanly outside the webpage
+                    // Compact Universal Document / PDF / Gallery Capture Hub button docked outside the webpage
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(percent = 50))
                             .background(VeloxColors.ObsidianCard)
                             .border(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.45f), RoundedCornerShape(percent = 50))
-                            .clickable { captureArticleFromActivePage() }
+                            .clickable { launchUniversalCaptureStudio() }
                             .testTag("browser_article_pdf_pill")
                             .padding(horizontal = 11.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1791,7 +1894,7 @@ fun BrowserScreen(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "PDF",
+                            text = "Docs / PDF",
                             style = MaterialTheme.typography.labelMedium,
                             color = VeloxColors.TextPrimary,
                             fontWeight = FontWeight.SemiBold

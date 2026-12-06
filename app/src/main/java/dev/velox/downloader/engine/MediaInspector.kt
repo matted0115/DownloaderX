@@ -2,14 +2,17 @@ package dev.velox.downloader.engine
 
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFprobeKit
 import com.arthenica.ffmpegkit.ReturnCode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
+import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 data class MediaCodecDetails(
@@ -198,7 +201,7 @@ object MediaInspector {
         }
     }
 
-    private fun runFfprobe(
+    private suspend fun runFfprobe(
         target: String,
         userAgent: String,
         referer: String,
@@ -227,7 +230,14 @@ object MediaInspector {
             }
             args.add(target)
 
-            val session = FFprobeKit.executeWithArguments(args.toTypedArray())
+            val session = suspendCancellableCoroutine { cont ->
+                val activeSession = FFprobeKit.executeWithArgumentsAsync(args.toTypedArray()) { completed ->
+                    if (cont.isActive) cont.resume(completed)
+                }
+                cont.invokeOnCancellation {
+                    runCatching { FFmpegKit.cancel(activeSession.sessionId) }
+                }
+            }
             if (!ReturnCode.isSuccess(session.returnCode)) return MediaCodecDetails()
             val raw = session.output?.trim().orEmpty()
             val jsonStart = raw.indexOf('{')
