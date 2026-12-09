@@ -47,7 +47,7 @@ interface VeloxDao {
     @Query("UPDATE download_tasks SET savePath = '' WHERE id = :taskId")
     suspend fun clearTaskSavePath(taskId: Long)
 
-    @Query("SELECT * FROM download_tasks WHERE status = :status ORDER BY createdAt ASC")
+    @Query("SELECT * FROM download_tasks WHERE status = :status ORDER BY priority DESC, createdAt ASC")
     suspend fun getTasksByStatus(status: DownloadStatus): List<DownloadTaskEntity>
 
     @Query("SELECT * FROM download_tasks WHERE status IN ('DOWNLOADING', 'PROBING', 'MUXING')")
@@ -103,6 +103,22 @@ interface VeloxDao {
         }
     }
 
+    /**
+     * Atomically shrinks the victim segment's endByte and inserts the newly stolen tail slice
+     * in a single SQLite transaction so pause/crash can never create overlapping ranges.
+     */
+    @Transaction
+    suspend fun persistWorkSteal(
+        victimId: Long,
+        victimCurrentByte: Long,
+        victimNewEndByte: Long,
+        victimState: SegmentState,
+        stolenSegment: DownloadSegmentEntity
+    ): Long {
+        updateSegmentProgress(victimId, victimCurrentByte, victimNewEndByte, victimState)
+        return insertSegment(stolenSegment)
+    }
+
     @Query("UPDATE download_tasks SET status = :status, errorMessage = :errorMessage WHERE id = :taskId")
     suspend fun updateTaskStatus(taskId: Long, status: DownloadStatus, errorMessage: String = "")
 
@@ -137,8 +153,17 @@ interface VeloxDao {
     @Query("DELETE FROM download_tasks WHERE status = 'COMPLETED'")
     suspend fun deleteCompletedTasks()
 
-    @Query("UPDATE download_tasks SET createdAt = :priorityTimestamp, status = 'QUEUED', errorMessage = '' WHERE id = :taskId")
-    suspend fun prioritizeQueuedTask(taskId: Long, priorityTimestamp: Long)
+    @Query("UPDATE download_tasks SET priority = :priority, status = CASE WHEN status = 'PAUSED' OR status = 'FAILED' THEN 'QUEUED' ELSE status END, errorMessage = '' WHERE id = :taskId")
+    suspend fun updateTaskPriorityAndQueue(taskId: Long, priority: Int)
+
+    @Query("UPDATE download_tasks SET priority = :priority WHERE id = :taskId")
+    suspend fun updateTaskPriority(taskId: Long, priority: Int)
+
+    @Query("UPDATE download_tasks SET mirrorUrlsJson = :mirrorUrlsJson WHERE id = :taskId")
+    suspend fun updateTaskMirrorUrls(taskId: Long, mirrorUrlsJson: String)
+
+    @Query("UPDATE download_tasks SET expectedChecksum = :expectedChecksum WHERE id = :taskId")
+    suspend fun updateExpectedChecksum(taskId: Long, expectedChecksum: String)
 
     @Query("UPDATE download_tasks SET status = 'PAUSED', errorMessage = :reason WHERE status IN ('DOWNLOADING', 'PROBING', 'MUXING', 'QUEUED')")
     suspend fun pauseAllActiveTasksInDb(reason: String = "")

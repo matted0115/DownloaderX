@@ -10,3 +10,5 @@
 .cxx
 *.apk
 *.aab
+/debug.keystore
+/debug.keystore.base64

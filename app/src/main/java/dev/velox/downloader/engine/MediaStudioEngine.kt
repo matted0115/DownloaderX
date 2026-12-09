@@ -4,6 +4,7 @@ import dev.velox.downloader.data.db.VeloxDao
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.DownloadTaskEntity
+import dev.velox.downloader.data.model.VideoCompressPreset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -45,9 +46,10 @@ class MediaStudioEngine(
             require(task.status == DownloadStatus.COMPLETED) { "Download must finish before extracting audio" }
 
             val ext = outputFormat.lowercase(Locale.US).removePrefix(".").let {
-                if (it in setOf("m4a", "flac", "opus", "wav")) it else "m4a"
+                if (it in setOf("m4a", "mp3", "flac", "opus", "wav")) it else "m4a"
             }
             val mime = when (ext) {
+                "mp3" -> "audio/mpeg"
                 "flac" -> "audio/flac"
                 "opus" -> "audio/ogg"
                 "wav" -> "audio/wav"
@@ -259,6 +261,81 @@ class MediaStudioEngine(
                 downloadedBytes = bytes,
                 segmentCount = 1,
                 mimeType = "image/png",
+                savePath = finalPath,
+                mediaStoreUri = mediaUri,
+                completedAt = System.currentTimeMillis()
+            )
+            entity.copy(id = dao.insertTask(entity))
+        }
+    }
+
+    suspend fun compressVideoTask(
+        taskId: Long,
+        preset: VideoCompressPreset,
+        exportToPublicDownloads: Boolean
+    ): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val task = dao.getTaskById(taskId) ?: error("Task not found")
+            require(task.status == DownloadStatus.COMPLETED) { "Download must finish before compressing video" }
+
+            val stem = task.fileName.substringBeforeLast('.').ifBlank { "video" }
+            val tag = "${preset.maxHeight}p"
+            val outName = storage.resolveUniqueFileName("${stem}_$tag.mp4")
+            val outFile = storage.confinedTargetFile(outName)
+
+            val bytes = storage.withReadableLocalFile(task.savePath, task.mediaStoreUri, task.fileName) { srcFile ->
+                mediaMuxer.compressVideo(srcFile, outFile, preset, taskId = 0L)
+            }
+            val (finalPath, mediaUri) = storage.finalizeCompletedFile(outFile, outName, "video/mp4", exportToPublicDownloads)
+
+            val entity = DownloadTaskEntity(
+                url = task.url,
+                finalUrl = task.finalUrl,
+                fileName = outName,
+                category = DownloadCategory.VIDEO,
+                status = DownloadStatus.COMPLETED,
+                totalBytes = bytes,
+                downloadedBytes = bytes,
+                segmentCount = 1,
+                mimeType = "video/mp4",
+                savePath = finalPath,
+                mediaStoreUri = mediaUri,
+                completedAt = System.currentTimeMillis()
+            )
+            entity.copy(id = dao.insertTask(entity))
+        }
+    }
+
+    suspend fun normalizeAudioTask(
+        taskId: Long,
+        exportToPublicDownloads: Boolean
+    ): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val task = dao.getTaskById(taskId) ?: error("Task not found")
+            require(task.status == DownloadStatus.COMPLETED) { "Download must finish before normalizing audio" }
+
+            val keepVideo = task.category == DownloadCategory.VIDEO
+            val ext = if (keepVideo) "mp4" else "m4a"
+            val mime = if (keepVideo) "video/mp4" else "audio/mp4"
+            val stem = task.fileName.substringBeforeLast('.').ifBlank { "media" }
+            val outName = storage.resolveUniqueFileName("${stem}_normalized.$ext")
+            val outFile = storage.confinedTargetFile(outName)
+
+            val bytes = storage.withReadableLocalFile(task.savePath, task.mediaStoreUri, task.fileName) { srcFile ->
+                mediaMuxer.normalizeAudio(srcFile, outFile, keepVideo = keepVideo, taskId = 0L)
+            }
+            val (finalPath, mediaUri) = storage.finalizeCompletedFile(outFile, outName, mime, exportToPublicDownloads)
+
+            val entity = DownloadTaskEntity(
+                url = task.url,
+                finalUrl = task.finalUrl,
+                fileName = outName,
+                category = if (keepVideo) DownloadCategory.VIDEO else DownloadCategory.AUDIO,
+                status = DownloadStatus.COMPLETED,
+                totalBytes = bytes,
+                downloadedBytes = bytes,
+                segmentCount = 1,
+                mimeType = mime,
                 savePath = finalPath,
                 mediaStoreUri = mediaUri,
                 completedAt = System.currentTimeMillis()

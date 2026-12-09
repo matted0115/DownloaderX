@@ -634,6 +634,40 @@ private fun ModelEditorDialog(
                         .testTag("model_editor_name")
                 )
 
+                if (isNew && role == ModelRole.AI_ASSISTANT) {
+                    Text("Quick Templates", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val presets = listOf(
+                            Triple("Gemini 2.5", ModelSourceType.GEMINI_API, "gemini-2.5-flash"),
+                            Triple("GPT-4.1 Mini", ModelSourceType.OPENAI_COMPATIBLE, "gpt-4.1-mini"),
+                            Triple("Claude Sonnet", ModelSourceType.ANTHROPIC, "claude-sonnet-4-20250514"),
+                            Triple("Groq Llama", ModelSourceType.GROQ, "llama-3.3-70b-versatile"),
+                            Triple("OpenRouter", ModelSourceType.OPENROUTER, "google/gemini-2.5-flash"),
+                            Triple("DeepSeek", ModelSourceType.DEEPSEEK, "deepseek-chat"),
+                            Triple("Ollama LAN", ModelSourceType.OLLAMA_LOCAL, "qwen2.5:7b")
+                        )
+                        items(presets) { (presetName, presetSource, presetModelId) ->
+                            FilterChip(
+                                selected = sourceType == presetSource && modelId == presetModelId,
+                                onClick = {
+                                    name = presetName
+                                    sourceType = presetSource
+                                    baseUrl = presetSource.defaultBaseUrl
+                                    modelId = presetModelId
+                                    role = ModelRole.AI_ASSISTANT
+                                },
+                                label = { Text(presetName, style = MaterialTheme.typography.labelSmall) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = VeloxColors.VioletContainer,
+                                    selectedLabelColor = VeloxColors.VioletAccent,
+                                    containerColor = VeloxColors.ObsidianElevated,
+                                    labelColor = VeloxColors.TextSecondary
+                                )
+                            )
+                        }
+                    }
+                }
+
                 Text("Source Provider", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextSecondary)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(ModelSourceType.entries) { src ->

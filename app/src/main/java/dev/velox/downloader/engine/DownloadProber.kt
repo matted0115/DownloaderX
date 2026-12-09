@@ -62,6 +62,7 @@ class DownloadProber(
         var contentLength = -1L
         var supportsRanges = false
         var mimeType = "application/octet-stream"
+        var rawContentType = ""
         var etag = ""
         var disposition: String? = null
         var headSucceeded = false
@@ -87,8 +88,9 @@ class DownloadProber(
                     finalUrl = resp.request.url.toString()
                     contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
                     supportsRanges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
-                    mimeType = resp.header("Content-Type")?.substringBefore(';')?.trim().orEmpty()
-                        .ifBlank { "application/octet-stream" }
+                    val fullCt = resp.header("Content-Type").orEmpty()
+                    if (fullCt.isNotBlank()) rawContentType = fullCt
+                    mimeType = fullCt.substringBefore(';').trim().ifBlank { "application/octet-stream" }
                     etag = resp.header("ETag").orEmpty()
                     disposition = resp.header("Content-Disposition")
                 }
@@ -126,8 +128,10 @@ class DownloadProber(
                             } else if (directLen > 0L && contentLength <= 0L) {
                                 contentLength = directLen
                             }
-                            val ct = resp.header("Content-Type")?.substringBefore(';')?.trim()
-                            if (!ct.isNullOrBlank()) mimeType = ct
+                            val fullCt = resp.header("Content-Type").orEmpty()
+                            if (fullCt.isNotBlank() && rawContentType.isBlank()) rawContentType = fullCt
+                            val ct = fullCt.substringBefore(';').trim()
+                            if (ct.isNotBlank()) mimeType = ct
                             if (disposition.isNullOrBlank()) disposition = resp.header("Content-Disposition")
                             if (etag.isBlank()) etag = resp.header("ETag").orEmpty()
                         }
@@ -196,8 +200,9 @@ class DownloadProber(
             supportsRanges = supportsRanges && contentLength > 256 * 1024L
         )
 
-        var videoCodec = ""
-        var audioCodec = ""
+        val (ctVideoCodec, ctAudioCodec) = MediaInspector.parseCodecsFromContentType(rawContentType)
+        var videoCodec = ctVideoCodec
+        var audioCodec = ctAudioCodec
         var resolutionLabel = ""
         var durationSeconds = -1.0
         var bitrateLabel = ""
@@ -216,8 +221,8 @@ class DownloadProber(
                 )
             }.getOrNull()
             if (mediaDetails != null && mediaDetails.hasAnyInfo) {
-                videoCodec = mediaDetails.videoCodec
-                audioCodec = mediaDetails.audioCodec
+                if (mediaDetails.videoCodec.isNotBlank()) videoCodec = mediaDetails.videoCodec
+                if (mediaDetails.audioCodec.isNotBlank()) audioCodec = mediaDetails.audioCodec
                 resolutionLabel = mediaDetails.resolutionLabel
                 durationSeconds = mediaDetails.durationSeconds
                 bitrateLabel = mediaDetails.bitrateLabel

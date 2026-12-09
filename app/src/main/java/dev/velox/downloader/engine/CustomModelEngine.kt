@@ -410,85 +410,13 @@ class CustomModelEngine(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         /**
-         * Curated multi-source built-in model catalog seeded cleanly on first launch / migration.
-         * Users can configure keys, toggle, duplicate, or add unlimited extra custom models from any source.
+         * Clean, zero-bloat built-in catalog seeded once on fresh install.
+         * Avoids cluttering the database with broken empty-key cloud AI stubs — users can add
+         * any cloud or local provider via one-tap templates in Models Studio.
          */
         fun defaultBuiltInModels(): List<CustomModelEntity> {
             val rulesJson = Json { encodeDefaults = true }
             return listOf(
-                CustomModelEntity(
-                    name = "Gemini 2.5 Flash",
-                    sourceType = ModelSourceType.GEMINI_API,
-                    role = ModelRole.AI_ASSISTANT,
-                    baseUrl = ModelSourceType.GEMINI_API.defaultBaseUrl,
-                    modelId = "gemini-2.5-flash",
-                    isBuiltIn = true,
-                    isDefault = true
-                ),
-                CustomModelEntity(
-                    name = "Gemini 2.5 Pro",
-                    sourceType = ModelSourceType.GEMINI_API,
-                    role = ModelRole.AI_ASSISTANT,
-                    baseUrl = ModelSourceType.GEMINI_API.defaultBaseUrl,
-                    modelId = "gemini-2.5-pro",
-                    isBuiltIn = true
-                ),
-                CustomModelEntity(
-                    name = "GPT-4.1 Mini",
-                    sourceType = ModelSourceType.OPENAI_COMPATIBLE,
-                    role = ModelRole.AI_ASSISTANT,
-                    baseUrl = ModelSourceType.OPENAI_COMPATIBLE.defaultBaseUrl,
-                    modelId = "gpt-4.1-mini",
-                    isBuiltIn = true
-                ),
-                CustomModelEntity(
-                    name = "Claude Sonnet 4",
-                    sourceType = ModelSourceType.ANTHROPIC,
-                    role = ModelRole.AI_ASSISTANT,
-                    baseUrl = ModelSourceType.ANTHROPIC.defaultBaseUrl,
-                    modelId = "claude-sonnet-4-20250514",
-                    isBuiltIn = true
-                ),
-                CustomModelEntity(
-                    name = "OpenRouter Auto",
-                    sourceType = ModelSourceType.OPENROUTER,
-                    role = ModelRole.AI_ASSISTANT,
-                    baseUrl = ModelSourceType.OPENROUTER.defaultBaseUrl,
-                    modelId = "openrouter/auto",
-                    isBuiltIn = true
-                ),
-                CustomModelEntity(
-                    name = "DeepSeek V3",
-                    sourceType = ModelSourceType.DEEPSEEK,
-                    role = ModelRole.AI_ASSISTANT,
-                    baseUrl = ModelSourceType.DEEPSEEK.defaultBaseUrl,
-                    modelId = "deepseek-chat",
-                    isBuiltIn = true
-                ),
-                CustomModelEntity(
-                    name = "Groq Llama 3.3 70B",
-                    sourceType = ModelSourceType.GROQ,
-                    role = ModelRole.AI_ASSISTANT,
-                    baseUrl = ModelSourceType.GROQ.defaultBaseUrl,
-                    modelId = "llama-3.3-70b-versatile",
-                    isBuiltIn = true
-                ),
-                CustomModelEntity(
-                    name = "Mistral Large",
-                    sourceType = ModelSourceType.MISTRAL,
-                    role = ModelRole.AI_ASSISTANT,
-                    baseUrl = ModelSourceType.MISTRAL.defaultBaseUrl,
-                    modelId = "mistral-large-latest",
-                    isBuiltIn = true
-                ),
-                CustomModelEntity(
-                    name = "Ollama Local (Qwen 2.5)",
-                    sourceType = ModelSourceType.OLLAMA_LOCAL,
-                    role = ModelRole.AI_ASSISTANT,
-                    baseUrl = "http://127.0.0.1:11434/v1",
-                    modelId = "qwen2.5:7b",
-                    isBuiltIn = true
-                ),
                 CustomModelEntity(
                     name = "Universal Gallery-DL High-Res",
                     sourceType = ModelSourceType.CUSTOM_EXTRACTOR,
@@ -503,7 +431,8 @@ class CustomModelEngine(
                             categoryHint = "IMAGE"
                         )
                     ),
-                    isBuiltIn = true
+                    isBuiltIn = true,
+                    isDefault = true
                 ),
                 CustomModelEntity(
                     name = "Document & Office Viewer Extractor",
@@ -528,6 +457,15 @@ class CustomModelEngine(
                         )
                     ),
                     isBuiltIn = true
+                ),
+                CustomModelEntity(
+                    name = "Ollama Local LAN",
+                    sourceType = ModelSourceType.OLLAMA_LOCAL,
+                    role = ModelRole.AI_ASSISTANT,
+                    baseUrl = "http://127.0.0.1:11434/v1",
+                    modelId = "qwen2.5:7b",
+                    isBuiltIn = true,
+                    isDefault = true
                 )
             )
         }

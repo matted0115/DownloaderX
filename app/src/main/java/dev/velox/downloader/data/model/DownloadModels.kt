@@ -59,6 +59,34 @@ enum class SortMode(val label: String) {
     PROGRESS("Progress")
 }
 
+enum class TaskPriority(val value: Int, val label: String) {
+    HIGH(1, "High"),
+    NORMAL(0, "Normal"),
+    LOW(-1, "Low");
+
+    companion object {
+        fun fromValue(value: Int): TaskPriority = when {
+            value > 0 -> HIGH
+            value < 0 -> LOW
+            else -> NORMAL
+        }
+    }
+}
+
+enum class HashAlgorithm(val label: String, val jcaName: String) {
+    SHA256("SHA-256", "SHA-256"),
+    SHA512("SHA-512", "SHA-512"),
+    SHA1("SHA-1", "SHA-1"),
+    MD5("MD5", "MD5"),
+    CRC32("CRC32", "CRC32")
+}
+
+enum class VideoCompressPreset(val label: String, val maxHeight: Int, val crf: Int, val audioBitrate: String) {
+    BALANCED_1080P("1080p HQ", 1080, 23, "160k"),
+    COMPACT_720P("720p Compact", 720, 26, "128k"),
+    SAVER_480P("480p Ultra-Small", 480, 29, "96k")
+}
+
 enum class UserAgentPreset(val label: String, val value: String) {
     CHROME_ANDROID_15(
         "Chrome 138 (Android 15)",
@@ -73,8 +101,8 @@ enum class UserAgentPreset(val label: String, val value: String) {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36"
     ),
     VELOX_NATIVE(
-        "DownloaderX/5.0",
-        "DownloaderX/5.0 (Linux; Android 15; arm64-v8a)"
+        "DownloaderX/7.0",
+        "DownloaderX/7.0 (Linux; Android 15; arm64-v8a)"
     )
 }
 
@@ -318,8 +346,23 @@ data class DownloadTaskEntity(
     val errorMessage: String = "",
     val peakSpeedBytesPerSec: Long = 0L,
     val createdAt: Long = System.currentTimeMillis(),
-    val completedAt: Long = 0L
-)
+    val completedAt: Long = 0L,
+    val priority: Int = 0,
+    val mirrorUrlsJson: String = ""
+) {
+    val taskPriority: TaskPriority
+        get() = TaskPriority.fromValue(priority)
+
+    fun mirrorUrlList(): List<String> {
+        if (mirrorUrlsJson.isBlank()) return emptyList()
+        return mirrorUrlsJson
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            .distinct()
+            .toList()
+    }
+}
 
 @Immutable
 @Entity(
@@ -400,7 +443,8 @@ data class ProbeResult(
 data class ParsedLinkEntry(
     val url: String,
     val explicitFileName: String = "",
-    val expectedChecksum: String = ""
+    val expectedChecksum: String = "",
+    val mirrorUrls: List<String> = emptyList()
 )
 
 @Immutable

@@ -19,6 +19,7 @@ import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.DownloadTaskEntity
 import dev.velox.downloader.data.model.ExtractedArticle
 import dev.velox.downloader.data.model.GalleryItem
+import dev.velox.downloader.data.model.HashAlgorithm
 import dev.velox.downloader.data.model.ModelAnalysisResult
 import dev.velox.downloader.data.model.ModelConnectionTestResult
 import dev.velox.downloader.data.model.ModelRole
@@ -29,6 +30,8 @@ import dev.velox.downloader.data.model.StreamManifestInfo
 import dev.velox.downloader.data.model.StreamProtocol
 import dev.velox.downloader.data.model.StreamSelectionSpec
 import dev.velox.downloader.data.model.StreamVideoVariant
+import dev.velox.downloader.data.model.TaskPriority
+import dev.velox.downloader.data.model.VideoCompressPreset
 import dev.velox.downloader.data.prefs.VeloxPreferences
 import dev.velox.downloader.data.prefs.VeloxSettings
 import kotlinx.coroutines.CancellationException
@@ -80,7 +83,9 @@ data class BatchEnqueueItem(
     val referer: String = "",
     val cookieHeader: String = "",
     val expectedChecksum: String = "",
-    val preProbed: ProbeResult? = null
+    val preProbed: ProbeResult? = null,
+    val priority: Int = 0,
+    val mirrorUrls: List<String> = emptyList()
 )
 
 /**
@@ -158,6 +163,8 @@ class VeloxDownloadEngine(
         .build()
 
     private val prober = DownloadProber(okHttpClient, mediaInspector)
+    private val siteResolver = SiteResolverEngine(okHttpClient)
+    private val mirrorEngine = MirrorFailoverEngine(okHttpClient)
     private val mediaStudio = MediaStudioEngine(dao, storage, muxer, mediaInspector)
     private val maintenance = StorageMaintenanceEngine(dao, storage)
     private val segmentDownloader = SegmentDownloader(okHttpClient, turboOkHttpClient, dao, limiter, fastDns)
@@ -245,7 +252,11 @@ class VeloxDownloadEngine(
         cookieHeader: String = ""
     ): Result<ProbeResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val cleanUrl = rawUrl.trim()
+            val cleanUrl = if (currentSettings.autoSiteResolver) {
+                siteResolver.normalizeDirectUrl(rawUrl.trim()).first
+            } else {
+                rawUrl.trim()
+            }
             val cacheKey = "$cleanUrl|$userAgent|$referer|${cookieHeader.hashCode()}"
             val now = System.currentTimeMillis()
             probeCache[cacheKey]?.takeIf { now - it.cachedAtMs <= PROBE_CACHE_TTL_MS }?.let {
@@ -257,6 +268,23 @@ class VeloxDownloadEngine(
             result
         }
     }
+
+    suspend fun probeBatchUrls(
+        urls: List<String>,
+        userAgent: String,
+        referer: String = "",
+        cookieHeader: String = ""
+    ): Map<String, ProbeResult> = prober.probeBatchUrls(
+        urls = urls.map { u -> if (currentSettings.autoSiteResolver) siteResolver.normalizeDirectUrl(u).first else u },
+        userAgent = userAgent,
+        referer = referer,
+        cookieHeader = cookieHeader
+    )
+
+    suspend fun resolveSmartSource(
+        rawUrl: String,
+        userAgent: String = currentSettings.defaultUserAgentPreset.value
+    ): Result<SiteResolutionResult> = siteResolver.resolveSmartSource(rawUrl, userAgent)
 
     suspend fun inspectStreamManifest(
         url: String,
@@ -495,7 +523,9 @@ class VeloxDownloadEngine(
         referer: String,
         cookieHeader: String = "",
         expectedChecksum: String = "",
-        preProbed: ProbeResult? = null
+        preProbed: ProbeResult? = null,
+        priority: Int = 0,
+        mirrorUrls: List<String> = emptyList()
     ): Long = withContext(Dispatchers.IO) {
         val id = insertSingleDownload(
             BatchEnqueueItem(
@@ -506,7 +536,9 @@ class VeloxDownloadEngine(
                 referer = referer,
                 cookieHeader = cookieHeader,
                 expectedChecksum = expectedChecksum,
-                preProbed = preProbed
+                preProbed = preProbed,
+                priority = priority,
+                mirrorUrls = mirrorUrls
             )
         )
         scheduleQueuedTasks()
@@ -521,7 +553,12 @@ class VeloxDownloadEngine(
     }
 
     private suspend fun insertSingleDownload(item: BatchEnqueueItem): Long {
-        val cleanUrl = item.url.trim()
+        val rawTrimmed = item.url.trim()
+        val cleanUrl = if (currentSettings.autoSiteResolver) {
+            siteResolver.normalizeDirectUrl(rawTrimmed).first
+        } else {
+            rawTrimmed
+        }
         val probed = item.preProbed
         val isHls = probed?.isHlsStream ?: CategoryClassifier.isHlsUrlOrMime(cleanUrl)
         val isDash = !isHls && (probed?.isDashStream ?: CategoryClassifier.isDashUrlOrMime(cleanUrl))
@@ -547,6 +584,11 @@ class VeloxDownloadEngine(
             probed != null -> probed.category
             else -> CategoryClassifier.classify(uniqueName, mime)
         }
+        val cleanedMirrors = item.mirrorUrls
+            .map { it.trim() }
+            .filter { UrlParser.isSupportedHttpUrl(it) && it != cleanUrl }
+            .distinct()
+            .joinToString("\n")
 
         return dao.insertTask(
             DownloadTaskEntity(
@@ -568,7 +610,9 @@ class VeloxDownloadEngine(
                 isHlsStream = isHls,
                 isDashStream = isDash,
                 expectedChecksum = item.expectedChecksum.trim(),
-                createdAt = System.currentTimeMillis()
+                createdAt = System.currentTimeMillis(),
+                priority = item.priority.coerceIn(-1, 1),
+                mirrorUrlsJson = cleanedMirrors
             )
         )
     }
@@ -866,57 +910,89 @@ class VeloxDownloadEngine(
             }
             task.supportsRanges && task.totalBytes > 512 * 1024L && effectiveWorkers > 1 -> {
                 val taskCalls = activeCalls.computeIfAbsent(task.id) { ConcurrentHashMap.newKeySet() }
-                segmentDownloader.downloadSegmented(
-                    task = task,
-                    partFile = partFile,
-                    totalBytes = task.totalBytes,
-                    segmentCount = effectiveWorkers,
-                    turboMode = settings.turboModeEnabled,
-                    workStealingEnabled = settings.workStealingEnabled,
-                    bufferSizeKb = settings.bufferSizeKb,
-                    autoRetryEnabled = settings.autoRetry,
-                    activeCalls = taskCalls,
-                    onRuntimeSegmentsReady = { segs -> runtime.segments = segs },
-                    onBytesDelta = { delta ->
-                        speedTracker.recordBytes(task.id, delta)
-                        runtime.downloadedBytes.addAndGet(delta)
-                    },
-                    onCheckpoint = { downloadedBytes, snapshots ->
-                        runtime.downloadedBytes.set(downloadedBytes)
-                        val activeSegThreads = runtime.segments.count { it.active.get() }
-                        runtime.activeThreads.set(activeSegThreads)
-                        dao.checkpointTaskAndSegments(
-                            taskId = task.id,
-                            downloadedBytes = downloadedBytes,
-                            speed = _telemetry.value.taskMetrics[task.id]?.speedBytesPerSec ?: 0L,
-                            segments = snapshots
+                val candidateUrls = resolveOrderedMirrors(task, settings.mirrorRacingEnabled)
+                var lastErr: Throwable? = null
+                var resultBytes = -1L
+                for (mirrorUrl in candidateUrls) {
+                    try {
+                        resultBytes = segmentDownloader.downloadSegmented(
+                            task = task,
+                            partFile = partFile,
+                            totalBytes = task.totalBytes,
+                            segmentCount = effectiveWorkers,
+                            turboMode = settings.turboModeEnabled,
+                            workStealingEnabled = settings.workStealingEnabled,
+                            bufferSizeKb = settings.bufferSizeKb,
+                            autoRetryEnabled = settings.autoRetry,
+                            activeCalls = taskCalls,
+                            activeUrlProvider = { mirrorUrl },
+                            onRuntimeSegmentsReady = { segs -> runtime.segments = segs },
+                            onBytesDelta = { delta ->
+                                speedTracker.recordBytes(task.id, delta)
+                                runtime.downloadedBytes.addAndGet(delta)
+                            },
+                            onCheckpoint = { downloadedBytes, snapshots ->
+                                runtime.downloadedBytes.set(downloadedBytes)
+                                val activeSegThreads = runtime.segments.count { it.active.get() }
+                                runtime.activeThreads.set(activeSegThreads)
+                                dao.checkpointTaskAndSegments(
+                                    taskId = task.id,
+                                    downloadedBytes = downloadedBytes,
+                                    speed = _telemetry.value.taskMetrics[task.id]?.speedBytesPerSec ?: 0L,
+                                    segments = snapshots
+                                )
+                            }
                         )
+                        lastErr = null
+                        break
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        lastErr = t
                     }
-                )
+                }
+                if (lastErr != null || resultBytes < 0L) throw (lastErr ?: IOException("All mirrors failed"))
+                resultBytes
             }
             else -> {
                 val taskCalls = activeCalls.computeIfAbsent(task.id) { ConcurrentHashMap.newKeySet() }
                 runtime.activeThreads.set(1)
-                segmentDownloader.downloadSingleStream(
-                    task = task,
-                    partFile = partFile,
-                    knownTotalBytes = task.totalBytes,
-                    bufferSizeKb = settings.bufferSizeKb,
-                    autoRetryEnabled = settings.autoRetry,
-                    activeCalls = taskCalls,
-                    onBytesDelta = { delta ->
-                        speedTracker.recordBytes(task.id, delta)
-                        runtime.downloadedBytes.addAndGet(delta)
-                    },
-                    onProgressCommit = { written ->
-                        runtime.downloadedBytes.set(written)
-                        dao.updateTaskProgress(
-                            taskId = task.id,
-                            downloadedBytes = written,
-                            speed = _telemetry.value.taskMetrics[task.id]?.speedBytesPerSec ?: 0L
+                val candidateUrls = resolveOrderedMirrors(task, settings.mirrorRacingEnabled)
+                var lastErr: Throwable? = null
+                var resultBytes = -1L
+                for (mirrorUrl in candidateUrls) {
+                    try {
+                        resultBytes = segmentDownloader.downloadSingleStream(
+                            task = task,
+                            partFile = partFile,
+                            knownTotalBytes = task.totalBytes,
+                            bufferSizeKb = settings.bufferSizeKb,
+                            autoRetryEnabled = settings.autoRetry,
+                            activeCalls = taskCalls,
+                            activeUrlProvider = { mirrorUrl },
+                            onBytesDelta = { delta ->
+                                speedTracker.recordBytes(task.id, delta)
+                                runtime.downloadedBytes.addAndGet(delta)
+                            },
+                            onProgressCommit = { written ->
+                                runtime.downloadedBytes.set(written)
+                                dao.updateTaskProgress(
+                                    taskId = task.id,
+                                    downloadedBytes = written,
+                                    speed = _telemetry.value.taskMetrics[task.id]?.speedBytesPerSec ?: 0L
+                                )
+                            }
                         )
+                        lastErr = null
+                        break
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        lastErr = t
                     }
-                )
+                }
+                if (lastErr != null || resultBytes < 0L) throw (lastErr ?: IOException("All mirrors failed"))
+                resultBytes
             }
         }
 
@@ -948,9 +1024,9 @@ class VeloxDownloadEngine(
         dao.deleteSegmentsForTask(task.id)
         storage.deleteStreamCachesForTask(task.id)
 
-        VeloxDownloadService.notifyCompleted(context, task.id, task.fileName, finalBytes)
+        VeloxDownloadService.notifyCompleted(context, task.id, task.fileName, completedBytes)
 
-        // Auto-verify checksum when user supplied an expected hash (supports MD5/SHA-1/SHA-256/SHA-512)
+        // Auto-verify checksum when user supplied an expected hash (supports CRC32/MD5/SHA-1/SHA-256/SHA-512)
         if (task.expectedChecksum.isNotBlank()) {
             runCatching {
                 val algo = storage.detectChecksumAlgorithm(task.expectedChecksum)
@@ -958,6 +1034,23 @@ class VeloxDownloadEngine(
                 dao.updateComputedSha256(task.id, digest)
             }
         }
+    }
+
+    private suspend fun resolveOrderedMirrors(task: DownloadTaskEntity, racingEnabled: Boolean): List<String> {
+        val primary = task.finalUrl.ifBlank { task.url }
+        val mirrors = task.mirrorUrlList()
+        if (mirrors.isEmpty()) return listOf(primary)
+        if (!racingEnabled) return (listOf(primary) + mirrors).distinct()
+        val ranked = mirrorEngine.raceMirrors(
+            primaryUrl = primary,
+            mirrorUrls = mirrors,
+            expectedSize = task.totalBytes,
+            userAgent = task.userAgent,
+            referer = task.referer,
+            cookieHeader = task.cookieHeader
+        )
+        val healthy = ranked.filter { it.healthy }.map { it.resolvedUrl.ifBlank { it.url } }.distinct()
+        return if (healthy.isNotEmpty()) healthy else (listOf(primary) + mirrors).distinct()
     }
 
     // ───────────────────────── Task Lifecycle Controls ─────────────────────────
@@ -999,8 +1092,24 @@ class VeloxDownloadEngine(
     }
 
     suspend fun prioritizeTask(taskId: Long) = withContext(Dispatchers.IO) {
-        dao.prioritizeQueuedTask(taskId, System.currentTimeMillis() - 86_400_000L * 365L)
+        dao.updateTaskPriorityAndQueue(taskId, TaskPriority.HIGH.value)
         scheduleQueuedTasks()
+    }
+
+    suspend fun setTaskPriority(taskId: Long, priority: TaskPriority) = withContext(Dispatchers.IO) {
+        dao.updateTaskPriority(taskId, priority.value)
+        scheduleQueuedTasks()
+    }
+
+    suspend fun updateTaskMirrors(taskId: Long, mirrors: List<String>): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleaned = mirrors.map { it.trim() }.filter { UrlParser.isSupportedHttpUrl(it) }.distinct().joinToString("\n")
+            dao.updateTaskMirrorUrls(taskId, cleaned)
+        }
+    }
+
+    suspend fun updateExpectedChecksum(taskId: Long, checksum: String) = withContext(Dispatchers.IO) {
+        dao.updateExpectedChecksum(taskId, checksum.trim())
     }
 
     fun stopAndSaveLiveTask(taskId: Long): Boolean {
@@ -1075,6 +1184,10 @@ class VeloxDownloadEngine(
         ids.forEach { cancelTaskExecution(it) }
     }
 
+    fun pauseAllAsync(reason: String = "") {
+        engineScope.launch { pauseAll(reason) }
+    }
+
     suspend fun resumeAll() = withContext(Dispatchers.IO) {
         val paused = dao.getTasksByStatus(DownloadStatus.PAUSED)
         paused.forEach { dao.updateTaskStatus(it.id, DownloadStatus.QUEUED, "") }
@@ -1118,6 +1231,12 @@ class VeloxDownloadEngine(
     suspend fun captureVideoFrame(taskId: Long, timestampSeconds: Double): Result<DownloadTaskEntity> =
         mediaStudio.captureVideoFrameSnapshot(taskId, timestampSeconds, currentSettings.exportToPublicDownloads)
 
+    suspend fun compressVideoTask(taskId: Long, preset: VideoCompressPreset): Result<DownloadTaskEntity> =
+        mediaStudio.compressVideoTask(taskId, preset, currentSettings.exportToPublicDownloads)
+
+    suspend fun normalizeAudioTask(taskId: Long): Result<DownloadTaskEntity> =
+        mediaStudio.normalizeAudioTask(taskId, currentSettings.exportToPublicDownloads)
+
     suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = withContext(Dispatchers.IO) {
         val task = dao.getTaskById(taskId) ?: return@withContext ArchiveSummary()
         if (task.status != DownloadStatus.COMPLETED || !ArchiveEngine.isSupportedArchive(task.fileName)) {
@@ -1140,11 +1259,11 @@ class VeloxDownloadEngine(
         }
     }
 
-    suspend fun computeFileSha256(taskId: Long): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun computeFileHash(taskId: Long, algorithm: HashAlgorithm? = null): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val task = dao.getTaskById(taskId) ?: error("Task not found")
             require(task.status == DownloadStatus.COMPLETED) { "File is not completed yet" }
-            val algo = if (task.expectedChecksum.isNotBlank()) {
+            val algo = algorithm?.jcaName ?: if (task.expectedChecksum.isNotBlank()) {
                 storage.detectChecksumAlgorithm(task.expectedChecksum)
             } else {
                 "SHA-256"
@@ -1152,6 +1271,64 @@ class VeloxDownloadEngine(
             val digest = storage.computeDigest(task.savePath, task.mediaStoreUri, algo)
             dao.updateComputedSha256(taskId, digest)
             digest
+        }
+    }
+
+    suspend fun computeFileSha256(taskId: Long): Result<String> = computeFileHash(taskId, null)
+
+    suspend fun mergePdfTasks(taskIds: List<Long>): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val pdfTasks = taskIds.mapNotNull { dao.getTaskById(it) }
+                .filter { it.status == DownloadStatus.COMPLETED && it.fileName.endsWith(".pdf", ignoreCase = true) }
+            require(pdfTasks.size >= 2) { "Select at least 2 completed PDF files to merge" }
+
+            val stagedFiles = mutableListOf<File>()
+            val tempToClean = mutableListOf<File>()
+            try {
+                for (t in pdfTasks) {
+                    val local = t.savePath.takeIf { it.isNotBlank() }?.let { File(it) }
+                    if (local != null && local.exists() && local.isFile && storage.isInsideDownloadsDir(local)) {
+                        stagedFiles.add(local)
+                    } else if (t.mediaStoreUri.isNotBlank()) {
+                        val tmp = File.createTempFile("velox_merge_", ".pdf", context.cacheDir)
+                        context.contentResolver.openInputStream(android.net.Uri.parse(t.mediaStoreUri))?.use { input ->
+                            tmp.outputStream().use { out -> input.copyTo(out, 256 * 1024) }
+                        } ?: error("Cannot read ${t.fileName}")
+                        tempToClean.add(tmp)
+                        stagedFiles.add(tmp)
+                    }
+                }
+                require(stagedFiles.size >= 2) { "Could not read at least 2 PDF files from storage" }
+
+                val settings = preferences.settingsFlow.first()
+                val baseTitle = pdfTasks.first().fileName.substringBeforeLast('.').take(36)
+                val outName = storage.resolveUniqueFileName("${baseTitle}_merged_${pdfTasks.size}pdfs.pdf")
+                val outFile = storage.confinedTargetFile(outName)
+                val bytes = pdfBoxStudio.mergePdfs(stagedFiles, outFile, title = outName.substringBeforeLast('.'))
+                val (finalPath, mediaUri) = storage.finalizeCompletedFile(
+                    privateFile = outFile,
+                    displayName = outName,
+                    mimeType = "application/pdf",
+                    exportToPublicDownloads = settings.exportToPublicDownloads
+                )
+                val entity = DownloadTaskEntity(
+                    url = "local://pdfbox/merge/$outName",
+                    finalUrl = "local://pdfbox/merge/$outName",
+                    fileName = outName,
+                    category = DownloadCategory.DOCUMENT,
+                    status = DownloadStatus.COMPLETED,
+                    totalBytes = bytes,
+                    downloadedBytes = bytes,
+                    segmentCount = 1,
+                    mimeType = "application/pdf",
+                    savePath = finalPath,
+                    mediaStoreUri = mediaUri,
+                    completedAt = System.currentTimeMillis()
+                )
+                entity.copy(id = dao.insertTask(entity))
+            } finally {
+                tempToClean.forEach { runCatching { it.delete() } }
+            }
         }
     }
 
@@ -1180,8 +1357,12 @@ class VeloxDownloadEngine(
 
     private suspend fun seedDefaultModelsIfNeeded() {
         runCatching {
-            if (dao.getCustomModelsSnapshot().isEmpty()) {
-                dao.insertCustomModels(CustomModelEngine.defaultBuiltInModels())
+            val settings = preferences.settingsFlow.first()
+            if (!settings.modelsSeeded) {
+                if (dao.getCustomModelsSnapshot().isEmpty()) {
+                    dao.insertCustomModels(CustomModelEngine.defaultBuiltInModels())
+                }
+                preferences.markModelsSeeded()
             }
         }
     }

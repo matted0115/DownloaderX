@@ -92,6 +92,7 @@ class SegmentDownloader(
         bufferSizeKb: Int,
         autoRetryEnabled: Boolean,
         activeCalls: MutableSet<Call>,
+        activeUrlProvider: () -> String = { task.finalUrl },
         onRuntimeSegmentsReady: (List<ActiveSegmentRuntime>) -> Unit,
         onBytesDelta: (Long) -> Unit,
         onCheckpoint: suspend (downloadedBytes: Long, snapshots: List<SegmentCheckpoint>) -> Unit
@@ -102,7 +103,7 @@ class SegmentDownloader(
         val flushThreshold = (readBufSize * 2).coerceIn(256 * 1024, 2 * 1024 * 1024)
         val maxRetries = if (autoRetryEnabled) 8 else 2
 
-        val initialSegments = loadOrCreateSegments(task.id, totalBytes, effectiveWorkers)
+        val initialSegments = loadOrCreateSegments(task.id, partFile, totalBytes, effectiveWorkers)
         preAllocatePartFile(partFile, totalBytes)
 
         val runtimeSegments = CopyOnWriteArrayList(
@@ -170,7 +171,7 @@ class SegmentDownloader(
 
             if (!candidate.endByte.compareAndSet(oldEnd, newCandidateEnd)) return null
 
-            // Persist newly stolen segment slice to Room so pause/resume preserves exact boundaries
+            // Atomically shrink victim's endByte and insert the stolen tail slice in Room
             val idx = nextSegmentIndex.getAndIncrement()
             val entity = DownloadSegmentEntity(
                 taskId = task.id,
@@ -180,7 +181,21 @@ class SegmentDownloader(
                 currentByte = stealStart,
                 state = SegmentState.ACTIVE
             )
-            val newId = dao.insertSegment(entity)
+            val victimCur = candidate.currentByte.get()
+            val victimState = if (victimCur > newCandidateEnd) {
+                SegmentState.DONE
+            } else if (candidate.active.get()) {
+                SegmentState.ACTIVE
+            } else {
+                SegmentState.PENDING
+            }
+            val newId = dao.persistWorkSteal(
+                victimId = candidate.dbId,
+                victimCurrentByte = victimCur,
+                victimNewEndByte = newCandidateEnd,
+                victimState = victimState,
+                stolenSegment = entity
+            )
             val stolen = ActiveSegmentRuntime(
                 dbId = newId,
                 segmentIndex = idx,
@@ -221,6 +236,7 @@ class SegmentDownloader(
                         try {
                             downloadSegmentRange(
                                 task = task,
+                                activeUrlProvider = activeUrlProvider,
                                 client = client,
                                 partFile = partFile,
                                 segment = segment,
@@ -261,6 +277,10 @@ class SegmentDownloader(
 
         if (fallbackToSingle.get()) {
             dao.deleteSegmentsForTask(task.id)
+            // Must clear pre-allocated part file before single-stream fallback so it doesn't send Range: bytes=totalBytes- (HTTP 416)
+            if (partFile.exists()) {
+                partFile.delete()
+            }
             return downloadSingleStream(
                 task = task,
                 partFile = partFile,
@@ -268,6 +288,7 @@ class SegmentDownloader(
                 bufferSizeKb = bufferSizeKb,
                 autoRetryEnabled = autoRetryEnabled,
                 activeCalls = activeCalls,
+                activeUrlProvider = activeUrlProvider,
                 onBytesDelta = onBytesDelta,
                 onProgressCommit = { downloaded ->
                     onCheckpoint(downloaded, emptyList())
@@ -287,6 +308,7 @@ class SegmentDownloader(
                     try {
                         downloadSegmentRange(
                             task = task,
+                            activeUrlProvider = activeUrlProvider,
                             client = standardClient,
                             partFile = partFile,
                             segment = seg,
@@ -324,6 +346,7 @@ class SegmentDownloader(
 
     private suspend fun downloadSegmentRange(
         task: DownloadTaskEntity,
+        activeUrlProvider: () -> String,
         client: OkHttpClient,
         partFile: File,
         segment: ActiveSegmentRuntime,
@@ -347,8 +370,9 @@ class SegmentDownloader(
             val targetEnd = segment.endByte.get()
             if (startPos > targetEnd) return
 
+            val currentUrl = activeUrlProvider().ifBlank { task.finalUrl }
             val reqBuilder = Request.Builder()
-                .url(task.finalUrl)
+                .url(currentUrl)
                 .get()
                 .header("Range", "bytes=$startPos-$targetEnd")
                 .header("User-Agent", task.userAgent)
@@ -448,8 +472,17 @@ class SegmentDownloader(
                                     break
                                 }
 
-                                val read = input.read(readBuf, 0, maxToRead)
-                                if (read <= 0) break
+                                val rawRead = input.read(readBuf, 0, maxToRead)
+                                if (rawRead <= 0) break
+
+                                // Re-check endByte AFTER blocking socket read so concurrent work-stealing never double-counts bytes
+                                val liveEnd = segment.endByte.get()
+                                val allowed = (liveEnd - position + 1L).coerceAtLeast(0L)
+                                val read = minOf(rawRead.toLong(), allowed).toInt()
+                                if (read <= 0) {
+                                    truncatedByWorkSteal = true
+                                    break
+                                }
 
                                 limiter.acquire(read)
 
@@ -469,6 +502,11 @@ class SegmentDownloader(
                                 socketBytesRead += read
                                 onBytesDelta(read.toLong())
                                 onCheckpointCheck()
+
+                                if (read < rawRead) {
+                                    truncatedByWorkSteal = true
+                                    break
+                                }
 
                                 val now = System.currentTimeMillis()
                                 val elapsedSinceStartMs = (now - socketStartedAtMs).coerceAtLeast(1L)
@@ -561,6 +599,7 @@ class SegmentDownloader(
         bufferSizeKb: Int,
         autoRetryEnabled: Boolean,
         activeCalls: MutableSet<Call>,
+        activeUrlProvider: () -> String = { task.finalUrl },
         onBytesDelta: (Long) -> Unit,
         onProgressCommit: suspend (Long) -> Unit
     ): Long {
@@ -573,10 +612,15 @@ class SegmentDownloader(
         while (attempt <= maxRetries) {
             coroutineContext.ensureActive()
             val existingSize = if (partFile.exists()) partFile.length() else 0L
-            val resumeOffset = if (task.supportsRanges && existingSize > 0L) existingSize else 0L
+            val resumeOffset = if (task.supportsRanges && existingSize > 0L && (knownTotalBytes <= 0L || existingSize < knownTotalBytes)) {
+                existingSize
+            } else {
+                0L
+            }
 
+            val currentUrl = activeUrlProvider().ifBlank { task.finalUrl }
             val reqBuilder = Request.Builder()
-                .url(task.finalUrl)
+                .url(currentUrl)
                 .get()
                 .header("User-Agent", task.userAgent)
                 .header("Accept", "*/*")
@@ -660,13 +704,17 @@ class SegmentDownloader(
 
     private suspend fun loadOrCreateSegments(
         taskId: Long,
+        partFile: File,
         totalBytes: Long,
         segmentCount: Int
     ): List<DownloadSegmentEntity> {
         val existing = dao.getSegmentsForTask(taskId)
-        if (existing.isNotEmpty()) {
+        val partFileValid = partFile.exists() && partFile.length() == totalBytes
+        if (existing.isNotEmpty() && partFileValid) {
             val maxEnd = existing.maxOf { it.endByte }
             if (maxEnd == totalBytes - 1L) return existing
+        }
+        if (existing.isNotEmpty()) {
             dao.deleteSegmentsForTask(taskId)
         }
 

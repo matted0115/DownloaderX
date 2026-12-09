@@ -16,6 +16,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.zip.CRC32
 
 @Immutable
 data class StorageBreakdown(
@@ -395,7 +396,6 @@ class StorageHelper(private val context: Context) {
         Companion.detectChecksumAlgorithm(expectedHex)
 
     fun computeDigest(savePath: String, mediaStoreUri: String, algorithm: String = "SHA-256"): String {
-        val digest = MessageDigest.getInstance(algorithm)
         val buffer = ByteArray(256 * 1024)
         val localFile = if (savePath.isNotBlank()) File(savePath) else null
 
@@ -406,6 +406,19 @@ class StorageHelper(private val context: Context) {
             else -> error("Downloaded file does not exist")
         }
 
+        if (algorithm.equals("CRC32", ignoreCase = true)) {
+            val crc = CRC32()
+            input.use { stream ->
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read <= 0) break
+                    crc.update(buffer, 0, read)
+                }
+            }
+            return String.format(Locale.US, "%08x", crc.value)
+        }
+
+        val digest = MessageDigest.getInstance(algorithm)
         input.use { stream ->
             while (true) {
                 val read = stream.read(buffer)
@@ -538,6 +551,7 @@ class StorageHelper(private val context: Context) {
         fun detectChecksumAlgorithm(expectedHex: String): String {
             val cleaned = expectedHex.trim().substringAfter(':').replace(" ", "")
             return when (cleaned.length) {
+                8 -> "CRC32"
                 32 -> "MD5"
                 40 -> "SHA-1"
                 128 -> "SHA-512"

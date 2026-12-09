@@ -8,15 +8,16 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.ReturnCode
-import kotlinx.coroutines.CancellationException
+import dev.velox.downloader.data.model.VideoCompressPreset
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 
 /**
  * High-Speed Lossless Media Muxer Engine (FFmpeg + Android 15 Native MediaMuxer Fallback):
@@ -202,7 +203,7 @@ class MediaMuxerEngine {
         outputFile.parentFile?.mkdirs()
 
         val normalizedExt = when (val raw = outputFormat.lowercase(Locale.US).removePrefix(".")) {
-            "m4a", "flac", "opus", "wav", "aac" -> raw
+            "m4a", "flac", "opus", "wav", "aac", "mp3" -> raw
             else -> "m4a"
         }
         val muxerFmt = resolveFfmpegFormat(normalizedExt)
@@ -210,7 +211,7 @@ class MediaMuxerEngine {
         val outPath = outputFile.absolutePath
 
         // 1) Try zero-loss stream-copy first when container supports the original codec
-        if (normalizedExt in setOf("m4a", "opus", "aac", "flac")) {
+        if (normalizedExt in setOf("m4a", "opus", "aac", "flac", "mp3")) {
             val copyArgs = if (normalizedExt == "m4a") {
                 arrayOf(
                     "-y", "-hide_banner", "-loglevel", "error",
@@ -234,8 +235,15 @@ class MediaMuxerEngine {
             }
         }
 
-        // 2) Built-in FFmpeg encoder (100% bundled in ffmpeg-kit-min)
+        // 2) Built-in FFmpeg encoder
         val encodeArgs = when (normalizedExt) {
+            "mp3" -> arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", inPath,
+                "-vn", "-c:a", "libmp3lame", "-b:a", "320k",
+                "-f", "mp3",
+                outPath
+            )
             "flac" -> arrayOf(
                 "-y", "-hide_banner", "-loglevel", "error",
                 "-i", inPath,
@@ -277,12 +285,119 @@ class MediaMuxerEngine {
             return@withContext outputFile.length()
         }
 
+        // Fallback if libmp3lame isn't compiled into ffmpeg-kit-min: try built-in mp2/aac cleanly
+        if (normalizedExt == "mp3") {
+            val mp3Fallback = arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", inPath,
+                "-vn", "-c:a", "aac", "-b:a", "256k",
+                "-movflags", "+faststart",
+                "-f", "mp4",
+                outPath
+            )
+            if (runFfmpegArgs(mp3Fallback, taskId) && outputFile.exists() && outputFile.length() > 0L) {
+                return@withContext outputFile.length()
+            }
+        }
+
         // 3) Native Android MediaMuxer audio-track extraction fallback (for M4A/AAC)
         if (normalizedExt == "m4a" && extractAudioNative(inputFile, outputFile) && outputFile.length() > 0L) {
             return@withContext outputFile.length()
         }
 
         throw IllegalStateException("Could not extract $normalizedExt audio track from this media file")
+    }
+
+    /**
+     * Compresses and downscales video using FFmpeg (with automatic MPEG-4 fallback if libx264 is absent)
+     * so large recordings shrink cleanly while keeping +faststart streaming seekability.
+     */
+    suspend fun compressVideo(
+        inputFile: File,
+        outputFile: File,
+        preset: VideoCompressPreset,
+        taskId: Long = 0L
+    ): Long = withContext(Dispatchers.IO) {
+        require(inputFile.exists() && inputFile.length() > 0L) { "Input video file is empty" }
+        outputFile.parentFile?.mkdirs()
+
+        val scaleFilter = "scale=-2:'min(${preset.maxHeight},ih)'"
+        val h264Args = arrayOf(
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-i", inputFile.absolutePath,
+            "-vf", scaleFilter,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", preset.crf.toString(),
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", preset.audioBitrate,
+            "-movflags", "+faststart",
+            "-f", "mp4",
+            outputFile.absolutePath
+        )
+        if (runFfmpegArgs(h264Args, taskId) && outputFile.exists() && outputFile.length() > 0L) {
+            return@withContext outputFile.length()
+        }
+
+        val mpeg4Quality = when (preset) {
+            VideoCompressPreset.BALANCED_1080P -> "5"
+            VideoCompressPreset.COMPACT_720P -> "7"
+            VideoCompressPreset.SAVER_480P -> "10"
+        }
+        val mpeg4Args = arrayOf(
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-i", inputFile.absolutePath,
+            "-vf", scaleFilter,
+            "-c:v", "mpeg4", "-q:v", mpeg4Quality,
+            "-c:a", "aac", "-b:a", preset.audioBitrate,
+            "-movflags", "+faststart",
+            "-f", "mp4",
+            outputFile.absolutePath
+        )
+        if (runFfmpegArgs(mpeg4Args, taskId) && outputFile.exists() && outputFile.length() > 0L) {
+            return@withContext outputFile.length()
+        }
+        throw IllegalStateException("Could not compress video with ${preset.label} preset")
+    }
+
+    /**
+     * Normalizes audio loudness to broadcast EBU R128 (-14 LUFS) using FFmpeg loudnorm filter
+     * while stream-copying any video track untouched when present.
+     */
+    suspend fun normalizeAudio(
+        inputFile: File,
+        outputFile: File,
+        keepVideo: Boolean,
+        taskId: Long = 0L
+    ): Long = withContext(Dispatchers.IO) {
+        require(inputFile.exists() && inputFile.length() > 0L) { "Input media file is empty" }
+        outputFile.parentFile?.mkdirs()
+
+        val args = if (keepVideo) {
+            arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", inputFile.absolutePath,
+                "-c:v", "copy",
+                "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+                "-c:a", "aac", "-b:a", "256k",
+                "-movflags", "+faststart",
+                "-f", "mp4",
+                outputFile.absolutePath
+            )
+        } else {
+            arrayOf(
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-i", inputFile.absolutePath,
+                "-vn",
+                "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
+                "-c:a", "aac", "-b:a", "256k",
+                "-movflags", "+faststart",
+                "-f", "mp4",
+                outputFile.absolutePath
+            )
+        }
+        if (runFfmpegArgs(args, taskId) && outputFile.exists() && outputFile.length() > 0L) {
+            return@withContext outputFile.length()
+        }
+        throw IllegalStateException("Could not normalize audio loudness on this media file")
     }
 
     /**
@@ -477,26 +592,33 @@ class MediaMuxerEngine {
         runCatching { FFmpegKit.cancel() }
     }
 
-    private suspend fun runFfmpegArgs(args: Array<String>, taskId: Long): Boolean {
-        val session = runCatching { FFmpegKit.executeWithArgumentsAsync(args, {}) }.getOrNull()
-            ?: return false
-        if (taskId > 0L) {
-            activeTaskSessions[taskId] = session.sessionId
-        }
-        return try {
-            while (session.returnCode == null) {
-                delay(60L)
+    private suspend fun runFfmpegArgs(args: Array<String>, taskId: Long): Boolean =
+        suspendCancellableCoroutine { cont ->
+            val session = runCatching {
+                FFmpegKit.executeWithArgumentsAsync(args) { completed ->
+                    if (taskId > 0L) {
+                        activeTaskSessions.remove(taskId, completed.sessionId)
+                    }
+                    if (cont.isActive) {
+                        cont.resume(ReturnCode.isSuccess(completed.returnCode))
+                    }
+                }
+            }.getOrNull()
+
+            if (session == null) {
+                if (cont.isActive) cont.resume(false)
+                return@suspendCancellableCoroutine
             }
-            ReturnCode.isSuccess(session.returnCode)
-        } catch (ce: CancellationException) {
-            runCatching { FFmpegKit.cancel(session.sessionId) }
-            throw ce
-        } finally {
             if (taskId > 0L) {
-                activeTaskSessions.remove(taskId, session.sessionId)
+                activeTaskSessions[taskId] = session.sessionId
+            }
+            cont.invokeOnCancellation {
+                if (taskId > 0L) {
+                    activeTaskSessions.remove(taskId, session.sessionId)
+                }
+                runCatching { FFmpegKit.cancel(session.sessionId) }
             }
         }
-    }
 
     private fun resolveFfmpegFormat(ext: String): String = when (ext.lowercase(Locale.US)) {
         "mp4", "m4v", "m4a", "mov" -> "mp4"

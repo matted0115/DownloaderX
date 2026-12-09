@@ -12,6 +12,7 @@ import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.ExtractedArticle
 import dev.velox.downloader.data.model.GalleryItem
+import dev.velox.downloader.data.model.HashAlgorithm
 import dev.velox.downloader.data.model.ModelAnalysisResult
 import dev.velox.downloader.data.model.ModelConnectionTestResult
 import dev.velox.downloader.data.model.ModelRole
@@ -24,8 +25,10 @@ import dev.velox.downloader.data.model.SortMode
 import dev.velox.downloader.data.model.StreamManifestInfo
 import dev.velox.downloader.data.model.StreamSelectionSpec
 import dev.velox.downloader.data.model.TaskFilter
+import dev.velox.downloader.data.model.TaskPriority
 import dev.velox.downloader.data.model.TaskWithSegments
 import dev.velox.downloader.data.model.UserAgentPreset
+import dev.velox.downloader.data.model.VideoCompressPreset
 import dev.velox.downloader.data.prefs.VeloxSettings
 import dev.velox.downloader.data.repository.DownloadRepository
 import dev.velox.downloader.engine.ArchiveSummary
@@ -33,17 +36,14 @@ import dev.velox.downloader.engine.BatchEnqueueItem
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.MediaCodecDetails
 import dev.velox.downloader.engine.MetalinkAria2Parser
+import dev.velox.downloader.engine.ResolvedAssetItem
+import dev.velox.downloader.engine.SiteResolutionResult
 import dev.velox.downloader.engine.StorageBreakdown
 import dev.velox.downloader.engine.UrlParser
 import dev.velox.downloader.engine.WebDownloadSniffer
 import dev.velox.downloader.ui.components.FormatUtils
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.io.File
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -52,8 +52,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.File
 
 sealed interface ProbeUiState {
     data object Idle : ProbeUiState
@@ -90,6 +90,13 @@ sealed interface ModelAnalysisUiState {
     data class Analyzing(val modelName: String) : ModelAnalysisUiState
     data class Ready(val result: ModelAnalysisResult) : ModelAnalysisUiState
     data class Error(val message: String) : ModelAnalysisUiState
+}
+
+sealed interface SiteResolveUiState {
+    data object Idle : SiteResolveUiState
+    data class Resolving(val label: String) : SiteResolveUiState
+    data class Ready(val result: SiteResolutionResult) : SiteResolveUiState
+    data class Error(val message: String) : SiteResolveUiState
 }
 
 @Immutable
@@ -135,6 +142,9 @@ class VeloxViewModel(
 
     private val _modelAnalysisState = MutableStateFlow<ModelAnalysisUiState>(ModelAnalysisUiState.Idle)
     val modelAnalysisState: StateFlow<ModelAnalysisUiState> = _modelAnalysisState.asStateFlow()
+
+    private val _siteResolveState = MutableStateFlow<SiteResolveUiState>(SiteResolveUiState.Idle)
+    val siteResolveState: StateFlow<SiteResolveUiState> = _siteResolveState.asStateFlow()
 
     private val _modelTestResults = MutableStateFlow<Map<Long, ModelConnectionTestResult>>(emptyMap())
     val modelTestResults: StateFlow<Map<Long, ModelConnectionTestResult>> = _modelTestResults.asStateFlow()
@@ -311,6 +321,7 @@ class VeloxViewModel(
         _probeState.value = ProbeUiState.Idle
         _batchProbeResults.value = emptyMap()
         _isBatchProbing.value = false
+        _siteResolveState.value = SiteResolveUiState.Idle
     }
 
     fun probeUrl(url: String, userAgent: String, referer: String, cookieHeader: String = "") {
@@ -339,22 +350,59 @@ class VeloxViewModel(
         batchProbeJob?.cancel()
         batchProbeJob = viewModelScope.launch {
             _isBatchProbing.value = true
-            val gate = Semaphore(4)
             try {
-                coroutineScope {
-                    targets.map { targetUrl ->
-                        async {
-                            gate.withPermit {
-                                repository.probeUrl(targetUrl, userAgent, referer, cookieHeader).onSuccess { res ->
-                                    _batchProbeResults.value = _batchProbeResults.value + (targetUrl to res)
-                                }
-                            }
-                        }
-                    }.awaitAll()
-                }
+                val results = repository.probeBatchUrls(targets, userAgent, referer, cookieHeader)
+                _batchProbeResults.value = _batchProbeResults.value + results
             } finally {
                 _isBatchProbing.value = false
             }
+        }
+    }
+
+    fun resolveSmartSource(
+        url: String,
+        userAgent: String = uiState.value.settings.defaultUserAgentPreset.value
+    ) {
+        val clean = UrlParser.extractFirstUrl(url) ?: url.trim()
+        if (clean.isBlank()) {
+            _siteResolveState.value = SiteResolveUiState.Error("Enter a valid URL to resolve")
+            return
+        }
+        viewModelScope.launch {
+            val host = clean.substringAfter("://", "").substringBefore('/').ifBlank { "source" }
+            _siteResolveState.value = SiteResolveUiState.Resolving("Resolving release / feed from $host…")
+            repository.resolveSmartSource(clean, userAgent)
+                .onSuccess { res -> _siteResolveState.value = SiteResolveUiState.Ready(res) }
+                .onFailure { err -> _siteResolveState.value = SiteResolveUiState.Error(err.message ?: "Could not resolve source") }
+        }
+    }
+
+    fun clearSiteResolveState() {
+        _siteResolveState.value = SiteResolveUiState.Idle
+    }
+
+    fun enqueueResolvedAssets(
+        assets: List<ResolvedAssetItem>,
+        segmentCount: Int = uiState.value.settings.defaultSegments,
+        priority: TaskPriority = TaskPriority.NORMAL
+    ) {
+        if (assets.isEmpty()) return
+        viewModelScope.launch {
+            val ua = uiState.value.settings.defaultUserAgentPreset.value
+            val batch = assets.map { item ->
+                BatchEnqueueItem(
+                    url = item.url,
+                    explicitFileName = item.fileName,
+                    segmentCount = segmentCount,
+                    userAgent = ua,
+                    priority = priority.value
+                )
+            }
+            repository.enqueueBatchDownloads(batch)
+            resetProbe()
+            dismissClipboardBanner()
+            refreshStorageUsage()
+            _statusBanner.value = "Queued ${assets.size} resolved file${if (assets.size == 1) "" else "s"}"
         }
     }
 
@@ -469,7 +517,9 @@ class VeloxViewModel(
         userAgent: String,
         referer: String,
         cookieHeader: String,
-        expectedChecksum: String
+        expectedChecksum: String,
+        priority: TaskPriority = TaskPriority.NORMAL,
+        extraMirrorUrls: List<String> = emptyList()
     ): Int {
         val aria2 = MetalinkAria2Parser.parseAria2Command(rawUrlInput)
         val curl = if (aria2 == null) UrlParser.parseCurlCommand(rawUrlInput) else null
@@ -535,6 +585,11 @@ class VeloxViewModel(
                     idx == 0 && probed != null && probed.originalUrl == entry.url -> probed
                     else -> batchProbes[entry.url]
                 }
+                val combinedMirrors = if (entries.size == 1) {
+                    (entry.mirrorUrls + extraMirrorUrls).distinct()
+                } else {
+                    entry.mirrorUrls
+                }
                 BatchEnqueueItem(
                     url = entry.url,
                     explicitFileName = name,
@@ -543,7 +598,9 @@ class VeloxViewModel(
                     referer = effectiveReferer,
                     cookieHeader = effectiveCookie,
                     expectedChecksum = checksum,
-                    preProbed = matchProbe
+                    preProbed = matchProbe,
+                    priority = priority.value,
+                    mirrorUrls = combinedMirrors
                 )
             }
             repository.enqueueBatchDownloads(batchItems)
@@ -552,7 +609,7 @@ class VeloxViewModel(
             refreshStorageUsage()
             _statusBanner.value = when {
                 aria2 != null -> "Aria2c command queued (${effectiveSegments}× TCP)"
-                metalink.isNotEmpty() -> "Metalink queued (${entries.size} file${if (entries.size == 1) "" else "s"})"
+                metalink.isNotEmpty() -> "Metalink queued with mirrors (${entries.size} file${if (entries.size == 1) "" else "s"})"
                 entries.size == 1 -> "Download started"
                 else -> "Queued ${entries.size} downloads"
             }
@@ -937,7 +994,25 @@ class VeloxViewModel(
     fun prioritizeTask(taskId: Long) {
         viewModelScope.launch {
             repository.prioritizeTask(taskId)
-            _statusBanner.value = "Moved to front of queue"
+            _statusBanner.value = "Set to High Priority"
+        }
+    }
+
+    fun setTaskPriority(taskId: Long, priority: TaskPriority) {
+        viewModelScope.launch {
+            repository.setTaskPriority(taskId, priority)
+            _statusBanner.value = "Priority set to ${priority.label}"
+        }
+    }
+
+    fun updateTaskMirrors(taskId: Long, mirrorsRaw: String) {
+        viewModelScope.launch {
+            val list = mirrorsRaw.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.toList()
+            repository.updateTaskMirrors(taskId, list)
+                .onSuccess {
+                    _statusBanner.value = if (list.isEmpty()) "Backup mirrors cleared" else "Saved ${list.size} backup mirror${if (list.size == 1) "" else "s"}"
+                }
+                .onFailure { err -> _statusBanner.value = err.message ?: "Failed to save mirrors" }
         }
     }
 
@@ -1037,6 +1112,54 @@ class VeloxViewModel(
         }
     }
 
+    fun compressVideoTask(taskId: Long, preset: VideoCompressPreset) {
+        if (taskId in _remuxingTaskIds.value) return
+        viewModelScope.launch {
+            _remuxingTaskIds.value = _remuxingTaskIds.value + taskId
+            repository.compressVideoTask(taskId, preset)
+                .onSuccess { compressed ->
+                    refreshStorageUsage()
+                    _statusBanner.value = "Compressed to ${compressed.fileName} (${FormatUtils.formatBytes(compressed.totalBytes)})"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "Video compression failed"
+                }
+            _remuxingTaskIds.value = _remuxingTaskIds.value - taskId
+        }
+    }
+
+    fun normalizeAudioTask(taskId: Long) {
+        if (taskId in _remuxingTaskIds.value) return
+        viewModelScope.launch {
+            _remuxingTaskIds.value = _remuxingTaskIds.value + taskId
+            repository.normalizeAudioTask(taskId)
+                .onSuccess { norm ->
+                    refreshStorageUsage()
+                    _statusBanner.value = "Normalized audio: ${norm.fileName}"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "Audio normalization failed"
+                }
+            _remuxingTaskIds.value = _remuxingTaskIds.value - taskId
+        }
+    }
+
+    fun mergeSelectedPdfs(taskIds: Collection<Long>) {
+        val list = taskIds.toList()
+        if (list.size < 2) return
+        viewModelScope.launch {
+            _statusBanner.value = "Merging ${list.size} PDF files…"
+            repository.mergePdfTasks(list)
+                .onSuccess { merged ->
+                    refreshStorageUsage()
+                    _statusBanner.value = "Merged PDF saved: ${merged.fileName}"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "PDF merge failed"
+                }
+        }
+    }
+
     suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = repository.inspectArchiveTask(taskId)
 
     fun extractArchiveTask(taskId: Long) {
@@ -1125,11 +1248,20 @@ class VeloxViewModel(
         }
     }
 
-    fun verifySha256(taskId: Long) {
+    fun verifySha256(taskId: Long) = verifyFileHash(taskId, null, null)
+
+    fun verifyFileHash(taskId: Long, algorithm: HashAlgorithm? = null, expectedChecksumOverride: String? = null) {
         if (taskId in _hashingTaskIds.value) return
         viewModelScope.launch {
             _hashingTaskIds.value = _hashingTaskIds.value + taskId
-            repository.computeFileSha256(taskId)
+            if (expectedChecksumOverride != null) {
+                repository.updateExpectedChecksum(taskId, expectedChecksumOverride)
+            }
+            repository.computeFileHash(taskId, algorithm)
+                .onSuccess {
+                    val label = algorithm?.label ?: "Checksum"
+                    _statusBanner.value = "$label computed"
+                }
                 .onFailure { err -> _statusBanner.value = err.message ?: "Checksum failed" }
             _hashingTaskIds.value = _hashingTaskIds.value - taskId
         }
@@ -1166,6 +1298,8 @@ class VeloxViewModel(
     }
     fun setClipboardAutoDetect(enabled: Boolean) = viewModelScope.launch { repository.setClipboardAutoDetect(enabled) }
     fun setDefaultUserAgentPreset(preset: UserAgentPreset) = viewModelScope.launch { repository.setDefaultUserAgentPreset(preset) }
+    fun setAutoSiteResolver(enabled: Boolean) = viewModelScope.launch { repository.setAutoSiteResolver(enabled) }
+    fun setMirrorRacingEnabled(enabled: Boolean) = viewModelScope.launch { repository.setMirrorRacingEnabled(enabled) }
     fun toggleBookmark(title: String, url: String) = viewModelScope.launch { repository.toggleBookmark(title, url) }
 
     private fun computeFilterCounts(tasks: List<TaskWithSegments>): Map<TaskFilter, Int> {

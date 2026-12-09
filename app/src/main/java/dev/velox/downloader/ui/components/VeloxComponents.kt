@@ -45,8 +45,10 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,11 +71,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadStatus
+import dev.velox.downloader.data.model.TaskPriority
 import dev.velox.downloader.engine.LiveSegmentSnapshot
 import dev.velox.downloader.ui.theme.VeloxColors
 
 /**
- * AMOLED pitch-black Samsung One UI 7 card surface with hairline border and optional tap/long-press.
+ * AMOLED pitch-black Samsung One UI 7 card surface calibrated for 480 DPI (3.0x density)
+ * with a top-lit vertical specular hairline border and optional tap/long-press.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -94,16 +98,40 @@ fun OneUiSurfaceCard(
         )
         else -> modifier
     }
+    val specularBrush = Brush.verticalGradient(
+        colors = listOf(
+            if (borderColor == VeloxColors.HairlineBorder) VeloxColors.LuminousBorder else borderColor,
+            borderColor.copy(alpha = (borderColor.alpha * 0.55f).coerceAtLeast(0.22f))
+        )
+    )
 
     Surface(
         modifier = interactiveMod,
         shape = shape,
         color = containerColor,
-        border = BorderStroke(0.75.dp, borderColor)
+        border = BorderStroke(0.75.dp, specularBrush)
     ) {
         Column(content = content)
     }
 }
+
+/**
+ * Shared AMOLED pitch-black outlined text field colors for consistent 480-DPI crispness.
+ */
+@Composable
+fun veloxTextFieldColors(
+    containerColor: Color = VeloxColors.ObsidianCard
+): TextFieldColors = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = VeloxColors.CyanPrimary,
+    unfocusedBorderColor = VeloxColors.HairlineBorder,
+    focusedContainerColor = containerColor,
+    unfocusedContainerColor = containerColor,
+    focusedTextColor = VeloxColors.TextPrimary,
+    unfocusedTextColor = VeloxColors.TextPrimary,
+    focusedLabelColor = VeloxColors.CyanPrimary,
+    unfocusedLabelColor = VeloxColors.TextSecondary,
+    cursorColor = VeloxColors.CyanPrimary
+)
 
 /**
  * Multi-segment progress bar visualizing parallel TCP workers along the file byte range.
@@ -449,6 +477,55 @@ fun StatusPill(
     }
 }
 
+@Composable
+fun PriorityBadge(
+    priority: TaskPriority,
+    modifier: Modifier = Modifier
+) {
+    if (priority == TaskPriority.NORMAL) return
+    val (label, tint, bg) = when (priority) {
+        TaskPriority.HIGH -> Triple("HIGH", VeloxColors.AmberPaused, VeloxColors.AmberContainer)
+        TaskPriority.LOW -> Triple("LOW", VeloxColors.TextSecondary, VeloxColors.ObsidianElevated)
+        TaskPriority.NORMAL -> return
+    }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .border(0.5.dp, tint.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
+            .padding(horizontal = 5.dp, vertical = 1.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
+@Composable
+fun MirrorCountBadge(
+    count: Int,
+    modifier: Modifier = Modifier
+) {
+    if (count <= 0) return
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(VeloxColors.CyanContainer)
+            .border(0.5.dp, VeloxColors.CyanPrimary.copy(alpha = 0.38f), RoundedCornerShape(6.dp))
+            .padding(horizontal = 5.dp, vertical = 1.dp)
+    ) {
+        Text(
+            text = "+${count}M",
+            style = MaterialTheme.typography.labelSmall,
+            color = VeloxColors.CyanPrimary,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
 enum class VeloxTab(val label: String, val icon: ImageVector, val testTag: String) {
     DOWNLOADS("Downloads", Icons.Rounded.Download, "nav_tab_downloads"),
     BROWSER("Browser", Icons.Rounded.Language, "nav_tab_browser"),
@@ -474,8 +551,16 @@ fun VeloxBottomNavBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(1.dp)
-                .background(VeloxColors.SubtleDivider)
+                .height(0.75.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        colors = listOf(
+                            VeloxColors.SubtleDivider,
+                            VeloxColors.LuminousBorder,
+                            VeloxColors.SubtleDivider
+                        )
+                    )
+                )
         )
         Row(
             modifier = Modifier

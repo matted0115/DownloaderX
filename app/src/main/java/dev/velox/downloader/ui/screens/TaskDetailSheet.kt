@@ -20,6 +20,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Delete
@@ -28,6 +29,8 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.GifBox
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MovieFilter
 import androidx.compose.material.icons.rounded.MusicNote
@@ -52,7 +55,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -78,7 +80,10 @@ import dev.velox.downloader.R
 import dev.velox.downloader.data.model.CategoryClassifier
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadStatus
+import dev.velox.downloader.data.model.HashAlgorithm
+import dev.velox.downloader.data.model.TaskPriority
 import dev.velox.downloader.data.model.TaskWithSegments
+import dev.velox.downloader.data.model.VideoCompressPreset
 import dev.velox.downloader.engine.ArchiveEngine
 import dev.velox.downloader.engine.ArchiveSummary
 import dev.velox.downloader.engine.EngineTelemetry
@@ -88,10 +93,13 @@ import dev.velox.downloader.engine.StorageHelper
 import dev.velox.downloader.engine.TaskLiveMetrics
 import dev.velox.downloader.ui.components.CategoryIconBadge
 import dev.velox.downloader.ui.components.FormatUtils
+import dev.velox.downloader.ui.components.MirrorCountBadge
 import dev.velox.downloader.ui.components.OneUiSurfaceCard
+import dev.velox.downloader.ui.components.PriorityBadge
 import dev.velox.downloader.ui.components.SegmentProgressStrip
 import dev.velox.downloader.ui.components.SpeedSparklineChart
 import dev.velox.downloader.ui.components.StatusPill
+import dev.velox.downloader.ui.components.veloxTextFieldColors
 import dev.velox.downloader.ui.theme.VeloxColors
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -114,9 +122,13 @@ fun TaskDetailSheet(
     onResume: () -> Unit,
     onRetry: () -> Unit,
     onPrioritize: () -> Unit,
+    onSetPriority: (TaskPriority) -> Unit,
+    onUpdateMirrors: (String) -> Unit,
     onExtractAudio: (format: String) -> Unit,
     onRemuxToMp4: () -> Unit,
     onMuteVideo: () -> Unit,
+    onCompressVideo: (VideoCompressPreset) -> Unit,
+    onNormalizeAudio: () -> Unit,
     onTrimMedia: (startSec: Double, endSec: Double) -> Unit,
     onExportGif: (startSec: Double, durationSec: Double) -> Unit,
     onCaptureVideoFrame: (timestampSec: Double) -> Unit,
@@ -124,7 +136,7 @@ fun TaskDetailSheet(
     onExtractArchive: () -> Unit,
     onUpdateUrl: (String) -> Unit,
     onRename: (String) -> Unit,
-    onVerifySha256: () -> Unit,
+    onVerifyHash: (HashAlgorithm, String?) -> Unit,
     onInspectLocalMedia: suspend (Long) -> MediaCodecDetails,
     onCopySuccess: (String) -> Unit,
     onDelete: (deleteFileFromDisk: Boolean) -> Unit,
@@ -137,9 +149,22 @@ fun TaskDetailSheet(
     var deleteLocalFile by remember { mutableStateOf(true) }
     var showRefreshUrlDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showMirrorsDialog by remember { mutableStateOf(false) }
     var localMediaDetails by remember(task.id, task.status) { mutableStateOf<MediaCodecDetails?>(null) }
     var archiveSummary by remember(task.id, task.status) { mutableStateOf<ArchiveSummary?>(null) }
     var selectedAudioFormat by remember(task.id) { mutableStateOf("m4a") }
+    var selectedHashAlgo by remember(task.id, task.expectedChecksum) {
+        mutableStateOf(
+            when (StorageHelper.detectChecksumAlgorithm(task.expectedChecksum)) {
+                "SHA-512" -> HashAlgorithm.SHA512
+                "SHA-1" -> HashAlgorithm.SHA1
+                "MD5" -> HashAlgorithm.MD5
+                "CRC32" -> HashAlgorithm.CRC32
+                else -> HashAlgorithm.SHA256
+            }
+        )
+    }
+    var expectedHashInput by remember(task.id, task.expectedChecksum) { mutableStateOf(task.expectedChecksum) }
 
     val isLiveProtocolTask = remember(task.finalUrl) {
         CategoryClassifier.isLiveStreamProtocolUrl(task.finalUrl)
@@ -221,6 +246,9 @@ fun TaskDetailSheet(
                     Spacer(modifier = Modifier.height(4.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         StatusPill(status = task.status)
+                        PriorityBadge(priority = task.taskPriority)
+                        val mirrorCount = remember(task.mirrorUrlsJson) { task.mirrorUrlList().size }
+                        MirrorCountBadge(count = mirrorCount)
                         Text(
                             text = when {
                                 task.isDashStream -> "DASH A+V (FFmpeg)"
@@ -338,12 +366,46 @@ fun TaskDetailSheet(
                     }
 
                     if (task.status == DownloadStatus.COMPLETED) {
-                        val digestAlgo = remember(task.expectedChecksum) {
-                            StorageHelper.detectChecksumAlgorithm(task.expectedChecksum)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text("Integrity Hash Verifier", style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextPrimary)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            HashAlgorithm.entries.forEach { algo ->
+                                val selected = selectedHashAlgo == algo
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (selected) VeloxColors.CyanPrimary else VeloxColors.ObsidianElevated)
+                                        .clickable { selectedHashAlgo = algo }
+                                        .padding(vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = algo.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (selected) VeloxColors.PitchBlack else VeloxColors.TextSecondary,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
+
+                        OutlinedTextField(
+                            value = expectedHashInput,
+                            onValueChange = { expectedHashInput = it },
+                            label = { Text("Expected ${selectedHashAlgo.label} (Optional)", color = VeloxColors.TextSecondary) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = veloxTextFieldColors(VeloxColors.ObsidianElevated),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("detail_expected_hash_input")
+                        )
+
                         if (task.computedSha256.isNotBlank()) {
-                            val expected = task.expectedChecksum.trim().lowercase()
+                            val expected = expectedHashInput.trim().lowercase()
                             val matched = expected.isNotEmpty() && expected == task.computedSha256.lowercase()
                             val mismatched = expected.isNotEmpty() && expected != task.computedSha256.lowercase()
                             Row(
@@ -357,6 +419,10 @@ fun TaskDetailSheet(
                                             else -> VeloxColors.ObsidianElevated
                                         }
                                     )
+                                    .clickable {
+                                        FormatUtils.copyToClipboard(context, selectedHashAlgo.label, task.computedSha256)
+                                        onCopySuccess("Hash copied to clipboard")
+                                    }
                                     .padding(10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -374,9 +440,9 @@ fun TaskDetailSheet(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = when {
-                                            matched -> "${stringResource(R.string.detail_hash_match)} ($digestAlgo)"
-                                            mismatched -> "${stringResource(R.string.detail_hash_mismatch)} ($digestAlgo)"
-                                            else -> digestAlgo
+                                            matched -> "${stringResource(R.string.detail_hash_match)} • Tap to copy"
+                                            mismatched -> "${stringResource(R.string.detail_hash_mismatch)} • Tap to copy"
+                                            else -> "Computed Digest • Tap to copy"
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = VeloxColors.TextPrimary
@@ -384,27 +450,84 @@ fun TaskDetailSheet(
                                     Text(task.computedSha256, style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextSecondary, maxLines = 2)
                                 }
                             }
-                        } else {
-                            OutlinedButton(
-                                onClick = onVerifySha256,
-                                enabled = !isHashing,
-                                shape = RoundedCornerShape(14.dp),
-                                border = BorderStroke(0.75.dp, VeloxColors.HairlineBorder),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("detail_verify_sha256_button")
-                            ) {
-                                if (isHashing) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.CyanPrimary)
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(stringResource(R.string.detail_verifying_hash), color = VeloxColors.CyanPrimary)
-                                } else {
-                                    Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Verify $digestAlgo", color = VeloxColors.TextPrimary)
+                        }
+
+                        OutlinedButton(
+                            onClick = { onVerifyHash(selectedHashAlgo, expectedHashInput.trim().ifBlank { null }) },
+                            enabled = !isHashing,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(0.75.dp, VeloxColors.CyanPrimary.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("detail_verify_sha256_button")
+                        ) {
+                            if (isHashing) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.CyanPrimary)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(stringResource(R.string.detail_verifying_hash), color = VeloxColors.CyanPrimary)
+                            } else {
+                                Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Compute & Verify ${selectedHashAlgo.label}", color = VeloxColors.TextPrimary, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Priority & Mirror Failover Controls (for non-completed tasks)
+            if (task.status != DownloadStatus.COMPLETED) {
+                val mirrorList = remember(task.mirrorUrlsJson) { task.mirrorUrlList() }
+                OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, cornerRadius = 20.dp) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Queue Priority & Mirror Failover", style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TaskPriority.entries.forEach { prio ->
+                                val selected = task.taskPriority == prio
+                                val accent = when (prio) {
+                                    TaskPriority.HIGH -> VeloxColors.AmberPaused
+                                    TaskPriority.NORMAL -> VeloxColors.CyanPrimary
+                                    TaskPriority.LOW -> VeloxColors.TextSecondary
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (selected) accent.copy(alpha = 0.18f) else VeloxColors.ObsidianElevated)
+                                        .border(0.75.dp, if (selected) accent else VeloxColors.HairlineBorder, RoundedCornerShape(12.dp))
+                                        .clickable { onSetPriority(prio) }
+                                        .testTag("detail_priority_${prio.name.lowercase()}")
+                                        .padding(vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = prio.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (selected) accent else VeloxColors.TextSecondary,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                    )
                                 }
                             }
+                        }
+                        OutlinedButton(
+                            onClick = { showMirrorsDialog = true },
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(0.75.dp, VeloxColors.CyanPrimary.copy(alpha = 0.42f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("detail_manage_mirrors_button")
+                        ) {
+                            Icon(Icons.Rounded.Hub, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (mirrorList.isEmpty()) "Add Backup Failover Mirrors"
+                                else "Manage Failover Mirrors (${mirrorList.size} configured)",
+                                color = VeloxColors.CyanPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                     }
                 }
@@ -588,18 +711,18 @@ fun TaskDetailSheet(
                 }
             }
 
-            // FFmpeg Media Studio for Completed Video & Audio (Extract Audio, Remux MP4, Mute, Lossless Clip Trimmer, Animated GIF)
+            // FFmpeg Media Studio for Completed Video & Audio (Extract Audio, Compress, Normalize, Remux MP4, Mute, Trimmer, GIF)
             val isCompletedMedia = task.status == DownloadStatus.COMPLETED &&
                 (task.category == DownloadCategory.VIDEO || task.category == DownloadCategory.AUDIO)
             val mediaDurationSec = localMediaDetails?.durationSeconds?.takeIf { it > 2.0 } ?: 0.0
-            if (isCompletedMedia && (task.category == DownloadCategory.VIDEO || mediaDurationSec > 2.0)) {
+            if (isCompletedMedia) {
                 OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, borderColor = VeloxColors.VioletAccent.copy(alpha = 0.35f), cornerRadius = 20.dp) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("FFmpeg Media Toolkit", style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
+                        Text("FFmpeg Media Studio", style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
 
                         if (task.category == DownloadCategory.VIDEO) {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf("m4a" to "M4A", "flac" to "FLAC", "opus" to "Opus", "wav" to "WAV").forEach { (fmt, label) ->
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                listOf("m4a" to "M4A", "mp3" to "MP3", "flac" to "FLAC", "opus" to "Opus", "wav" to "WAV").forEach { (fmt, label) ->
                                     val selected = selectedAudioFormat == fmt
                                     Row(
                                         modifier = Modifier
@@ -640,6 +763,45 @@ fun TaskDetailSheet(
                                     Text("Extract Audio (${selectedAudioFormat.uppercase()})", color = VeloxColors.VioletAccent, fontWeight = FontWeight.SemiBold)
                                 }
                             }
+
+                            // Video Compression Presets
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(VeloxColors.ObsidianElevated)
+                                    .border(0.75.dp, VeloxColors.HairlineBorder, RoundedCornerShape(16.dp))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Icon(Icons.Rounded.Compress, contentDescription = null, tint = VeloxColors.SkyGlow, modifier = Modifier.size(16.dp))
+                                    Text("Compress Video (H.264 + AAC)", style = MaterialTheme.typography.labelLarge, color = VeloxColors.TextPrimary)
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    VideoCompressPreset.entries.forEach { preset ->
+                                        OutlinedButton(
+                                            onClick = { onCompressVideo(preset) },
+                                            enabled = !isRemuxing,
+                                            shape = RoundedCornerShape(12.dp),
+                                            border = BorderStroke(0.75.dp, VeloxColors.SkyGlow.copy(alpha = 0.45f)),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(44.dp)
+                                                .testTag("detail_compress_${preset.name.lowercase()}")
+                                        ) {
+                                            Text(
+                                                text = preset.label.substringBefore(' '),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = VeloxColors.SkyGlow,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
                             if (isNonMp4Video) {
                                 OutlinedButton(
                                     onClick = onRemuxToMp4,
@@ -682,6 +844,22 @@ fun TaskDetailSheet(
                                     Text("Mute Video Losslessly (Strip Audio)", color = VeloxColors.TextPrimary, fontWeight = FontWeight.Medium)
                                 }
                             }
+                        }
+
+                        // Broadcast Audio Loudness Normalization (-14 LUFS EBU R128) for both Video & Audio
+                        OutlinedButton(
+                            onClick = onNormalizeAudio,
+                            enabled = !isRemuxing,
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, VeloxColors.EmeraldSuccess.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("detail_normalize_audio_button")
+                        ) {
+                            Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Normalize Loudness (EBU R128 -14 LUFS)", color = VeloxColors.EmeraldSuccess, fontWeight = FontWeight.SemiBold)
                         }
 
                         // Lossless Clip Trimmer & Animated GIF Studio (shown when duration > 2s)
@@ -901,12 +1079,7 @@ fun TaskDetailSheet(
                         singleLine = false,
                         maxLines = 4,
                         shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = VeloxColors.CyanPrimary,
-                            unfocusedBorderColor = VeloxColors.HairlineBorder,
-                            focusedTextColor = VeloxColors.TextPrimary,
-                            unfocusedTextColor = VeloxColors.TextPrimary
-                        ),
+                        colors = veloxTextFieldColors(VeloxColors.ObsidianCard),
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -929,6 +1102,54 @@ fun TaskDetailSheet(
         )
     }
 
+    if (showMirrorsDialog) {
+        var mirrorsDraft by remember(task.mirrorUrlsJson) {
+            mutableStateOf(task.mirrorUrlList().joinToString("\n"))
+        }
+        AlertDialog(
+            onDismissRequest = { showMirrorsDialog = false },
+            containerColor = VeloxColors.ObsidianElevated,
+            title = { Text("Failover Mirror URLs", color = VeloxColors.TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Add one HTTP/HTTPS backup mirror per line. DownloaderX races mirrors for lowest latency and fails over automatically on errors.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VeloxColors.TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = mirrorsDraft,
+                        onValueChange = { mirrorsDraft = it },
+                        placeholder = { Text("https://mirror2.example.com/file.iso", color = VeloxColors.TextTertiary) },
+                        minLines = 3,
+                        maxLines = 6,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = veloxTextFieldColors(VeloxColors.ObsidianCard),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("detail_mirrors_input")
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showMirrorsDialog = false
+                        onUpdateMirrors(mirrorsDraft)
+                    },
+                    modifier = Modifier.testTag("detail_mirrors_save_button")
+                ) {
+                    Text("Save Mirrors", color = VeloxColors.CyanPrimary, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMirrorsDialog = false }) {
+                    Text("Cancel", color = VeloxColors.TextSecondary)
+                }
+            }
+        )
+    }
+
     if (showRenameDialog) {
         var newName by remember { mutableStateOf(task.fileName) }
         AlertDialog(
@@ -941,12 +1162,7 @@ fun TaskDetailSheet(
                     onValueChange = { newName = it },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = VeloxColors.CyanPrimary,
-                        unfocusedBorderColor = VeloxColors.HairlineBorder,
-                        focusedTextColor = VeloxColors.TextPrimary,
-                        unfocusedTextColor = VeloxColors.TextPrimary
-                    ),
+                    colors = veloxTextFieldColors(VeloxColors.ObsidianCard),
                     modifier = Modifier.fillMaxWidth()
                 )
             },

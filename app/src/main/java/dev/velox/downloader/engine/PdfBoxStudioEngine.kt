@@ -93,7 +93,7 @@ class PdfBoxStudioEngine(
                 document.documentInformation = PDDocumentInformation().apply {
                     title = options.fileName.substringBeforeLast('.')
                     author = options.author.ifBlank { "DownloaderX" }
-                    creator = "DownloaderX v6 • Apache PDFBox Studio"
+                    creator = "DownloaderX v7 • Apache PDFBox Studio"
                     if (options.sourceUrl.isNotBlank()) {
                         subject = options.sourceUrl.take(400)
                     }
@@ -151,7 +151,7 @@ class PdfBoxStudioEngine(
         PDDocument().use { merged ->
             merged.documentInformation = PDDocumentInformation().apply {
                 this.title = title
-                creator = "DownloaderX v6 • Apache PDFBox Studio"
+                creator = "DownloaderX v7 • Apache PDFBox Studio"
                 creationDate = Calendar.getInstance()
             }
             val openSources = mutableListOf<PDDocument>()

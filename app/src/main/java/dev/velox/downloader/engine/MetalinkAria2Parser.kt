@@ -166,7 +166,8 @@ object MetalinkAria2Parser {
             ParsedLinkEntry(
                 url = primary,
                 explicitFileName = entry.fileName,
-                expectedChecksum = entry.checksum
+                expectedChecksum = entry.checksum,
+                mirrorUrls = entry.urls.drop(1)
             )
         }
     }

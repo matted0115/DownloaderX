@@ -43,7 +43,10 @@ data class VeloxSettings(
     val ephemeralBrowserMode: Boolean = true,
     val clipboardAutoDetect: Boolean = true,
     val defaultUserAgentPreset: UserAgentPreset = UserAgentPreset.CHROME_ANDROID_15,
-    val bookmarks: List<BrowserBookmark> = defaultBookmarks
+    val bookmarks: List<BrowserBookmark> = defaultBookmarks,
+    val autoSiteResolver: Boolean = true,
+    val mirrorRacingEnabled: Boolean = true,
+    val modelsSeeded: Boolean = false
 )
 
 class VeloxPreferences(private val context: Context) {
@@ -67,6 +70,9 @@ class VeloxPreferences(private val context: Context) {
         val CLIPBOARD_DETECT = booleanPreferencesKey("clipboard_auto_detect")
         val USER_AGENT_PRESET = stringPreferencesKey("default_user_agent_preset")
         val BOOKMARKS_JSON = stringPreferencesKey("browser_bookmarks_json")
+        val AUTO_SITE_RESOLVER = booleanPreferencesKey("auto_site_resolver")
+        val MIRROR_RACING = booleanPreferencesKey("mirror_racing_enabled")
+        val MODELS_SEEDED = booleanPreferencesKey("models_seeded_v7")
     }
 
     val settingsFlow: Flow<VeloxSettings> = context.veloxDataStore.data.map { prefs ->
@@ -94,7 +100,10 @@ class VeloxPreferences(private val context: Context) {
             ephemeralBrowserMode = prefs[Keys.EPHEMERAL_BROWSER] ?: true,
             clipboardAutoDetect = prefs[Keys.CLIPBOARD_DETECT] ?: true,
             defaultUserAgentPreset = uaPreset,
-            bookmarks = bookmarks
+            bookmarks = bookmarks,
+            autoSiteResolver = prefs[Keys.AUTO_SITE_RESOLVER] ?: true,
+            mirrorRacingEnabled = prefs[Keys.MIRROR_RACING] ?: true,
+            modelsSeeded = prefs[Keys.MODELS_SEEDED] ?: false
         )
     }
 
@@ -156,6 +165,18 @@ class VeloxPreferences(private val context: Context) {
 
     suspend fun setDefaultUserAgentPreset(preset: UserAgentPreset) {
         context.veloxDataStore.edit { it[Keys.USER_AGENT_PRESET] = preset.name }
+    }
+
+    suspend fun setAutoSiteResolver(enabled: Boolean) {
+        context.veloxDataStore.edit { it[Keys.AUTO_SITE_RESOLVER] = enabled }
+    }
+
+    suspend fun setMirrorRacingEnabled(enabled: Boolean) {
+        context.veloxDataStore.edit { it[Keys.MIRROR_RACING] = enabled }
+    }
+
+    suspend fun markModelsSeeded() {
+        context.veloxDataStore.edit { it[Keys.MODELS_SEEDED] = true }
     }
 
     suspend fun toggleBookmark(title: String, url: String) {

@@ -79,6 +79,28 @@ object FormatUtils {
         return String.format(Locale.US, "%.1f%%", pct)
     }
 
+    fun formatDuration(seconds: Double): String {
+        val total = seconds.toLong().coerceAtLeast(0L)
+        val hrs = total / 3600L
+        val mins = (total % 3600L) / 60L
+        val secs = total % 60L
+        return if (hrs > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+        } else {
+            String.format(Locale.US, "%02d:%02d", mins, secs)
+        }
+    }
+
+    fun formatBitrate(bps: Long): String {
+        if (bps <= 0L) return ""
+        val kbps = bps / 1000.0
+        return if (kbps >= 1000.0) {
+            String.format(Locale.US, "%.1f Mbps", kbps / 1000.0)
+        } else {
+            String.format(Locale.US, "%.0f kbps", kbps)
+        }
+    }
+
     fun hostFromUrl(url: String): String {
         return url.substringAfter("://", url)
             .substringBefore('/')

@@ -22,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -38,6 +39,8 @@ import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -45,7 +48,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -71,11 +73,16 @@ import dev.velox.downloader.R
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.ParsedLinkEntry
 import dev.velox.downloader.data.model.ProbeResult
+import dev.velox.downloader.data.model.TaskPriority
 import dev.velox.downloader.data.model.UserAgentPreset
 import dev.velox.downloader.engine.MetalinkAria2Parser
+import dev.velox.downloader.engine.ResolvedAssetItem
+import dev.velox.downloader.engine.SiteResolverEngine
 import dev.velox.downloader.engine.UrlParser
 import dev.velox.downloader.ui.ProbeUiState
+import dev.velox.downloader.ui.SiteResolveUiState
 import dev.velox.downloader.ui.components.FormatUtils
+import dev.velox.downloader.ui.components.veloxTextFieldColors
 import dev.velox.downloader.ui.theme.VeloxColors
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
@@ -88,11 +95,15 @@ fun AddDownloadSheet(
     defaultUserAgent: UserAgentPreset,
     availableStorageBytes: Long,
     probeState: ProbeUiState,
+    siteResolveState: SiteResolveUiState,
     batchProbeResults: Map<String, ProbeResult>,
     isBatchProbing: Boolean,
     onProbeUrl: (url: String, userAgent: String, referer: String, cookieHeader: String) -> Unit,
     onProbeBatch: (urls: List<String>, userAgent: String, referer: String, cookieHeader: String) -> Unit,
     onResetProbe: () -> Unit,
+    onResolveSmartSource: (url: String, userAgent: String) -> Unit,
+    onClearSiteResolve: () -> Unit,
+    onEnqueueResolvedAssets: (assets: List<ResolvedAssetItem>, segments: Int, priority: TaskPriority) -> Unit,
     onImportFile: () -> Unit,
     onSaveArticleAsPdf: (url: String, userAgent: String, referer: String, cookieHeader: String) -> Unit,
     onScanGalleryAndDocs: (url: String, userAgent: String, referer: String, cookieHeader: String) -> Unit,
@@ -105,7 +116,9 @@ fun AddDownloadSheet(
         userAgent: String,
         referer: String,
         cookieHeader: String,
-        expectedChecksum: String
+        expectedChecksum: String,
+        priority: TaskPriority,
+        mirrorUrls: List<String>
     ) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -115,10 +128,12 @@ fun AddDownloadSheet(
     var urlText by remember(initialUrl) { mutableStateOf(initialUrl.orEmpty()) }
     var fileNameText by remember { mutableStateOf("") }
     var segments by remember { mutableIntStateOf(defaultSegments.coerceIn(1, 32)) }
+    var selectedPriority by remember { mutableStateOf(TaskPriority.NORMAL) }
     var selectedUa by remember { mutableStateOf(defaultUserAgent) }
     var refererText by remember { mutableStateOf("") }
     var cookieText by remember { mutableStateOf("") }
     var checksumText by remember { mutableStateOf("") }
+    var mirrorsText by remember { mutableStateOf("") }
     var showAdvanced by remember { mutableStateOf(false) }
 
     val parsedAria2 by remember(urlText) {
@@ -200,9 +215,23 @@ fun AddDownloadSheet(
         }
     }
 
+    fun effectiveUserAgent(): String {
+        return parsedAria2?.userAgent?.takeIf { it.isNotBlank() }
+            ?: parsedCurl?.userAgent?.takeIf { it.isNotBlank() }
+            ?: selectedUa.value
+    }
+
+    val normalizedNote = remember(singleTargetUrl) {
+        singleTargetUrl?.let { SiteResolverEngine.normalizeDirectUrl(it).second }?.takeIf { it.isNotBlank() }
+    }
+    val canDeepResolve = remember(singleTargetUrl) {
+        !singleTargetUrl.isNullOrBlank() && SiteResolverEngine.canResolveSmartSource(singleTargetUrl)
+    }
+
     ModalBottomSheet(
         onDismissRequest = {
             onResetProbe()
+            onClearSiteResolve()
             onDismiss()
         },
         sheetState = sheetState,
@@ -276,21 +305,14 @@ fun AddDownloadSheet(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            val fieldColors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = VeloxColors.CyanPrimary,
-                unfocusedBorderColor = VeloxColors.HairlineBorder,
-                focusedContainerColor = VeloxColors.ObsidianCard,
-                unfocusedContainerColor = VeloxColors.ObsidianCard,
-                focusedTextColor = VeloxColors.TextPrimary,
-                unfocusedTextColor = VeloxColors.TextPrimary,
-                cursorColor = VeloxColors.CyanPrimary
-            )
+            val fieldColors = veloxTextFieldColors()
 
             OutlinedTextField(
                 value = urlText,
                 onValueChange = {
                     urlText = it
                     if (probeState !is ProbeUiState.Idle) onResetProbe()
+                    if (siteResolveState !is SiteResolveUiState.Idle) onClearSiteResolve()
                 },
                 label = { Text(stringResource(R.string.add_url_label), color = VeloxColors.TextSecondary) },
                 placeholder = { Text(stringResource(R.string.add_url_placeholder), color = VeloxColors.TextTertiary) },
@@ -302,6 +324,30 @@ fun AddDownloadSheet(
                     .fillMaxWidth()
                     .testTag("add_url_input")
             )
+
+            if (normalizedNote != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(VeloxColors.EmeraldContainer)
+                        .border(0.75.dp, VeloxColors.EmeraldSuccess.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = normalizedNote,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VeloxColors.EmeraldSuccess,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -345,7 +391,7 @@ fun AddDownloadSheet(
 
                 OutlinedButton(
                     onClick = {
-                        val effUa = parsedCurl?.userAgent?.takeIf { it.isNotBlank() } ?: selectedUa.value
+                        val effUa = effectiveUserAgent()
                         if (parsedEntries.size > 1) {
                             onProbeBatch(parsedEntries.map { it.url }, effUa, refererText, cookieText)
                         } else {
@@ -373,6 +419,174 @@ fun AddDownloadSheet(
                         Text("Size", color = VeloxColors.CyanPrimary)
                     }
                 }
+            }
+
+            if (canDeepResolve && siteResolveState is SiteResolveUiState.Idle) {
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = {
+                        onResolveSmartSource(singleTargetUrl.orEmpty(), effectiveUserAgent())
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, VeloxColors.EmeraldSuccess.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("add_resolve_smart_source_button")
+                ) {
+                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, tint = VeloxColors.EmeraldSuccess, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Resolve Release Assets / Feed / Playlist", color = VeloxColors.EmeraldSuccess, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            when (val rState = siteResolveState) {
+                is SiteResolveUiState.Resolving -> {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(VeloxColors.ObsidianCard)
+                            .border(0.75.dp, VeloxColors.EmeraldSuccess.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.EmeraldSuccess)
+                        Text(rState.label.ifBlank { "Resolving release assets & media links…" }, style = MaterialTheme.typography.bodySmall, color = VeloxColors.TextSecondary)
+                    }
+                }
+                is SiteResolveUiState.Ready -> {
+                    val result = rState.result
+                    var selectedUrls by remember(result) {
+                        mutableStateOf(result.assets.map { it.url }.toSet())
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(VeloxColors.ObsidianCard)
+                            .border(1.dp, VeloxColors.EmeraldSuccess.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = result.collectionTitle.ifBlank { result.sourceLabel },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = VeloxColors.EmeraldSuccess,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${result.sourceLabel} • ${selectedUrls.size}/${result.assets.size} selected",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VeloxColors.TextSecondary
+                                )
+                            }
+                            Text(
+                                text = if (selectedUrls.size == result.assets.size) "None" else "All",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.CyanPrimary,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        selectedUrls = if (selectedUrls.size == result.assets.size) emptySet()
+                                        else result.assets.map { it.url }.toSet()
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        result.assets.take(8).forEach { asset ->
+                            val checked = asset.url in selectedUrls
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (checked) VeloxColors.ObsidianElevated else VeloxColors.PitchBlack)
+                                    .clickable {
+                                        selectedUrls = if (checked) selectedUrls - asset.url else selectedUrls + asset.url
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = {
+                                        selectedUrls = if (it) selectedUrls + asset.url else selectedUrls - asset.url
+                                    },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = VeloxColors.EmeraldSuccess,
+                                        uncheckedColor = VeloxColors.TextTertiary,
+                                        checkmarkColor = VeloxColors.PitchBlack
+                                    ),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = asset.fileName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = VeloxColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.MiddleEllipsis
+                                    )
+                                    val subTitle = asset.title.takeIf { it.isNotBlank() && it != asset.fileName }
+                                    if (subTitle != null || asset.sizeBytes > 0L) {
+                                        Text(
+                                            text = listOfNotNull(
+                                                asset.sizeBytes.takeIf { it > 0L }?.let { FormatUtils.formatBytes(it) },
+                                                subTitle
+                                            ).joinToString(" • "),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = VeloxColors.TextTertiary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (result.assets.size > 8) {
+                            Text(
+                                text = "+${result.assets.size - 8} more items included in selection",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.TextTertiary
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                val chosen = result.assets.filter { it.url in selectedUrls }
+                                onEnqueueResolvedAssets(chosen, segments, selectedPriority)
+                            },
+                            enabled = selectedUrls.isNotEmpty(),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VeloxColors.EmeraldSuccess,
+                                contentColor = VeloxColors.PitchBlack
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("add_enqueue_resolved_assets_button")
+                        ) {
+                            Text("Queue ${selectedUrls.size} Resolved File${if (selectedUrls.size == 1) "" else "s"}", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+                is SiteResolveUiState.Error -> {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(rState.message, style = MaterialTheme.typography.bodySmall, color = VeloxColors.AmberPaused)
+                }
+                else -> Unit
             }
 
             // Batch links preview with pre-download per-file & total size readout
@@ -594,8 +808,8 @@ fun AddDownloadSheet(
                                         } else {
                                             "${res.suggestedFileName.substringBeforeLast('.')}.html"
                                         }
-                                        val effUa = parsedCurl?.userAgent?.takeIf { it.isNotBlank() } ?: selectedUa.value
-                                        onSubmit(res.finalUrl, htmlName, 1, effUa, refererText, cookieText, "")
+                                        val mirrorList = mirrorsText.lineSequence().map { it.trim() }.filter { it.startsWith("http", true) }.toList()
+                                        onSubmit(res.finalUrl, htmlName, 1, effectiveUserAgent(), refererText, cookieText, "", selectedPriority, mirrorList)
                                     },
                                     shape = RoundedCornerShape(14.dp),
                                     border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
@@ -795,8 +1009,7 @@ fun AddDownloadSheet(
                             if (isStreamOrMedia) {
                                 Button(
                                     onClick = {
-                                        val effUa = parsedCurl?.userAgent?.takeIf { it.isNotBlank() } ?: selectedUa.value
-                                        onInspectStream(res.finalUrl, effUa, refererText, cookieText)
+                                        onInspectStream(res.finalUrl, effectiveUserAgent(), refererText, cookieText)
                                     },
                                     shape = RoundedCornerShape(14.dp),
                                     colors = ButtonDefaults.buttonColors(
@@ -903,6 +1116,43 @@ fun AddDownloadSheet(
 
             AnimatedVisibility(visible = showAdvanced) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Queue Priority", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TaskPriority.entries.forEach { prio ->
+                            val isSelected = prio == selectedPriority
+                            val activeColor = when (prio) {
+                                TaskPriority.HIGH -> VeloxColors.AmberPaused
+                                TaskPriority.NORMAL -> VeloxColors.CyanPrimary
+                                TaskPriority.LOW -> VeloxColors.TextSecondary
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (isSelected) activeColor.copy(alpha = 0.16f) else VeloxColors.ObsidianCard)
+                                    .border(
+                                        1.dp,
+                                        if (isSelected) activeColor else VeloxColors.HairlineBorder,
+                                        RoundedCornerShape(14.dp)
+                                    )
+                                    .clickable { selectedPriority = prio }
+                                    .testTag("add_priority_${prio.name.lowercase()}")
+                                    .padding(vertical = 9.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = prio.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (isSelected) activeColor else VeloxColors.TextSecondary,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+
                     Text(stringResource(R.string.add_user_agent_label), style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -953,6 +1203,19 @@ fun AddDownloadSheet(
                             colors = fieldColors,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        OutlinedTextField(
+                            value = mirrorsText,
+                            onValueChange = { mirrorsText = it },
+                            label = { Text("Backup Mirror URLs (Optional, 1 per line)", color = VeloxColors.TextSecondary) },
+                            placeholder = { Text("https://mirror2.example.com/file.iso", color = VeloxColors.TextTertiary) },
+                            minLines = 2,
+                            maxLines = 4,
+                            shape = RoundedCornerShape(16.dp),
+                            colors = fieldColors,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("add_mirrors_input")
+                        )
                     }
                 }
             }
@@ -979,8 +1242,7 @@ fun AddDownloadSheet(
                     }
                     OutlinedButton(
                         onClick = {
-                            val effUa = parsedCurl?.userAgent?.takeIf { it.isNotBlank() } ?: selectedUa.value
-                            onSaveArticleAsPdf(parsedEntries.first().url, effUa, refererText, cookieText)
+                            onSaveArticleAsPdf(parsedEntries.first().url, effectiveUserAgent(), refererText, cookieText)
                         },
                         shape = RoundedCornerShape(16.dp),
                         border = BorderStroke(1.dp, VeloxColors.VioletAccent.copy(alpha = 0.45f)),
@@ -999,8 +1261,22 @@ fun AddDownloadSheet(
 
             Button(
                 onClick = {
-                    val effUa = parsedCurl?.userAgent?.takeIf { it.isNotBlank() } ?: selectedUa.value
-                    onSubmit(urlText, fileNameText, segments, effUa, refererText, cookieText, checksumText)
+                    val mirrorList = mirrorsText.lineSequence()
+                        .map { it.trim() }
+                        .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+                        .distinct()
+                        .toList()
+                    onSubmit(
+                        urlText,
+                        fileNameText,
+                        segments,
+                        effectiveUserAgent(),
+                        refererText,
+                        cookieText,
+                        checksumText,
+                        selectedPriority,
+                        mirrorList
+                    )
                 },
                 enabled = parsedEntries.isNotEmpty(),
                 shape = RoundedCornerShape(20.dp),

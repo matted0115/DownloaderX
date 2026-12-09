@@ -115,10 +115,13 @@ import dev.velox.downloader.engine.UrlParser
 import dev.velox.downloader.ui.VeloxUiState
 import dev.velox.downloader.ui.components.CategoryIconBadge
 import dev.velox.downloader.ui.components.FormatUtils
+import dev.velox.downloader.ui.components.MirrorCountBadge
 import dev.velox.downloader.ui.components.OneUiSurfaceCard
+import dev.velox.downloader.ui.components.PriorityBadge
 import dev.velox.downloader.ui.components.SegmentProgressStrip
 import dev.velox.downloader.ui.components.SpeedSparklineChart
 import dev.velox.downloader.ui.components.StatusPill
+import dev.velox.downloader.ui.components.veloxTextFieldColors
 import dev.velox.downloader.ui.theme.VeloxColors
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -153,6 +156,7 @@ fun DownloadsScreen(
     onBatchPause: (Set<Long>) -> Unit,
     onBatchResume: (Set<Long>) -> Unit,
     onBatchDelete: (Set<Long>, Boolean) -> Unit,
+    onMergePdfs: (Set<Long>) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -202,10 +206,23 @@ fun DownloadsScreen(
         Column(modifier = Modifier.fillMaxSize()) {
             // Header or Multi-Select Action Bar
             if (inSelectionMode) {
+                val selectedPdfCount = remember(selectedIds, uiState.allTasks) {
+                    uiState.allTasks.count { item ->
+                        item.task.id in selectedIds &&
+                            item.task.status == DownloadStatus.COMPLETED &&
+                            (item.task.fileName.endsWith(".pdf", ignoreCase = true) ||
+                                item.task.mimeType.contains("pdf", ignoreCase = true))
+                    }
+                }
                 MultiSelectHeader(
                     selectedCount = selectedIds.size,
+                    canMergePdfs = selectedPdfCount >= 2,
                     onClear = { selectedIds = emptySet() },
                     onSelectAll = { selectedIds = uiState.filteredTasks.map { it.task.id }.toSet() },
+                    onMergePdfs = {
+                        onMergePdfs(selectedIds)
+                        selectedIds = emptySet()
+                    },
                     onPauseSelected = {
                         onBatchPause(selectedIds)
                         selectedIds = emptySet()
@@ -797,19 +814,38 @@ private fun DownloadsHeader(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Downloader",
-                            style = if (isWideScreen) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineLarge,
-                            color = VeloxColors.TextPrimary,
-                            maxLines = 1
-                        )
-                        Text(
-                            text = "X",
-                            style = if (isWideScreen) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineLarge,
-                            color = VeloxColors.CyanPrimary,
-                            maxLines = 1
-                        )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "Downloader",
+                                style = if (isWideScreen) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineLarge,
+                                color = VeloxColors.TextPrimary,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = "X",
+                                style = if (isWideScreen) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineLarge,
+                                color = VeloxColors.CyanPrimary,
+                                maxLines = 1
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(VeloxColors.ObsidianElevated)
+                                .border(0.75.dp, VeloxColors.LuminousBorder, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "7.0",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.SkyGlow,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                     if (!isWideScreen) {
                         Spacer(modifier = Modifier.height(3.dp))
@@ -998,15 +1034,7 @@ private fun DownloadsHeader(
                 },
                 singleLine = true,
                 shape = RoundedCornerShape(18.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = VeloxColors.CyanPrimary,
-                    unfocusedBorderColor = VeloxColors.HairlineBorder,
-                    focusedContainerColor = VeloxColors.ObsidianCard,
-                    unfocusedContainerColor = VeloxColors.ObsidianCard,
-                    focusedTextColor = VeloxColors.TextPrimary,
-                    unfocusedTextColor = VeloxColors.TextPrimary,
-                    cursorColor = VeloxColors.CyanPrimary
-                ),
+                colors = veloxTextFieldColors(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 8.dp)
@@ -1019,8 +1047,10 @@ private fun DownloadsHeader(
 @Composable
 private fun MultiSelectHeader(
     selectedCount: Int,
+    canMergePdfs: Boolean,
     onClear: () -> Unit,
     onSelectAll: () -> Unit,
+    onMergePdfs: () -> Unit,
     onPauseSelected: () -> Unit,
     onResumeSelected: () -> Unit,
     onExportSelected: () -> Unit,
@@ -1045,6 +1075,14 @@ private fun MultiSelectHeader(
             color = VeloxColors.CyanPrimary,
             modifier = Modifier.weight(1f)
         )
+        if (canMergePdfs) {
+            IconButton(
+                onClick = onMergePdfs,
+                modifier = Modifier.testTag("multi_select_merge_pdf_button")
+            ) {
+                Icon(Icons.Rounded.PictureAsPdf, contentDescription = "Merge selected PDFs", tint = VeloxColors.VioletAccent)
+            }
+        }
         IconButton(onClick = onSelectAll) {
             Icon(Icons.Rounded.SelectAll, contentDescription = "Select all", tint = VeloxColors.TextPrimary)
         }
@@ -1201,6 +1239,9 @@ private fun TransferCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         StatusPill(status = task.status)
+                        PriorityBadge(priority = task.taskPriority)
+                        val mirrorCount = remember(task.mirrorUrlsJson) { task.mirrorUrlList().size }
+                        MirrorCountBadge(count = mirrorCount)
                         val engineBadge = remember(task.isDashStream, task.isHlsStream, isLiveProtocol, task.fileName) {
                             when {
                                 isLiveProtocol -> "LIVE"
@@ -1453,16 +1494,16 @@ private fun EmptyTransfersState(
 
             if (!hasAnyTasks) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    listOf("32x TCP", "HLS / DASH", "FFmpeg", "ARM64").forEach { spec ->
+                    listOf("32x TCP", "Mirror Race", "FFmpeg", "PDFBox", "ARM64").forEach { spec ->
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(percent = 50))
                                 .background(VeloxColors.ObsidianCard)
-                                .border(0.75.dp, VeloxColors.HairlineBorder, RoundedCornerShape(percent = 50))
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .border(0.75.dp, VeloxColors.LuminousBorder, RoundedCornerShape(percent = 50))
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
                         ) {
                             Text(
                                 text = spec,

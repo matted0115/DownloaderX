@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       version_name:
-        description: "Release version name (e.g. 6.0.1). Leave empty to auto-generate."
+        description: "Release version name (e.g. 7.0.1). Leave empty to auto-generate."
         required: false
         default: ""
 
@@ -63,12 +63,12 @@ jobs:
           if [ -n "$CUSTOM_KEYSTORE_B64" ]; then
             echo "$CUSTOM_KEYSTORE_B64" | tr -d '\r\n' | base64 --decode > debug.keystore
             echo "Restored persistent signing keystore from GitHub Secrets."
-          elif [ -f "debug.keystore.base64" ]; then
-            tr -d '\r\n' < debug.keystore.base64 | base64 --decode > debug.keystore
-            echo "Restored persistent keystore from debug.keystore.base64."
           elif [ -f "signing/downloaderx.keystore.b64" ]; then
             tr -d '\r\n' < signing/downloaderx.keystore.b64 | base64 --decode > debug.keystore
             echo "Restored persistent DownloaderX repository keystore for seamless in-place updates."
+          elif [ -f "debug.keystore.base64" ]; then
+            tr -d '\r\n' < debug.keystore.base64 | base64 --decode > debug.keystore
+            echo "Restored persistent keystore from debug.keystore.base64."
           elif [ -f "debug.keystore" ]; then
             echo "Using existing debug.keystore."
           else
@@ -91,15 +91,15 @@ jobs:
         env:
           INPUT_VERSION_NAME: ${{ github.event.inputs.version_name }}
         run: |
-          # Base 2000 + github.run_number guarantees every build has a strictly higher versionCode
-          # than any previous 5.x or local 6.0 build so Android updates in-place without uninstalling.
-          VERSION_CODE=$((2000 + GITHUB_RUN_NUMBER))
+          # Base 7000 + github.run_number guarantees every build has a strictly higher versionCode
+          # than any previous 5.x/6.x/local build so Android updates in-place without uninstalling.
+          VERSION_CODE=$((7000 + GITHUB_RUN_NUMBER))
           if [ -n "$INPUT_VERSION_NAME" ]; then
             VERSION_NAME="$INPUT_VERSION_NAME"
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION_NAME="${GITHUB_REF#refs/tags/v}"
           else
-            VERSION_NAME="6.0.${GITHUB_RUN_NUMBER}"
+            VERSION_NAME="7.0.${GITHUB_RUN_NUMBER}"
           fi
           echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
@@ -112,7 +112,7 @@ jobs:
             -PveloxVersionName=${{ steps.version.outputs.name }} \
             --no-daemon
 
-      - name: Verify APK signature & prepare DownloaderX APK output
+      - name: Verify APK signature, arm64-v8a exclusivity & prepare DownloaderX APK output
         id: apk
         shell: bash
         run: |
@@ -121,6 +121,11 @@ jobs:
           if [ -x "$APKSIGNER" ]; then
             "$APKSIGNER" verify --print-certs "$SRC_APK"
           fi
+          if unzip -l "$SRC_APK" | grep -E "lib/(armeabi-v7a|x86|x86_64)/" >/dev/null; then
+            echo "::error::Non-arm64-v8a native libraries detected in APK!"
+            exit 1
+          fi
+          echo "Verified exclusive arm64-v8a native packaging."
           OUT_NAME="DownloaderX.apk"
           cp "$SRC_APK" "$OUT_NAME"
           echo "path=${OUT_NAME}" >> "$GITHUB_OUTPUT"

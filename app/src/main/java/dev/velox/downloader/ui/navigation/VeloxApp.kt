@@ -4,8 +4,9 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -82,6 +83,7 @@ fun VeloxApp(
     val navController = rememberNavController()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val probeState by viewModel.probeState.collectAsStateWithLifecycle()
+    val siteResolveState by viewModel.siteResolveState.collectAsStateWithLifecycle()
     val batchProbeResults by viewModel.batchProbeResults.collectAsStateWithLifecycle()
     val isBatchProbing by viewModel.isBatchProbing.collectAsStateWithLifecycle()
     val articleState by viewModel.articleState.collectAsStateWithLifecycle()
@@ -290,8 +292,8 @@ fun VeloxApp(
                     NavHost(
                         navController = navController,
                         startDestination = DownloadsRoute,
-                        enterTransition = { EnterTransition.None },
-                        exitTransition = { ExitTransition.None }
+                        enterTransition = { fadeIn(animationSpec = tween(150)) },
+                        exitTransition = { fadeOut(animationSpec = tween(110)) }
                     ) {
                         composable<DownloadsRoute> {
                             DownloadsScreen(
@@ -324,7 +326,8 @@ fun VeloxApp(
                                 onClearCompleted = viewModel::clearCompleted,
                                 onBatchPause = viewModel::pauseTasks,
                                 onBatchResume = viewModel::resumeTasks,
-                                onBatchDelete = viewModel::deleteTasks
+                                onBatchDelete = viewModel::deleteTasks,
+                                onMergePdfs = viewModel::mergeSelectedPdfs
                             )
                         }
 
@@ -395,6 +398,8 @@ fun VeloxApp(
                                 onSetMaxConcurrent = viewModel::setMaxConcurrentTasks,
                                 onSetSpeedLimitKbps = viewModel::setGlobalSpeedLimitKbps,
                                 onSetWorkStealing = viewModel::setWorkStealingEnabled,
+                                onSetAutoSiteResolver = viewModel::setAutoSiteResolver,
+                                onSetMirrorRacing = viewModel::setMirrorRacingEnabled,
                                 onSetBufferSizeKb = viewModel::setBufferSizeKb,
                                 onSetWifiOnly = viewModel::setWifiOnly,
                                 onSetPauseOnLowBattery = viewModel::setPauseOnLowBattery,
@@ -459,11 +464,19 @@ fun VeloxApp(
             defaultUserAgent = uiState.settings.defaultUserAgentPreset,
             availableStorageBytes = uiState.availableStorageBytes,
             probeState = probeState,
+            siteResolveState = siteResolveState,
             batchProbeResults = batchProbeResults,
             isBatchProbing = isBatchProbing,
             onProbeUrl = viewModel::probeUrl,
             onProbeBatch = viewModel::probeBatchUrls,
             onResetProbe = viewModel::resetProbe,
+            onResolveSmartSource = viewModel::resolveSmartSource,
+            onClearSiteResolve = viewModel::clearSiteResolveState,
+            onEnqueueResolvedAssets = { assets, segments, priority ->
+                viewModel.enqueueResolvedAssets(assets, segments, priority)
+                showAddSheet = false
+                addSheetInitialUrl = null
+            },
             onImportFile = {
                 showAddSheet = false
                 importFileLauncher.launch(importMimeTypes)
@@ -472,18 +485,21 @@ fun VeloxApp(
                 showAddSheet = false
                 addSheetInitialUrl = null
                 viewModel.resetProbe()
+                viewModel.clearSiteResolveState()
                 viewModel.extractArticleFromUrl(url, ua, referer, cookie)
             },
             onScanGalleryAndDocs = { url, ua, referer, cookie ->
                 showAddSheet = false
                 addSheetInitialUrl = null
                 viewModel.resetProbe()
+                viewModel.clearSiteResolveState()
                 viewModel.scanUrlForGalleryAndDocs(url, ua, referer, cookie)
             },
             onInspectStream = { url, ua, referer, cookie ->
                 showAddSheet = false
                 addSheetInitialUrl = null
                 viewModel.resetProbe()
+                viewModel.clearSiteResolveState()
                 viewModel.inspectStream(url, ua, referer, cookie)
             },
             onOpenInBrowser = { targetUrl ->
@@ -491,7 +507,7 @@ fun VeloxApp(
                 addSheetInitialUrl = null
                 viewModel.requestOpenInBrowser(targetUrl)
             },
-            onSubmit = { rawInput, fileName, segments, userAgent, referer, cookieHeader, checksum ->
+            onSubmit = { rawInput, fileName, segments, userAgent, referer, cookieHeader, checksum, priority, mirrorUrls ->
                 val count = viewModel.enqueueFromInput(
                     rawUrlInput = rawInput,
                     explicitFileName = fileName,
@@ -499,7 +515,9 @@ fun VeloxApp(
                     userAgent = userAgent,
                     referer = referer,
                     cookieHeader = cookieHeader,
-                    expectedChecksum = checksum
+                    expectedChecksum = checksum,
+                    priority = priority,
+                    extraMirrorUrls = mirrorUrls
                 )
                 if (count > 0) {
                     showAddSheet = false
@@ -621,9 +639,13 @@ fun VeloxApp(
             onResume = { viewModel.resumeTask(detailItem.task.id) },
             onRetry = { viewModel.retryTask(detailItem.task.id) },
             onPrioritize = { viewModel.prioritizeTask(detailItem.task.id) },
+            onSetPriority = { priority -> viewModel.setTaskPriority(detailItem.task.id, priority) },
+            onUpdateMirrors = { raw -> viewModel.updateTaskMirrors(detailItem.task.id, raw) },
             onExtractAudio = { fmt -> viewModel.extractAudioFromTask(detailItem.task.id, fmt) },
             onRemuxToMp4 = { viewModel.remuxTaskToMp4(detailItem.task.id) },
             onMuteVideo = { viewModel.muteVideoTask(detailItem.task.id) },
+            onCompressVideo = { preset -> viewModel.compressVideoTask(detailItem.task.id, preset) },
+            onNormalizeAudio = { viewModel.normalizeAudioTask(detailItem.task.id) },
             onTrimMedia = { start, end -> viewModel.trimMediaTask(detailItem.task.id, start, end) },
             onExportGif = { start, dur -> viewModel.exportGifFromTask(detailItem.task.id, start, dur) },
             onCaptureVideoFrame = { ts -> viewModel.captureVideoFrame(detailItem.task.id, ts) },
@@ -631,7 +653,7 @@ fun VeloxApp(
             onExtractArchive = { viewModel.extractArchiveTask(detailItem.task.id) },
             onUpdateUrl = { newUrl -> viewModel.updateTaskUrl(detailItem.task.id, newUrl) },
             onRename = { newName -> viewModel.renameTask(detailItem.task.id, newName) },
-            onVerifySha256 = { viewModel.verifySha256(detailItem.task.id) },
+            onVerifyHash = { algo, expected -> viewModel.verifyFileHash(detailItem.task.id, algo, expected) },
             onInspectLocalMedia = viewModel::inspectLocalMedia,
             onCopySuccess = viewModel::showBanner,
             onDelete = { deleteFile ->

@@ -33,6 +33,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 /**
@@ -42,12 +43,13 @@ import kotlin.math.abs
  * - Uses WIFI_MODE_FULL_HIGH_PERF ONLY when screen is off AND device is on Wi-Fi (never burns
  *   extra radio power with LOW_LATENCY or while screen is on / on cellular)
  * - Coalesces notification updates (~1.4s minimum cadence + skips redundant unchanged updates)
- * - Handles Android 15 6-hour dataSync onTimeout() gracefully without crashing
+ * - Handles Android 15 6-hour dataSync onTimeout() immediately and safely without crashing
  */
 class VeloxDownloadService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var telemetryJob: Job? = null
+    private var idleStopJob: Job? = null
     private var lastNotifyMs: Long = 0L
     private var lastNotifiedPercent: Int = Int.MIN_VALUE
     private var lastNotifiedSpeed: Long = -1L
@@ -90,6 +92,8 @@ class VeloxDownloadService : Service() {
         val app = application as VeloxApplication
         startGeneration++
         val myGen = startGeneration
+        idleStopJob?.cancel()
+        idleStopJob = null
 
         if (!inForeground) {
             val initialNotification = buildProgressNotification(
@@ -114,7 +118,7 @@ class VeloxDownloadService : Service() {
             return START_NOT_STICKY
         }
 
-        running = true
+        running.set(true)
 
         if (app.downloadEngine.hasActiveTasks()) {
             syncTransferLocks()
@@ -127,11 +131,16 @@ class VeloxDownloadService : Service() {
                     if (state.activeTaskCount == 0) {
                         if (app.downloadEngine.hasActiveTasks()) return@collectLatest
                         val idleGen = startGeneration
-                        delay(450L)
-                        if (!app.downloadEngine.hasActiveTasks() && startGeneration == idleGen) {
-                            stopSelfSafely(idleGen)
+                        idleStopJob?.cancel()
+                        idleStopJob = launch {
+                            delay(450L)
+                            if (!app.downloadEngine.hasActiveTasks() && startGeneration == idleGen) {
+                                stopSelfSafely(idleGen)
+                            }
                         }
                     } else {
+                        idleStopJob?.cancel()
+                        idleStopJob = null
                         syncTransferLocks()
 
                         val now = System.currentTimeMillis()
@@ -190,16 +199,19 @@ class VeloxDownloadService : Service() {
     }
 
     /**
-     * Mandatory on Android 15+ (API 35+): dataSync foreground services must stop gracefully
-     * if the 6-hour OS execution window is reached.
+     * Mandatory on Android 15+ (API 35+): dataSync foreground services must stop immediately
+     * when the OS 6-hour execution window expires to avoid RemoteServiceException.
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
-        val app = application as VeloxApplication
+        val app = application as? VeloxApplication
+        running.set(false)
+        inForeground = false
+        idleStopJob?.cancel()
         releaseTransferLocks()
-        serviceScope.launch {
-            app.downloadEngine.pauseAll("Paused by Android background limit")
-            stopSelfSafely()
-        }
+        // Trigger non-blocking pause on app's own scope, then stop foreground & service immediately
+        app?.downloadEngine?.pauseAllAsync("Paused by Android 15 background limit")
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf(startId)
     }
 
     @SuppressLint("WakelockTimeout")
@@ -267,16 +279,18 @@ class VeloxDownloadService : Service() {
 
     private fun stopSelfSafely(expectedGen: Long = startGeneration) {
         if (expectedGen != startGeneration) return
-        running = false
+        running.set(false)
         inForeground = false
+        idleStopJob?.cancel()
         releaseTransferLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
-        running = false
+        running.set(false)
         inForeground = false
+        idleStopJob?.cancel()
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenStateReceiver) }
             screenReceiverRegistered = false
@@ -336,8 +350,7 @@ class VeloxDownloadService : Service() {
         private const val WAKELOCK_SAFETY_TIMEOUT_MS = 15L * 60L * 1000L
         private const val WAKELOCK_RENEW_MS = 10L * 60L * 1000L
 
-        @Volatile
-        private var running = false
+        private val running = AtomicBoolean(false)
 
         private fun ensureChannels(context: Context) {
             val manager = context.getSystemService(NotificationManager::class.java)
@@ -361,18 +374,16 @@ class VeloxDownloadService : Service() {
         }
 
         fun start(context: Context) {
-            if (running) return
-            running = true
+            if (!running.compareAndSet(false, true)) return
             runCatching {
                 context.startForegroundService(Intent(context, VeloxDownloadService::class.java))
             }.onFailure {
-                running = false
+                running.set(false)
             }
         }
 
         fun stop(context: Context) {
-            if (!running) return
-            running = false
+            if (!running.compareAndSet(true, false)) return
             runCatching {
                 context.stopService(Intent(context, VeloxDownloadService::class.java))
             }

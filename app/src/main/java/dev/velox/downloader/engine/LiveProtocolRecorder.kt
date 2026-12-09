@@ -4,6 +4,7 @@ import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegSession
 import com.arthenica.ffmpegkit.ReturnCode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -116,7 +117,7 @@ class LiveProtocolRecorder {
 
         val monitorJob = launch(Dispatchers.IO) {
             while (isActive) {
-                delay(300L)
+                delay(280L)
                 val sizeNow = if (outputFile.exists()) outputFile.length() else 0L
                 if (sizeNow > lastObservedSize) {
                     val delta = sizeNow - lastObservedSize
@@ -124,21 +125,25 @@ class LiveProtocolRecorder {
                     onBytesDelta(delta)
                     onProgressBytes(sizeNow)
                 }
+                if (stopAndSaveRequested.get()) {
+                    activeSessionRef.get()?.let { sess ->
+                        runCatching { FFmpegKit.cancel(sess.sessionId) }
+                    }
+                }
             }
         }
 
-        try {
-            val session = FFmpegKit.executeWithArgumentsAsync(args.toTypedArray(), {})
-            activeSessionRef.set(session)
-
-            while (session.returnCode == null) {
-                if (stopAndSaveRequested.get()) {
-                    runCatching { FFmpegKit.cancel(session.sessionId) }
-                    delay(250L)
-                    break
-                }
-                delay(180L)
+        suspend fun runSession(cmdArgs: List<String>): FFmpegSession {
+            val done = CompletableDeferred<FFmpegSession>()
+            val sess = FFmpegKit.executeWithArgumentsAsync(cmdArgs.toTypedArray()) { finished ->
+                done.complete(finished)
             }
+            activeSessionRef.set(sess)
+            return done.await()
+        }
+
+        try {
+            val session = runSession(args)
 
             val finalSize = if (outputFile.exists()) outputFile.length() else 0L
             if (finalSize > lastObservedSize) {
@@ -169,16 +174,7 @@ class LiveProtocolRecorder {
                         removeAt(idx)
                     }
                 }
-                val retrySession = FFmpegKit.executeWithArgumentsAsync(fallbackArgs.toTypedArray(), {})
-                activeSessionRef.set(retrySession)
-                while (retrySession.returnCode == null) {
-                    if (stopAndSaveRequested.get()) {
-                        runCatching { FFmpegKit.cancel(retrySession.sessionId) }
-                        delay(250L)
-                        break
-                    }
-                    delay(180L)
-                }
+                val retrySession = runSession(fallbackArgs)
                 val retrySize = if (outputFile.exists()) outputFile.length() else 0L
                 if ((stopAndSaveRequested.get() || ReturnCode.isSuccess(retrySession.returnCode)) && retrySize > 0L) {
                     if (retrySize > lastObservedSize) onBytesDelta(retrySize - lastObservedSize)

@@ -8,6 +8,7 @@ import dev.velox.downloader.data.model.DocumentCaptureBundle
 import dev.velox.downloader.data.model.DownloadTaskEntity
 import dev.velox.downloader.data.model.ExtractedArticle
 import dev.velox.downloader.data.model.GalleryItem
+import dev.velox.downloader.data.model.HashAlgorithm
 import dev.velox.downloader.data.model.ModelAnalysisResult
 import dev.velox.downloader.data.model.ModelConnectionTestResult
 import dev.velox.downloader.data.model.ModelRole
@@ -16,8 +17,10 @@ import dev.velox.downloader.data.model.PdfInspectionInfo
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.StreamManifestInfo
 import dev.velox.downloader.data.model.StreamSelectionSpec
+import dev.velox.downloader.data.model.TaskPriority
 import dev.velox.downloader.data.model.TaskWithSegments
 import dev.velox.downloader.data.model.UserAgentPreset
+import dev.velox.downloader.data.model.VideoCompressPreset
 import dev.velox.downloader.data.prefs.VeloxPreferences
 import dev.velox.downloader.data.prefs.VeloxSettings
 import dev.velox.downloader.engine.ArchiveExtractResult
@@ -25,6 +28,7 @@ import dev.velox.downloader.engine.ArchiveSummary
 import dev.velox.downloader.engine.BatchEnqueueItem
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.MediaCodecDetails
+import dev.velox.downloader.engine.SiteResolutionResult
 import dev.velox.downloader.engine.StorageBreakdown
 import dev.velox.downloader.engine.StorageCleanupReport
 import dev.velox.downloader.engine.VeloxDownloadEngine
@@ -52,6 +56,18 @@ class DownloadRepository(
         referer: String,
         cookieHeader: String = ""
     ): Result<ProbeResult> = engine.probeUrl(url, userAgent, referer, cookieHeader)
+
+    suspend fun probeBatchUrls(
+        urls: List<String>,
+        userAgent: String,
+        referer: String = "",
+        cookieHeader: String = ""
+    ): Map<String, ProbeResult> = engine.probeBatchUrls(urls, userAgent, referer, cookieHeader)
+
+    suspend fun resolveSmartSource(
+        url: String,
+        userAgent: String
+    ): Result<SiteResolutionResult> = engine.resolveSmartSource(url, userAgent)
 
     suspend fun inspectStreamManifest(
         url: String,
@@ -146,6 +162,9 @@ class DownloadRepository(
     suspend fun resumeTask(taskId: Long) = engine.resumeTask(taskId)
     suspend fun retryTask(taskId: Long) = engine.retryTask(taskId)
     suspend fun prioritizeTask(taskId: Long) = engine.prioritizeTask(taskId)
+    suspend fun setTaskPriority(taskId: Long, priority: TaskPriority) = engine.setTaskPriority(taskId, priority)
+    suspend fun updateTaskMirrors(taskId: Long, mirrors: List<String>): Result<Unit> = engine.updateTaskMirrors(taskId, mirrors)
+    suspend fun updateExpectedChecksum(taskId: Long, checksum: String) = engine.updateExpectedChecksum(taskId, checksum)
     suspend fun extractAudioFromTask(taskId: Long, format: String = "m4a"): Result<DownloadTaskEntity> =
         engine.extractAudioFromTask(taskId, format)
     suspend fun remuxTaskToMp4(taskId: Long): Result<DownloadTaskEntity> = engine.remuxTaskToMp4(taskId)
@@ -156,6 +175,12 @@ class DownloadRepository(
         engine.exportGifFromTask(taskId, startSeconds, durationSeconds)
     suspend fun captureVideoFrame(taskId: Long, timestampSeconds: Double): Result<DownloadTaskEntity> =
         engine.captureVideoFrame(taskId, timestampSeconds)
+    suspend fun compressVideoTask(taskId: Long, preset: VideoCompressPreset): Result<DownloadTaskEntity> =
+        engine.compressVideoTask(taskId, preset)
+    suspend fun normalizeAudioTask(taskId: Long): Result<DownloadTaskEntity> =
+        engine.normalizeAudioTask(taskId)
+    suspend fun mergePdfTasks(taskIds: List<Long>): Result<DownloadTaskEntity> =
+        engine.mergePdfTasks(taskIds)
     suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = engine.inspectArchiveTask(taskId)
     suspend fun extractArchiveTask(taskId: Long): Result<ArchiveExtractResult> = engine.extractArchiveTask(taskId)
     fun stopAndSaveLiveTask(taskId: Long): Boolean = engine.stopAndSaveLiveTask(taskId)
@@ -171,6 +196,8 @@ class DownloadRepository(
         engine.reclaimAppStorage(purgeBrowserData)
     suspend fun purgeBrowserStorage(clearCookies: Boolean = true): Long = engine.purgeBrowserStorage(clearCookies)
     suspend fun computeFileSha256(taskId: Long): Result<String> = engine.computeFileSha256(taskId)
+    suspend fun computeFileHash(taskId: Long, algorithm: HashAlgorithm? = null): Result<String> =
+        engine.computeFileHash(taskId, algorithm)
 
     fun inspectStorageBreakdown(): StorageBreakdown = engine.inspectStorageBreakdown()
     fun localStorageBytes(): Long = engine.calculateLocalStorageBytes()
@@ -274,5 +301,7 @@ class DownloadRepository(
     suspend fun setEphemeralBrowserMode(enabled: Boolean) = preferences.setEphemeralBrowserMode(enabled)
     suspend fun setClipboardAutoDetect(enabled: Boolean) = preferences.setClipboardAutoDetect(enabled)
     suspend fun setDefaultUserAgentPreset(preset: UserAgentPreset) = preferences.setDefaultUserAgentPreset(preset)
+    suspend fun setAutoSiteResolver(enabled: Boolean) = preferences.setAutoSiteResolver(enabled)
+    suspend fun setMirrorRacingEnabled(enabled: Boolean) = preferences.setMirrorRacingEnabled(enabled)
     suspend fun toggleBookmark(title: String, url: String) = preferences.toggleBookmark(title, url)
 }

@@ -17,7 +17,7 @@
     <string name="downloads_export_txt">Export Links (.txt)</string>
     <string name="downloads_clear_completed">Clear Completed</string>
     <string name="downloads_empty_title">Ready for full speed</string>
-    <string name="downloads_empty_body">Paste any direct URL, aria2c or cURL command, Metalink (.meta4), stream, or webpage. Use Browser for Document Capture, Print-to-PDF, Gallery-DL &amp; Apache PDFBox.</string>
+    <string name="downloads_empty_body">Paste any direct URL, GitHub release, Drive/Dropbox link, RSS podcast feed, aria2c/cURL command, Metalink, or stream. Use Browser for Document Capture, Print-to-PDF, Gallery-DL &amp; PDFBox.</string>
     <string name="downloads_open_browser">Browser</string>
     <string name="downloads_paste_text">Paste Link, aria2c, cURL or Metalink</string>
     <string name="downloads_clipboard_prompt">Link ready from clipboard</string>
@@ -56,10 +56,10 @@
     <string name="add_inspecting">Checking size…</string>
     <string name="add_filename_label">File Name (Optional)</string>
     <string name="add_threads_label">Parallel TCP Connections</string>
-    <string name="add_advanced_options">Headers, Cookies &amp; Checksum</string>
+    <string name="add_advanced_options">Priority, Mirrors, Headers &amp; Checksum</string>
     <string name="add_referer_label">Referer (Optional)</string>
     <string name="add_cookie_label">Cookie Header (Optional)</string>
-    <string name="add_checksum_label">Expected Checksum (MD5 / SHA-1 / SHA-256 / SHA-512)</string>
+    <string name="add_checksum_label">Expected Checksum (CRC32 / MD5 / SHA-1 / SHA-256 / SHA-512)</string>
     <string name="add_user_agent_label">User-Agent</string>
     <string name="add_start_button">Start Max-Speed Download</string>
     <string name="add_start_batch_button">Download %1$d Links</string>
