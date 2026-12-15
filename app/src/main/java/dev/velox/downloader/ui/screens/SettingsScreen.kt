@@ -90,6 +90,7 @@ fun SettingsScreen(
     onSetWorkStealing: (Boolean) -> Unit,
     onSetAutoSiteResolver: (Boolean) -> Unit,
     onSetMirrorRacing: (Boolean) -> Unit,
+    onSetDohEnabled: (Boolean) -> Unit,
     onSetBufferSizeKb: (Int) -> Unit,
     onSetWifiOnly: (Boolean) -> Unit,
     onSetPauseOnLowBattery: (Boolean) -> Unit,
@@ -226,7 +227,7 @@ fun SettingsScreen(
 
                     SwitchPreferenceRow(
                         title = "Auto Smart Site Resolver",
-                        subtitle = "Resolve GitHub, GitLab, HuggingFace, Drive & Dropbox links directly and strip tracking query params",
+                        subtitle = "Resolve GitHub, GitLab, HuggingFace, Internet Archive, SourceForge, Wikimedia, Drive & Dropbox links directly",
                         checked = settings.autoSiteResolver,
                         onCheckedChange = onSetAutoSiteResolver,
                         testTag = "settings_auto_site_resolver_switch"
@@ -240,6 +241,16 @@ fun SettingsScreen(
                         checked = settings.mirrorRacingEnabled,
                         onCheckedChange = onSetMirrorRacing,
                         testTag = "settings_mirror_racing_switch"
+                    )
+
+                    HorizontalDivider(color = VeloxColors.SubtleDivider, modifier = Modifier.padding(vertical = 10.dp))
+
+                    SwitchPreferenceRow(
+                        title = "DNS-over-HTTPS (1.1.1.1 / 8.8.8.8)",
+                        subtitle = "Encrypted DoH resolver with Cloudflare & Google fallback to bypass ISP DNS throttling and rotate slow CDN edges",
+                        checked = settings.dohEnabled,
+                        onCheckedChange = onSetDohEnabled,
+                        testTag = "settings_doh_enabled_switch"
                     )
 
                     HorizontalDivider(color = VeloxColors.SubtleDivider, modifier = Modifier.padding(vertical = 10.dp))
@@ -616,12 +627,13 @@ fun SettingsScreen(
                     ) {
                         listOf(
                             "32x AIMD TCP",
+                            "DoH 1.1.1.1",
                             "Site Resolver",
                             "Mirror Racing",
                             "FFmpeg Studio",
-                            "Apache PDFBox",
+                            "PDFBox Split/Text",
                             "Gallery-DL",
-                            "Aria2 / Metalink",
+                            "cURL / wget / Aria2",
                             "HLS / DASH / Live",
                             "ARM64-V8A",
                             "Android 15+"

@@ -17,9 +17,9 @@
     <string name="downloads_export_txt">Export Links (.txt)</string>
     <string name="downloads_clear_completed">Clear Completed</string>
     <string name="downloads_empty_title">Ready for full speed</string>
-    <string name="downloads_empty_body">Paste any direct URL, GitHub release, Drive/Dropbox link, RSS podcast feed, aria2c/cURL command, Metalink, or stream. Use Browser for Document Capture, Print-to-PDF, Gallery-DL &amp; PDFBox.</string>
+    <string name="downloads_empty_body">Paste any direct URL, GitHub/Archive.org release, Drive/Dropbox link, RSS podcast feed, aria2c/cURL/wget command, Metalink, or stream. Use Browser for Document Capture, Print-to-PDF, Gallery-DL &amp; PDFBox.</string>
     <string name="downloads_open_browser">Browser</string>
-    <string name="downloads_paste_text">Paste Link, aria2c, cURL or Metalink</string>
+    <string name="downloads_paste_text">Paste Link, aria2c, cURL, wget or Metalink</string>
     <string name="downloads_clipboard_prompt">Link ready from clipboard</string>
 
     <!-- Browser Screen -->
@@ -49,8 +49,8 @@
 
     <!-- Add Download Sheet -->
     <string name="add_sheet_title">New Download</string>
-    <string name="add_url_label">HTTP, HLS/DASH, aria2c, cURL, Metalink or [01-05]</string>
-    <string name="add_url_placeholder">Paste any file, stream, webpage, aria2c/cURL command, or Metalink…</string>
+    <string name="add_url_label">HTTP, HLS/DASH, aria2c, cURL, wget, Metalink or [01-10:2]</string>
+    <string name="add_url_placeholder">Paste any file, stream, webpage, aria2c/cURL/wget command, or Metalink…</string>
     <string name="add_paste">Paste</string>
     <string name="add_inspect">Check Size</string>
     <string name="add_inspecting">Checking size…</string>

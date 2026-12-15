@@ -244,6 +244,9 @@ class DownloadRepository(
     )
 
     suspend fun inspectPdfTask(taskId: Long): PdfInspectionInfo = engine.inspectPdfTask(taskId)
+    suspend fun extractPdfTextFromTask(taskId: Long): Result<DownloadTaskEntity> = engine.extractPdfTextFromTask(taskId)
+    suspend fun splitPdfTask(taskId: Long, pageRangeExpression: String): Result<DownloadTaskEntity> =
+        engine.splitPdfTask(taskId, pageRangeExpression)
 
     suspend fun saveCustomModel(model: CustomModelEntity): Long {
         val savedId = if (model.id == 0L) {
@@ -303,5 +306,6 @@ class DownloadRepository(
     suspend fun setDefaultUserAgentPreset(preset: UserAgentPreset) = preferences.setDefaultUserAgentPreset(preset)
     suspend fun setAutoSiteResolver(enabled: Boolean) = preferences.setAutoSiteResolver(enabled)
     suspend fun setMirrorRacingEnabled(enabled: Boolean) = preferences.setMirrorRacingEnabled(enabled)
+    suspend fun setDohEnabled(enabled: Boolean) = preferences.setDohEnabled(enabled)
     suspend fun toggleBookmark(title: String, url: String) = preferences.toggleBookmark(title, url)
 }

@@ -57,8 +57,11 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -534,16 +537,25 @@ private fun GalleryPreviewTile(
     ) {
         when {
             item.dataUri.startsWith("data:", ignoreCase = true) -> {
-                val bitmap = remember(item.dataUri) {
-                    runCatching {
-                        val b64 = item.dataUri.substringAfter(',')
-                        val bytes = Base64.decode(b64, Base64.DEFAULT)
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                    }.getOrNull()
+                val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(initialValue = null, key1 = item.dataUri) {
+                    value = withContext(Dispatchers.Default) {
+                        runCatching {
+                            val b64 = item.dataUri.substringAfter(',')
+                            val bytes = Base64.decode(b64, Base64.DEFAULT)
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                            var sample = 1
+                            val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                            while (maxDim / sample > 360) sample *= 2
+                            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
+                        }.getOrNull()
+                    }
                 }
-                if (bitmap != null) {
+                val loadedBmp = bitmap
+                if (loadedBmp != null) {
                     Image(
-                        bitmap = bitmap,
+                        bitmap = loadedBmp,
                         contentDescription = item.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()

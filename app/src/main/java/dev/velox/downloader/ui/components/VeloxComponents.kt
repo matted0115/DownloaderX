@@ -50,6 +50,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,6 +60,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -90,7 +92,7 @@ fun OneUiSurfaceCard(
     onLongClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
     val interactiveMod = when {
         onClick != null || onLongClick != null -> modifier.clip(shape).combinedClickable(
             onClick = { onClick?.invoke() },
@@ -98,18 +100,24 @@ fun OneUiSurfaceCard(
         )
         else -> modifier
     }
-    val specularBrush = Brush.verticalGradient(
-        colors = listOf(
-            if (borderColor == VeloxColors.HairlineBorder) VeloxColors.LuminousBorder else borderColor,
-            borderColor.copy(alpha = (borderColor.alpha * 0.55f).coerceAtLeast(0.22f))
+    val borderStroke = remember(borderColor) {
+        val topTint = if (borderColor == VeloxColors.HairlineBorder) {
+            VeloxColors.SpecularBorder
+        } else {
+            borderColor
+        }
+        val bottomTint = borderColor.copy(alpha = (borderColor.alpha * 0.48f).coerceAtLeast(0.20f))
+        BorderStroke(
+            width = 0.67.dp, // Exact 2 physical pixels at 480 DPI (3.0x density)
+            brush = Brush.verticalGradient(colors = listOf(topTint, bottomTint))
         )
-    )
+    }
 
     Surface(
         modifier = interactiveMod,
         shape = shape,
         color = containerColor,
-        border = BorderStroke(0.75.dp, specularBrush)
+        border = borderStroke
     ) {
         Column(content = content)
     }
@@ -276,13 +284,28 @@ fun SpeedSparklineChart(
     lineColor: Color = VeloxColors.CyanPrimary,
     showPeakLabel: Boolean = false
 ) {
-    val peak = samples.maxOrNull() ?: 0L
+    val peak = remember(samples) { samples.maxOrNull() ?: 0L }
+    val cardShape = remember { RoundedCornerShape(18.dp) }
+    val pillShape = remember { RoundedCornerShape(percent = 50) }
+    val linePath = remember { Path() }
+    val fillPath = remember { Path() }
+    val gridDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f) }
+    val fillBrush = remember(lineColor) {
+        Brush.verticalGradient(
+            colors = listOf(
+                lineColor.copy(alpha = 0.34f),
+                lineColor.copy(alpha = 0.08f),
+                Color.Transparent
+            )
+        )
+    }
+
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
+            .clip(cardShape)
             .background(VeloxColors.PitchBlack)
-            .border(1.dp, VeloxColors.HairlineBorder, RoundedCornerShape(18.dp))
+            .border(0.67.dp, VeloxColors.HairlineBorder, cardShape)
     ) {
         Canvas(
             modifier = Modifier
@@ -293,13 +316,15 @@ fun SpeedSparklineChart(
             val h = size.height
             if (w <= 0f || h <= 0f) return@Canvas
 
+            val gridStrokePx = 0.67.dp.toPx()
             for (i in 1..2) {
                 val y = (h / 3f) * i
                 drawLine(
                     color = VeloxColors.SubtleDivider,
                     start = Offset(0f, y),
                     end = Offset(w, y),
-                    strokeWidth = 1.dp.toPx()
+                    strokeWidth = gridStrokePx,
+                    pathEffect = gridDashEffect
                 )
             }
 
@@ -316,47 +341,42 @@ fun SpeedSparklineChart(
 
             val maxVal = (peak.coerceAtLeast(128 * 1024L)).toFloat()
             val stepX = w / (samples.size - 1).coerceAtLeast(1)
+            val verticalPad = 3.dp.toPx()
+            val usableH = (h - verticalPad * 2f).coerceAtLeast(1f)
 
-            val linePath = Path()
-            val fillPath = Path()
+            linePath.reset()
+            fillPath.reset()
 
-            samples.forEachIndexed { idx, value ->
+            var prevX = 0f
+            var prevY = h - verticalPad
+            for (idx in samples.indices) {
                 val x = idx * stepX
-                val normalized = (value.toFloat() / maxVal).coerceIn(0f, 1f)
-                val y = h - (normalized * (h - 6.dp.toPx())) - 3.dp.toPx()
+                val normalized = (samples[idx].toFloat() / maxVal).coerceIn(0f, 1f)
+                val y = h - (normalized * usableH) - verticalPad
                 if (idx == 0) {
                     linePath.moveTo(x, y)
                     fillPath.moveTo(x, h)
                     fillPath.lineTo(x, y)
                 } else {
-                    val prevX = (idx - 1) * stepX
-                    val prevNorm = (samples[idx - 1].toFloat() / maxVal).coerceIn(0f, 1f)
-                    val prevY = h - (prevNorm * (h - 6.dp.toPx())) - 3.dp.toPx()
-                    val ctrlX = (prevX + x) / 2f
+                    val ctrlX = (prevX + x) * 0.5f
                     linePath.cubicTo(ctrlX, prevY, ctrlX, y, x, y)
                     fillPath.cubicTo(ctrlX, prevY, ctrlX, y, x, y)
                 }
+                prevX = x
+                prevY = y
             }
 
             fillPath.lineTo(w, h)
             fillPath.close()
 
-            drawPath(
-                path = fillPath,
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        lineColor.copy(alpha = 0.36f),
-                        lineColor.copy(alpha = 0.08f),
-                        Color.Transparent
-                    )
-                )
-            )
-            // Subtle OLED outer bloom stroke for oscilloscope clarity on 480 DPI panels
+            drawPath(path = fillPath, brush = fillBrush)
+
+            // Crisp OLED outer bloom stroke calibrated for 480 DPI panels
             drawPath(
                 path = linePath,
-                color = lineColor.copy(alpha = 0.24f),
+                color = lineColor.copy(alpha = 0.22f),
                 style = Stroke(
-                    width = 5.5.dp.toPx(),
+                    width = 5.dp.toPx(),
                     cap = StrokeCap.Round,
                     join = StrokeJoin.Round
                 )
@@ -371,17 +391,15 @@ fun SpeedSparklineChart(
                 )
             )
 
-            val lastNorm = (samples.last().toFloat() / maxVal).coerceIn(0f, 1f)
-            val lastY = h - (lastNorm * (h - 6.dp.toPx())) - 3.dp.toPx()
             drawCircle(
-                color = lineColor.copy(alpha = 0.32f),
-                radius = 6.5.dp.toPx(),
-                center = Offset(w, lastY)
+                color = lineColor.copy(alpha = 0.34f),
+                radius = 6.dp.toPx(),
+                center = Offset(w, prevY)
             )
             drawCircle(
                 color = Color.White,
-                radius = 2.4.dp.toPx(),
-                center = Offset(w, lastY)
+                radius = 2.3.dp.toPx(),
+                center = Offset(w, prevY)
             )
         }
 
@@ -390,9 +408,9 @@ fun SpeedSparklineChart(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(8.dp)
-                    .clip(RoundedCornerShape(percent = 50))
+                    .clip(pillShape)
                     .background(VeloxColors.ObsidianElevated.copy(alpha = 0.92f))
-                    .border(0.75.dp, VeloxColors.HairlineBorder, RoundedCornerShape(percent = 50))
+                    .border(0.67.dp, VeloxColors.HairlineBorder, pillShape)
                     .padding(horizontal = 8.dp, vertical = 3.dp)
             ) {
                 Text(

@@ -161,6 +161,9 @@ class VeloxViewModel(
     private val _extractingArchiveTaskIds = MutableStateFlow<Set<Long>>(emptySet())
     val extractingArchiveTaskIds: StateFlow<Set<Long>> = _extractingArchiveTaskIds.asStateFlow()
 
+    private val _pdfProcessingTaskIds = MutableStateFlow<Set<Long>>(emptySet())
+    val pdfProcessingTaskIds: StateFlow<Set<Long>> = _pdfProcessingTaskIds.asStateFlow()
+
     private val _hashingTaskIds = MutableStateFlow<Set<Long>>(emptySet())
     val hashingTaskIds: StateFlow<Set<Long>> = _hashingTaskIds.asStateFlow()
 
@@ -519,15 +522,26 @@ class VeloxViewModel(
         cookieHeader: String,
         expectedChecksum: String,
         priority: TaskPriority = TaskPriority.NORMAL,
-        extraMirrorUrls: List<String> = emptyList()
+        extraMirrorUrls: List<String> = emptyList(),
+        allowRawHtml: Boolean = false
     ): Int {
-        val aria2 = MetalinkAria2Parser.parseAria2Command(rawUrlInput)
-        val curl = if (aria2 == null) UrlParser.parseCurlCommand(rawUrlInput) else null
-        val metalink = if (aria2 == null && curl == null && MetalinkAria2Parser.looksLikeMetalink(rawUrlInput)) {
-            MetalinkAria2Parser.parseMetalinkXml(rawUrlInput)
+        val trimmedInput = rawUrlInput.trim()
+        if (trimmedInput.isBlank()) return 0
+
+        val aria2 = if (!allowRawHtml) MetalinkAria2Parser.parseAria2Command(trimmedInput) else null
+        val curl = if (!allowRawHtml && aria2 == null) UrlParser.parseCurlCommand(trimmedInput) else null
+        val wget = if (!allowRawHtml && aria2 == null && curl == null) UrlParser.parseWgetCommand(trimmedInput) else null
+        val metalink = if (!allowRawHtml && aria2 == null && curl == null && wget == null && MetalinkAria2Parser.looksLikeMetalink(trimmedInput)) {
+            MetalinkAria2Parser.parseMetalinkXml(trimmedInput)
         } else emptyList()
 
         val entries: List<ParsedLinkEntry> = when {
+            allowRawHtml && UrlParser.isSupportedHttpUrl(trimmedInput) -> listOf(
+                ParsedLinkEntry(
+                    url = trimmedInput,
+                    explicitFileName = explicitFileName.trim()
+                )
+            )
             aria2 != null -> listOf(
                 ParsedLinkEntry(
                     url = aria2.url,
@@ -541,28 +555,39 @@ class VeloxViewModel(
                     explicitFileName = curl.explicitFileName
                 )
             )
+            wget != null -> listOf(
+                ParsedLinkEntry(
+                    url = wget.url,
+                    explicitFileName = wget.explicitFileName
+                )
+            )
             metalink.isNotEmpty() -> MetalinkAria2Parser.toBatchLinkEntries(metalink)
-            else -> UrlParser.parseBatchInput(rawUrlInput)
+            else -> UrlParser.parseBatchInput(trimmedInput)
         }
         if (entries.isEmpty()) return 0
 
         val effectiveUa = when {
             aria2 != null && aria2.userAgent.isNotBlank() -> aria2.userAgent
             curl != null && curl.userAgent.isNotBlank() -> curl.userAgent
+            wget != null && wget.userAgent.isNotBlank() -> wget.userAgent
             else -> userAgent
         }
         val effectiveReferer = when {
             aria2 != null && aria2.referer.isNotBlank() && referer.isBlank() -> aria2.referer
             curl != null && curl.referer.isNotBlank() && referer.isBlank() -> curl.referer
+            wget != null && wget.referer.isNotBlank() && referer.isBlank() -> wget.referer
             else -> referer
         }
         val effectiveCookie = when {
             aria2 != null && aria2.cookieHeader.isNotBlank() && cookieHeader.isBlank() -> aria2.cookieHeader
             curl != null && curl.cookieHeader.isNotBlank() && cookieHeader.isBlank() -> curl.cookieHeader
+            wget != null && wget.cookieHeader.isNotBlank() && cookieHeader.isBlank() -> wget.cookieHeader
             else -> cookieHeader
         }
         val effectiveSegments = if (aria2 != null && aria2.splitConnections > 0) {
             aria2.splitConnections
+        } else if (allowRawHtml) {
+            1
         } else {
             segmentCount
         }
@@ -582,7 +607,7 @@ class VeloxViewModel(
                     entry.expectedChecksum
                 }
                 val matchProbe = when {
-                    idx == 0 && probed != null && probed.originalUrl == entry.url -> probed
+                    idx == 0 && probed != null && (probed.originalUrl == entry.url || probed.finalUrl == entry.url) -> probed
                     else -> batchProbes[entry.url]
                 }
                 val combinedMirrors = if (entries.size == 1) {
@@ -600,7 +625,8 @@ class VeloxViewModel(
                     expectedChecksum = checksum,
                     preProbed = matchProbe,
                     priority = priority.value,
-                    mirrorUrls = combinedMirrors
+                    mirrorUrls = combinedMirrors,
+                    allowRawHtml = allowRawHtml
                 )
             }
             repository.enqueueBatchDownloads(batchItems)
@@ -608,7 +634,9 @@ class VeloxViewModel(
             dismissClipboardBanner()
             refreshStorageUsage()
             _statusBanner.value = when {
+                allowRawHtml -> "Downloading Raw HTML source"
                 aria2 != null -> "Aria2c command queued (${effectiveSegments}× TCP)"
+                wget != null -> "Wget command queued (${effectiveSegments}× TCP)"
                 metalink.isNotEmpty() -> "Metalink queued with mirrors (${entries.size} file${if (entries.size == 1) "" else "s"})"
                 entries.size == 1 -> "Download started"
                 else -> "Queued ${entries.size} downloads"
@@ -1300,7 +1328,43 @@ class VeloxViewModel(
     fun setDefaultUserAgentPreset(preset: UserAgentPreset) = viewModelScope.launch { repository.setDefaultUserAgentPreset(preset) }
     fun setAutoSiteResolver(enabled: Boolean) = viewModelScope.launch { repository.setAutoSiteResolver(enabled) }
     fun setMirrorRacingEnabled(enabled: Boolean) = viewModelScope.launch { repository.setMirrorRacingEnabled(enabled) }
+    fun setDohEnabled(enabled: Boolean) = viewModelScope.launch {
+        repository.setDohEnabled(enabled)
+        _statusBanner.value = if (enabled) "DNS-over-HTTPS (1.1.1.1 / 8.8.8.8) enabled" else "Switched back to system DNS"
+    }
     fun toggleBookmark(title: String, url: String) = viewModelScope.launch { repository.toggleBookmark(title, url) }
+
+    fun extractPdfTextFromTask(taskId: Long) {
+        if (taskId in _pdfProcessingTaskIds.value) return
+        viewModelScope.launch {
+            _pdfProcessingTaskIds.value = _pdfProcessingTaskIds.value + taskId
+            repository.extractPdfTextFromTask(taskId)
+                .onSuccess { created ->
+                    refreshStorageUsage()
+                    _statusBanner.value = "Extracted PDF text -> ${created.fileName}"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "PDF text extraction failed"
+                }
+            _pdfProcessingTaskIds.value = _pdfProcessingTaskIds.value - taskId
+        }
+    }
+
+    fun splitPdfTask(taskId: Long, pageRangeExpression: String) {
+        if (taskId in _pdfProcessingTaskIds.value) return
+        viewModelScope.launch {
+            _pdfProcessingTaskIds.value = _pdfProcessingTaskIds.value + taskId
+            repository.splitPdfTask(taskId, pageRangeExpression)
+                .onSuccess { created ->
+                    refreshStorageUsage()
+                    _statusBanner.value = "Created split PDF -> ${created.fileName}"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "PDF split failed"
+                }
+            _pdfProcessingTaskIds.value = _pdfProcessingTaskIds.value - taskId
+        }
+    }
 
     private fun computeFilterCounts(tasks: List<TaskWithSegments>): Map<TaskFilter, Int> {
         val counts = HashMap<TaskFilter, Int>(TaskFilter.entries.size)

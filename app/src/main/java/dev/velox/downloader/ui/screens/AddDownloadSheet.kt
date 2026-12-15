@@ -118,7 +118,8 @@ fun AddDownloadSheet(
         cookieHeader: String,
         expectedChecksum: String,
         priority: TaskPriority,
-        mirrorUrls: List<String>
+        mirrorUrls: List<String>,
+        allowRawHtml: Boolean
     ) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -744,10 +745,7 @@ fun AddDownloadSheet(
                             )
                             Button(
                                 onClick = {
-                                    val effUa = parsedAria2?.userAgent?.takeIf { it.isNotBlank() }
-                                        ?: parsedCurl?.userAgent?.takeIf { it.isNotBlank() }
-                                        ?: selectedUa.value
-                                    onSaveArticleAsPdf(res.finalUrl, effUa, refererText, cookieText)
+                                    onSaveArticleAsPdf(res.finalUrl, effectiveUserAgent(), refererText, cookieText)
                                 },
                                 shape = RoundedCornerShape(16.dp),
                                 colors = ButtonDefaults.buttonColors(
@@ -765,10 +763,7 @@ fun AddDownloadSheet(
                             }
                             OutlinedButton(
                                 onClick = {
-                                    val effUa = parsedAria2?.userAgent?.takeIf { it.isNotBlank() }
-                                        ?: parsedCurl?.userAgent?.takeIf { it.isNotBlank() }
-                                        ?: selectedUa.value
-                                    onScanGalleryAndDocs(res.finalUrl, effUa, refererText, cookieText)
+                                    onScanGalleryAndDocs(res.finalUrl, effectiveUserAgent(), refererText, cookieText)
                                 },
                                 shape = RoundedCornerShape(16.dp),
                                 border = BorderStroke(1.dp, VeloxColors.EmeraldSuccess.copy(alpha = 0.5f)),
@@ -803,13 +798,31 @@ fun AddDownloadSheet(
                                 }
                                 OutlinedButton(
                                     onClick = {
-                                        val htmlName = if (fileNameText.endsWith(".html", true) || fileNameText.endsWith(".htm", true)) {
-                                            fileNameText
-                                        } else {
-                                            "${res.suggestedFileName.substringBeforeLast('.')}.html"
+                                        val trimmedName = fileNameText.trim()
+                                        val htmlName = when {
+                                            trimmedName.endsWith(".html", true) || trimmedName.endsWith(".htm", true) -> trimmedName
+                                            trimmedName.isNotBlank() -> "${trimmedName.substringBeforeLast('.').trim().trim('.').ifBlank { "webpage" }}.html"
+                                            else -> {
+                                                val base = res.suggestedFileName.substringBeforeLast('.').trim().trim('.')
+                                                if (base.isBlank()) "webpage.html" else "$base.html"
+                                            }
                                         }
-                                        val mirrorList = mirrorsText.lineSequence().map { it.trim() }.filter { it.startsWith("http", true) }.toList()
-                                        onSubmit(res.finalUrl, htmlName, 1, effectiveUserAgent(), refererText, cookieText, "", selectedPriority, mirrorList)
+                                        val mirrorList = mirrorsText.lineSequence()
+                                            .map { it.trim() }
+                                            .filter { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                                            .toList()
+                                        onSubmit(
+                                            res.finalUrl.ifBlank { urlText.trim() },
+                                            htmlName,
+                                            1,
+                                            effectiveUserAgent(),
+                                            refererText,
+                                            cookieText,
+                                            "",
+                                            selectedPriority,
+                                            mirrorList,
+                                            true
+                                        )
                                     },
                                     shape = RoundedCornerShape(14.dp),
                                     border = BorderStroke(1.dp, VeloxColors.HairlineBorder),
@@ -1275,7 +1288,8 @@ fun AddDownloadSheet(
                         cookieText,
                         checksumText,
                         selectedPriority,
-                        mirrorList
+                        mirrorList,
+                        false
                     )
                 },
                 enabled = parsedEntries.isNotEmpty(),

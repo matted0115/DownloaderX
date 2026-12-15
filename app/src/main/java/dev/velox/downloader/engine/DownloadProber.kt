@@ -66,6 +66,10 @@ class DownloadProber(
         var etag = ""
         var disposition: String? = null
         var headSucceeded = false
+        var anyHttpSuccess = false
+        var lastHttpErrorCode = 0
+        var lastHttpErrorMessage = ""
+        var lastNetworkException: Throwable? = null
 
         // 1) Fast HTTP HEAD probe
         val headReq = Request.Builder()
@@ -85,6 +89,7 @@ class DownloadProber(
             call.execute().use { resp ->
                 if (resp.isSuccessful) {
                     headSucceeded = true
+                    anyHttpSuccess = true
                     finalUrl = resp.request.url.toString()
                     contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
                     supportsRanges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
@@ -93,9 +98,12 @@ class DownloadProber(
                     mimeType = fullCt.substringBefore(';').trim().ifBlank { "application/octet-stream" }
                     etag = resp.header("ETag").orEmpty()
                     disposition = resp.header("Content-Disposition")
+                } else {
+                    lastHttpErrorCode = resp.code
+                    lastHttpErrorMessage = resp.message
                 }
             }
-        }
+        }.onFailure { lastNetworkException = it }
 
         // 2) Confirm exact Content-Length & Range capability via Range: bytes=0-0
         //    CRITICAL: always cancel call before closing if host returns 200 to avoid draining multi-GB bodies!
@@ -118,6 +126,7 @@ class DownloadProber(
                 call.execute().use { resp ->
                     try {
                         if (resp.code == 206 || resp.isSuccessful) {
+                            anyHttpSuccess = true
                             finalUrl = resp.request.url.toString()
                             val contentRange = resp.header("Content-Range")
                             val parsedRangeTotal = parseTotalFromContentRange(contentRange)
@@ -134,6 +143,9 @@ class DownloadProber(
                             if (ct.isNotBlank()) mimeType = ct
                             if (disposition.isNullOrBlank()) disposition = resp.header("Content-Disposition")
                             if (etag.isBlank()) etag = resp.header("ETag").orEmpty()
+                        } else {
+                            lastHttpErrorCode = resp.code
+                            lastHttpErrorMessage = resp.message
                         }
                     } finally {
                         if (resp.code != 206) {
@@ -141,11 +153,11 @@ class DownloadProber(
                         }
                     }
                 }
-            }
+            }.onFailure { lastNetworkException = it }
         }
 
         // 3) Fallback GET header peek (cancels immediately) if server rejects both HEAD & Range
-        if (contentLength <= 0L && !headSucceeded) {
+        if (!anyHttpSuccess || (contentLength <= 0L && !headSucceeded)) {
             val getReq = Request.Builder()
                 .url(finalUrl)
                 .get()
@@ -162,19 +174,50 @@ class DownloadProber(
                 call.execute().use { resp ->
                     try {
                         if (resp.isSuccessful) {
+                            anyHttpSuccess = true
                             finalUrl = resp.request.url.toString()
                             val directLen = resp.header("Content-Length")?.toLongOrNull() ?: -1L
                             if (directLen > 0L) contentLength = directLen
-                            val ct = resp.header("Content-Type")?.substringBefore(';')?.trim()
-                            if (!ct.isNullOrBlank()) mimeType = ct
+                            val fullCt = resp.header("Content-Type").orEmpty()
+                            if (fullCt.isNotBlank() && rawContentType.isBlank()) rawContentType = fullCt
+                            val ct = fullCt.substringBefore(';').trim()
+                            if (ct.isNotBlank()) mimeType = ct
                             if (disposition.isNullOrBlank()) disposition = resp.header("Content-Disposition")
                             if (etag.isBlank()) etag = resp.header("ETag").orEmpty()
+                        } else {
+                            lastHttpErrorCode = resp.code
+                            lastHttpErrorMessage = resp.message
                         }
                     } finally {
                         call.cancel()
                     }
                 }
+            }.onFailure { lastNetworkException = it }
+        }
+
+        if (!anyHttpSuccess) {
+            val errMsg = when {
+                lastHttpErrorCode > 0 -> {
+                    val label = lastHttpErrorMessage.ifBlank {
+                        when (lastHttpErrorCode) {
+                            401 -> "Unauthorized"
+                            403 -> "Access Forbidden (try Browser capture or Cookie/User-Agent)"
+                            404 -> "File Not Found"
+                            410 -> "Link Expired (Gone)"
+                            429 -> "Rate Limited"
+                            500, 502, 503, 504 -> "Server Temporarily Unavailable"
+                            else -> "Request Rejected"
+                        }
+                    }
+                    "HTTP $lastHttpErrorCode • $label"
+                }
+                lastNetworkException != null -> {
+                    val reason = lastNetworkException?.localizedMessage?.take(140).orEmpty()
+                    if (reason.isNotBlank()) "Connection failed: $reason" else "Network unreachable — check internet or enable DoH DNS"
+                }
+                else -> "Unable to reach server"
             }
+            throw java.io.IOException(errMsg, lastNetworkException)
         }
 
         val isHls = CategoryClassifier.isHlsUrlOrMime(finalUrl, mimeType) ||
@@ -187,7 +230,13 @@ class DownloadProber(
             mimeType.equals("text/html", ignoreCase = true) ||
                 mimeType.equals("application/xhtml+xml", ignoreCase = true)
             )
-        val suggestedName = UrlParser.extractFileName(finalUrl, disposition, mimeType)
+        val rawSuggested = UrlParser.extractFileName(finalUrl, disposition, mimeType)
+        val suggestedName = if (isHtml) {
+            val base = rawSuggested.substringBeforeLast('.').trim().trim('.')
+            if (base.isBlank()) "webpage_${System.currentTimeMillis() % 100000}.html" else "$base.html"
+        } else {
+            rawSuggested
+        }
         val category = when {
             isHls || isDash -> DownloadCategory.VIDEO
             else -> CategoryClassifier.classify(suggestedName, mimeType)

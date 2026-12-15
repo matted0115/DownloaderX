@@ -12,7 +12,7 @@ import java.nio.charset.StandardCharsets
  */
 object UrlParser {
 
-    private val rangePattern = Regex("""\[(\d+)-(\d+)]""")
+    private val rangePattern = Regex("""\[(\d+)-(\d+)(?::(\d+))?]""")
     private val alphaRangePattern = Regex("""\[([a-zA-Z])-([a-zA-Z])]""")
     private val inlineUrlPattern = Regex("""(?:https?|rtmps?|rtsps?|mmsh?|srt|udp)://[^\s<>"{}|\\^`']+""", RegexOption.IGNORE_CASE)
     private val trackingParamNames = setOf(
@@ -141,12 +141,15 @@ object UrlParser {
         if (numMatch != null) {
             val startStr = numMatch.groupValues[1]
             val endStr = numMatch.groupValues[2]
+            val stepStr = numMatch.groupValues.getOrNull(3).orEmpty()
             val start = startStr.toIntOrNull() ?: return listOf(url)
             val end = endStr.toIntOrNull() ?: return listOf(url)
-            if (end < start || (end - start + 1) > maxExpansion) return listOf(url)
+            val step = stepStr.toIntOrNull()?.coerceAtLeast(1) ?: 1
+            val count = if (end >= start) ((end - start) / step) + 1 else 0
+            if (count <= 0 || count > maxExpansion) return listOf(url)
 
             val padWidth = if (startStr.startsWith("0") && startStr.length > 1) startStr.length else 0
-            return (start..end).map { num ->
+            return (start..end step step).map { num ->
                 val formatted = if (padWidth > 0) num.toString().padStart(padWidth, '0') else num.toString()
                 url.replaceRange(numMatch.range, formatted)
             }
@@ -373,6 +376,96 @@ object UrlParser {
                     val candidate = tokens.getOrNull(i + 1).orEmpty()
                     if (isSupportedHttpUrl(candidate)) url = candidate
                     i += 2
+                }
+                else -> {
+                    if (url.isBlank() && isSupportedHttpUrl(tok)) {
+                        url = tok
+                    }
+                    i++
+                }
+            }
+        }
+
+        if (url.isBlank()) return null
+        return dev.velox.downloader.data.model.ParsedCurlCommand(
+            url = url,
+            userAgent = userAgent,
+            referer = referer,
+            cookieHeader = cookieHeader,
+            explicitFileName = explicitName
+        )
+    }
+
+    /**
+     * Parses pasted `wget` commands (e.g. `wget -O file.iso -U "..." --header="Cookie: ..." https://...`)
+     * into the same structured request descriptor as `curl`.
+     */
+    fun parseWgetCommand(rawInput: String): dev.velox.downloader.data.model.ParsedCurlCommand? {
+        val trimmed = rawInput.trim()
+        if (!trimmed.startsWith("wget ", ignoreCase = true) && !trimmed.startsWith("wget\t", ignoreCase = true)) {
+            return null
+        }
+
+        val normalized = trimmed.replace(Regex("""\\\r?\n"""), " ")
+        val tokens = tokenizeShellArgs(normalized)
+        if (tokens.size < 2) return null
+
+        var url = ""
+        var userAgent = ""
+        var referer = ""
+        var cookieHeader = ""
+        var explicitName = ""
+
+        fun applyHeader(header: String) {
+            val colon = header.indexOf(':')
+            if (colon > 0) {
+                val name = header.substring(0, colon).trim().lowercase()
+                val value = header.substring(colon + 1).trim()
+                when (name) {
+                    "user-agent" -> userAgent = value
+                    "referer", "referrer" -> referer = value
+                    "cookie" -> cookieHeader = value
+                }
+            }
+        }
+
+        var i = 1
+        while (i < tokens.size) {
+            val tok = tokens[i]
+            when {
+                tok == "-O" || tok == "--output-document" -> {
+                    val out = tokens.getOrNull(i + 1).orEmpty()
+                    if (out.isNotBlank() && out != "-") explicitName = sanitizeFileName(out.substringAfterLast('/'))
+                    i += 2
+                }
+                tok.startsWith("--output-document=") -> {
+                    val out = tok.substringAfter('=')
+                    if (out.isNotBlank() && out != "-") explicitName = sanitizeFileName(out.substringAfterLast('/'))
+                    i++
+                }
+                tok == "-U" || tok == "--user-agent" -> {
+                    userAgent = tokens.getOrNull(i + 1).orEmpty()
+                    i += 2
+                }
+                tok.startsWith("--user-agent=") -> {
+                    userAgent = tok.substringAfter('=')
+                    i++
+                }
+                tok == "--referer" -> {
+                    referer = tokens.getOrNull(i + 1).orEmpty()
+                    i += 2
+                }
+                tok.startsWith("--referer=") -> {
+                    referer = tok.substringAfter('=')
+                    i++
+                }
+                tok == "--header" -> {
+                    applyHeader(tokens.getOrNull(i + 1).orEmpty())
+                    i += 2
+                }
+                tok.startsWith("--header=") -> {
+                    applyHeader(tok.substringAfter('='))
+                    i++
                 }
                 else -> {
                     if (url.isBlank() && isSupportedHttpUrl(tok)) {

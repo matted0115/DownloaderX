@@ -2,6 +2,7 @@ package dev.velox.downloader.ui.navigation
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.webkit.WebView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.tween
@@ -38,8 +39,9 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import android.webkit.WebView
 import dev.velox.downloader.data.model.DownloadTaskEntity
+import dev.velox.downloader.data.model.TaskWithSegments
+import dev.velox.downloader.data.model.UserAgentPreset
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.PdfBoxStudioEngine
 import dev.velox.downloader.ui.DocumentCaptureUiState
@@ -82,16 +84,6 @@ fun VeloxApp(
     val context = LocalContext.current
     val navController = rememberNavController()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val probeState by viewModel.probeState.collectAsStateWithLifecycle()
-    val siteResolveState by viewModel.siteResolveState.collectAsStateWithLifecycle()
-    val batchProbeResults by viewModel.batchProbeResults.collectAsStateWithLifecycle()
-    val isBatchProbing by viewModel.isBatchProbing.collectAsStateWithLifecycle()
-    val articleState by viewModel.articleState.collectAsStateWithLifecycle()
-    val streamState by viewModel.streamState.collectAsStateWithLifecycle()
-    val hashingTaskIds by viewModel.hashingTaskIds.collectAsStateWithLifecycle()
-    val extractingAudioTaskIds by viewModel.extractingAudioTaskIds.collectAsStateWithLifecycle()
-    val remuxingTaskIds by viewModel.remuxingTaskIds.collectAsStateWithLifecycle()
-    val extractingArchiveTaskIds by viewModel.extractingArchiveTaskIds.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val pendingIncomingUrl by viewModel.pendingIncomingUrl.collectAsStateWithLifecycle()
     val browserLaunchUrl by viewModel.browserLaunchUrl.collectAsStateWithLifecycle()
@@ -99,10 +91,6 @@ fun VeloxApp(
     val clipboardProbe by viewModel.clipboardProbe.collectAsStateWithLifecycle()
     val browserHistory by viewModel.browserHistory.collectAsStateWithLifecycle()
     val customModels by viewModel.customModels.collectAsStateWithLifecycle()
-    val documentCaptureState by viewModel.documentCaptureState.collectAsStateWithLifecycle()
-    val modelAnalysisState by viewModel.modelAnalysisState.collectAsStateWithLifecycle()
-    val modelTestResults by viewModel.modelTestResults.collectAsStateWithLifecycle()
-    val testingModelIds by viewModel.testingModelIds.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -205,9 +193,15 @@ fun VeloxApp(
         }
     }
 
+    // Safely dismiss active modal sheets before routing to Browser to prevent Window/Sheet teardown races
     LaunchedEffect(browserLaunchUrl) {
         val url = viewModel.consumeBrowserLaunchUrl()
         if (!url.isNullOrBlank()) {
+            showAddSheet = false
+            addSheetInitialUrl = null
+            showSpeedSheet = false
+            showModelsStudio = false
+            selectedTaskId = null
             activeBrowserUrl = url
             navigateToTab(VeloxTab.BROWSER)
         }
@@ -292,8 +286,8 @@ fun VeloxApp(
                     NavHost(
                         navController = navController,
                         startDestination = DownloadsRoute,
-                        enterTransition = { fadeIn(animationSpec = tween(150)) },
-                        exitTransition = { fadeOut(animationSpec = tween(110)) }
+                        enterTransition = { fadeIn(animationSpec = tween(140)) },
+                        exitTransition = { fadeOut(animationSpec = tween(100)) }
                     ) {
                         composable<DownloadsRoute> {
                             DownloadsScreen(
@@ -400,6 +394,7 @@ fun VeloxApp(
                                 onSetWorkStealing = viewModel::setWorkStealingEnabled,
                                 onSetAutoSiteResolver = viewModel::setAutoSiteResolver,
                                 onSetMirrorRacing = viewModel::setMirrorRacingEnabled,
+                                onSetDohEnabled = viewModel::setDohEnabled,
                                 onSetBufferSizeKb = viewModel::setBufferSizeKb,
                                 onSetWifiOnly = viewModel::setWifiOnly,
                                 onSetPauseOnLowBattery = viewModel::setPauseOnLowBattery,
@@ -458,71 +453,15 @@ fun VeloxApp(
     }
 
     if (showAddSheet) {
-        AddDownloadSheet(
+        ScopedAddDownloadSheet(
+            viewModel = viewModel,
             initialUrl = addSheetInitialUrl,
             defaultSegments = uiState.settings.defaultSegments,
             defaultUserAgent = uiState.settings.defaultUserAgentPreset,
             availableStorageBytes = uiState.availableStorageBytes,
-            probeState = probeState,
-            siteResolveState = siteResolveState,
-            batchProbeResults = batchProbeResults,
-            isBatchProbing = isBatchProbing,
-            onProbeUrl = viewModel::probeUrl,
-            onProbeBatch = viewModel::probeBatchUrls,
-            onResetProbe = viewModel::resetProbe,
-            onResolveSmartSource = viewModel::resolveSmartSource,
-            onClearSiteResolve = viewModel::clearSiteResolveState,
-            onEnqueueResolvedAssets = { assets, segments, priority ->
-                viewModel.enqueueResolvedAssets(assets, segments, priority)
-                showAddSheet = false
-                addSheetInitialUrl = null
-            },
             onImportFile = {
                 showAddSheet = false
                 importFileLauncher.launch(importMimeTypes)
-            },
-            onSaveArticleAsPdf = { url, ua, referer, cookie ->
-                showAddSheet = false
-                addSheetInitialUrl = null
-                viewModel.resetProbe()
-                viewModel.clearSiteResolveState()
-                viewModel.extractArticleFromUrl(url, ua, referer, cookie)
-            },
-            onScanGalleryAndDocs = { url, ua, referer, cookie ->
-                showAddSheet = false
-                addSheetInitialUrl = null
-                viewModel.resetProbe()
-                viewModel.clearSiteResolveState()
-                viewModel.scanUrlForGalleryAndDocs(url, ua, referer, cookie)
-            },
-            onInspectStream = { url, ua, referer, cookie ->
-                showAddSheet = false
-                addSheetInitialUrl = null
-                viewModel.resetProbe()
-                viewModel.clearSiteResolveState()
-                viewModel.inspectStream(url, ua, referer, cookie)
-            },
-            onOpenInBrowser = { targetUrl ->
-                showAddSheet = false
-                addSheetInitialUrl = null
-                viewModel.requestOpenInBrowser(targetUrl)
-            },
-            onSubmit = { rawInput, fileName, segments, userAgent, referer, cookieHeader, checksum, priority, mirrorUrls ->
-                val count = viewModel.enqueueFromInput(
-                    rawUrlInput = rawInput,
-                    explicitFileName = fileName,
-                    segmentCount = segments,
-                    userAgent = userAgent,
-                    referer = referer,
-                    cookieHeader = cookieHeader,
-                    expectedChecksum = checksum,
-                    priority = priority,
-                    extraMirrorUrls = mirrorUrls
-                )
-                if (count > 0) {
-                    showAddSheet = false
-                    addSheetInitialUrl = null
-                }
             },
             onDismiss = {
                 showAddSheet = false
@@ -531,88 +470,26 @@ fun VeloxApp(
         )
     }
 
-    ArticleExportSheet(
-        state = articleState,
-        onExport = viewModel::exportArticle,
-        onDismiss = viewModel::clearArticleState
+    ScopedArticleExportSheet(viewModel = viewModel)
+
+    ScopedStreamQualitySheet(
+        viewModel = viewModel,
+        defaultSegments = uiState.settings.defaultSegments
     )
 
-    StreamQualitySheet(
-        state = streamState,
+    ScopedDocumentCaptureSheet(
+        viewModel = viewModel,
         defaultSegments = uiState.settings.defaultSegments,
-        onConfirmDownload = viewModel::enqueueStreamDownload,
-        onDismiss = viewModel::clearStreamState
+        defaultUserAgentValue = uiState.settings.defaultUserAgentPreset.value,
+        activeBrowserWebView = activeBrowserWebView,
+        activeBrowserUrl = activeBrowserUrl,
+        isOnBrowserTab = currentTab == VeloxTab.BROWSER,
+        onOpenModelsStudio = { showModelsStudio = true }
     )
-
-    if (documentCaptureState !is DocumentCaptureUiState.Idle) {
-        DocumentCaptureSheet(
-            captureState = documentCaptureState,
-            analysisState = modelAnalysisState,
-            aiModels = customModels,
-            canPrintWebView = activeBrowserWebView != null && currentTab == VeloxTab.BROWSER,
-            onPrintWebView = {
-                val wv = activeBrowserWebView
-                if (wv != null) {
-                    val title = wv.title?.ifBlank { activeBrowserUrl.orEmpty() } ?: "DownloaderX_Document"
-                    val ok = PdfBoxStudioEngine.launchWebViewPrintToPdf(context, wv, title)
-                    if (ok) viewModel.clearDocumentCaptureState()
-                    else viewModel.showBanner("Print-to-PDF service unavailable")
-                }
-            },
-            onIsolateArticle = { bundle ->
-                viewModel.clearDocumentCaptureState()
-                if (bundle.htmlSnapshot.isNotBlank()) {
-                    viewModel.extractArticleFromHtml(bundle.htmlSnapshot, bundle.pageUrl)
-                } else {
-                    viewModel.extractArticleFromUrl(
-                        url = bundle.pageUrl,
-                        userAgent = bundle.userAgent.ifBlank { uiState.settings.defaultUserAgentPreset.value },
-                        referer = bundle.referer,
-                        cookieHeader = bundle.cookieHeader
-                    )
-                }
-            },
-            onCompileGalleryToPdf = { bundle, items, options ->
-                viewModel.compileGalleryItemsToPdf(bundle, items, options)
-            },
-            onDownloadGalleryItems = { bundle, items ->
-                viewModel.downloadGalleryItems(bundle, items)
-                viewModel.clearDocumentCaptureState()
-            },
-            onRunAiAnalysis = { bundle, model ->
-                viewModel.analyzeCaptureWithModel(bundle, model)
-            },
-            onDownloadExtractedLinks = { links ->
-                if (links.isNotEmpty()) {
-                    viewModel.enqueueFromInput(
-                        rawUrlInput = links.joinToString("\n"),
-                        explicitFileName = "",
-                        segmentCount = uiState.settings.defaultSegments,
-                        userAgent = uiState.settings.defaultUserAgentPreset.value,
-                        referer = "",
-                        cookieHeader = "",
-                        expectedChecksum = ""
-                    )
-                }
-            },
-            onOpenModelsStudio = { showModelsStudio = true },
-            onDismiss = viewModel::clearDocumentCaptureState
-        )
-    }
 
     if (showModelsStudio) {
-        ModelsStudioSheet(
-            models = customModels,
-            testResults = modelTestResults,
-            testingIds = testingModelIds,
-            onSaveModel = viewModel::saveCustomModel,
-            onDeleteModel = viewModel::deleteCustomModel,
-            onToggleEnabled = viewModel::toggleCustomModelEnabled,
-            onSetDefault = viewModel::setDefaultCustomModel,
-            onTestModel = viewModel::testCustomModel,
-            onExportJson = viewModel::exportModelsJson,
-            onImportJson = viewModel::importModelsJson,
-            onShowToast = viewModel::showBanner,
+        ScopedModelsStudioSheet(
+            viewModel = viewModel,
             onDismiss = { showModelsStudio = false }
         )
     }
@@ -621,41 +498,15 @@ fun VeloxApp(
         uiState.allTasks.firstOrNull { it.task.id == id }
     }
     if (detailItem != null) {
-        TaskDetailSheet(
+        ScopedTaskDetailSheet(
+            viewModel = viewModel,
             item = detailItem,
-            telemetryFlow = viewModel.telemetry,
-            isHashing = detailItem.task.id in hashingTaskIds,
-            isExtractingAudio = detailItem.task.id in extractingAudioTaskIds,
-            isRemuxing = detailItem.task.id in remuxingTaskIds,
-            isExtractingArchive = detailItem.task.id in extractingArchiveTaskIds,
             onOpenFile = { openTaskFile(detailItem.task) },
             onPreviewInApp = {
                 selectedTaskId = null
                 previewTaskId = detailItem.task.id
             },
             onShareFile = { shareTaskFile(detailItem.task) },
-            onPause = { viewModel.pauseTask(detailItem.task.id) },
-            onStopAndSaveLive = { viewModel.stopAndSaveLiveTask(detailItem.task.id) },
-            onResume = { viewModel.resumeTask(detailItem.task.id) },
-            onRetry = { viewModel.retryTask(detailItem.task.id) },
-            onPrioritize = { viewModel.prioritizeTask(detailItem.task.id) },
-            onSetPriority = { priority -> viewModel.setTaskPriority(detailItem.task.id, priority) },
-            onUpdateMirrors = { raw -> viewModel.updateTaskMirrors(detailItem.task.id, raw) },
-            onExtractAudio = { fmt -> viewModel.extractAudioFromTask(detailItem.task.id, fmt) },
-            onRemuxToMp4 = { viewModel.remuxTaskToMp4(detailItem.task.id) },
-            onMuteVideo = { viewModel.muteVideoTask(detailItem.task.id) },
-            onCompressVideo = { preset -> viewModel.compressVideoTask(detailItem.task.id, preset) },
-            onNormalizeAudio = { viewModel.normalizeAudioTask(detailItem.task.id) },
-            onTrimMedia = { start, end -> viewModel.trimMediaTask(detailItem.task.id, start, end) },
-            onExportGif = { start, dur -> viewModel.exportGifFromTask(detailItem.task.id, start, dur) },
-            onCaptureVideoFrame = { ts -> viewModel.captureVideoFrame(detailItem.task.id, ts) },
-            onInspectArchive = viewModel::inspectArchiveTask,
-            onExtractArchive = { viewModel.extractArchiveTask(detailItem.task.id) },
-            onUpdateUrl = { newUrl -> viewModel.updateTaskUrl(detailItem.task.id, newUrl) },
-            onRename = { newName -> viewModel.renameTask(detailItem.task.id, newName) },
-            onVerifyHash = { algo, expected -> viewModel.verifyFileHash(detailItem.task.id, algo, expected) },
-            onInspectLocalMedia = viewModel::inspectLocalMedia,
-            onCopySuccess = viewModel::showBanner,
             onDelete = { deleteFile ->
                 val id = detailItem.task.id
                 selectedTaskId = null
@@ -664,6 +515,262 @@ fun VeloxApp(
             onDismiss = { selectedTaskId = null }
         )
     }
+}
+
+@Composable
+private fun ScopedAddDownloadSheet(
+    viewModel: VeloxViewModel,
+    initialUrl: String?,
+    defaultSegments: Int,
+    defaultUserAgent: UserAgentPreset,
+    availableStorageBytes: Long,
+    onImportFile: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val probeState by viewModel.probeState.collectAsStateWithLifecycle()
+    val siteResolveState by viewModel.siteResolveState.collectAsStateWithLifecycle()
+    val batchProbeResults by viewModel.batchProbeResults.collectAsStateWithLifecycle()
+    val isBatchProbing by viewModel.isBatchProbing.collectAsStateWithLifecycle()
+
+    AddDownloadSheet(
+        initialUrl = initialUrl,
+        defaultSegments = defaultSegments,
+        defaultUserAgent = defaultUserAgent,
+        availableStorageBytes = availableStorageBytes,
+        probeState = probeState,
+        siteResolveState = siteResolveState,
+        batchProbeResults = batchProbeResults,
+        isBatchProbing = isBatchProbing,
+        onProbeUrl = viewModel::probeUrl,
+        onProbeBatch = viewModel::probeBatchUrls,
+        onResetProbe = viewModel::resetProbe,
+        onResolveSmartSource = viewModel::resolveSmartSource,
+        onClearSiteResolve = viewModel::clearSiteResolveState,
+        onEnqueueResolvedAssets = { assets, segments, priority ->
+            viewModel.enqueueResolvedAssets(assets, segments, priority)
+            onDismiss()
+        },
+        onImportFile = onImportFile,
+        onSaveArticleAsPdf = { url, ua, referer, cookie ->
+            onDismiss()
+            viewModel.resetProbe()
+            viewModel.clearSiteResolveState()
+            viewModel.extractArticleFromUrl(url, ua, referer, cookie)
+        },
+        onScanGalleryAndDocs = { url, ua, referer, cookie ->
+            onDismiss()
+            viewModel.resetProbe()
+            viewModel.clearSiteResolveState()
+            viewModel.scanUrlForGalleryAndDocs(url, ua, referer, cookie)
+        },
+        onInspectStream = { url, ua, referer, cookie ->
+            onDismiss()
+            viewModel.resetProbe()
+            viewModel.clearSiteResolveState()
+            viewModel.inspectStream(url, ua, referer, cookie)
+        },
+        onOpenInBrowser = { targetUrl ->
+            onDismiss()
+            viewModel.requestOpenInBrowser(targetUrl)
+        },
+        onSubmit = { rawInput, fileName, segments, userAgent, referer, cookieHeader, checksum, priority, mirrorUrls, allowRawHtml ->
+            val count = viewModel.enqueueFromInput(
+                rawUrlInput = rawInput,
+                explicitFileName = fileName,
+                segmentCount = segments,
+                userAgent = userAgent,
+                referer = referer,
+                cookieHeader = cookieHeader,
+                expectedChecksum = checksum,
+                priority = priority,
+                extraMirrorUrls = mirrorUrls,
+                allowRawHtml = allowRawHtml
+            )
+            if (count > 0) {
+                onDismiss()
+            }
+        },
+        onDismiss = onDismiss
+    )
+}
+
+@Composable
+private fun ScopedArticleExportSheet(viewModel: VeloxViewModel) {
+    val articleState by viewModel.articleState.collectAsStateWithLifecycle()
+    ArticleExportSheet(
+        state = articleState,
+        onExport = viewModel::exportArticle,
+        onDismiss = viewModel::clearArticleState
+    )
+}
+
+@Composable
+private fun ScopedStreamQualitySheet(
+    viewModel: VeloxViewModel,
+    defaultSegments: Int
+) {
+    val streamState by viewModel.streamState.collectAsStateWithLifecycle()
+    StreamQualitySheet(
+        state = streamState,
+        defaultSegments = defaultSegments,
+        onConfirmDownload = viewModel::enqueueStreamDownload,
+        onDismiss = viewModel::clearStreamState
+    )
+}
+
+@Composable
+private fun ScopedDocumentCaptureSheet(
+    viewModel: VeloxViewModel,
+    defaultSegments: Int,
+    defaultUserAgentValue: String,
+    activeBrowserWebView: WebView?,
+    activeBrowserUrl: String?,
+    isOnBrowserTab: Boolean,
+    onOpenModelsStudio: () -> Unit
+) {
+    val context = LocalContext.current
+    val documentCaptureState by viewModel.documentCaptureState.collectAsStateWithLifecycle()
+    if (documentCaptureState is DocumentCaptureUiState.Idle) return
+
+    val modelAnalysisState by viewModel.modelAnalysisState.collectAsStateWithLifecycle()
+    val customModels by viewModel.customModels.collectAsStateWithLifecycle()
+
+    DocumentCaptureSheet(
+        captureState = documentCaptureState,
+        analysisState = modelAnalysisState,
+        aiModels = customModels,
+        canPrintWebView = activeBrowserWebView != null && isOnBrowserTab,
+        onPrintWebView = {
+            if (activeBrowserWebView != null) {
+                val title = activeBrowserWebView.title?.ifBlank { activeBrowserUrl.orEmpty() }
+                    ?: "DownloaderX_Document"
+                val ok = PdfBoxStudioEngine.launchWebViewPrintToPdf(context, activeBrowserWebView, title)
+                if (ok) viewModel.clearDocumentCaptureState()
+                else viewModel.showBanner("Print-to-PDF service unavailable")
+            }
+        },
+        onIsolateArticle = { bundle ->
+            viewModel.clearDocumentCaptureState()
+            if (bundle.htmlSnapshot.isNotBlank()) {
+                viewModel.extractArticleFromHtml(bundle.htmlSnapshot, bundle.pageUrl)
+            } else {
+                viewModel.extractArticleFromUrl(
+                    url = bundle.pageUrl,
+                    userAgent = bundle.userAgent.ifBlank { defaultUserAgentValue },
+                    referer = bundle.referer,
+                    cookieHeader = bundle.cookieHeader
+                )
+            }
+        },
+        onCompileGalleryToPdf = { bundle, items, options ->
+            viewModel.compileGalleryItemsToPdf(bundle, items, options)
+        },
+        onDownloadGalleryItems = { bundle, items ->
+            viewModel.downloadGalleryItems(bundle, items)
+            viewModel.clearDocumentCaptureState()
+        },
+        onRunAiAnalysis = { bundle, model ->
+            viewModel.analyzeCaptureWithModel(bundle, model)
+        },
+        onDownloadExtractedLinks = { links ->
+            if (links.isNotEmpty()) {
+                viewModel.enqueueFromInput(
+                    rawUrlInput = links.joinToString("\n"),
+                    explicitFileName = "",
+                    segmentCount = defaultSegments,
+                    userAgent = defaultUserAgentValue,
+                    referer = "",
+                    cookieHeader = "",
+                    expectedChecksum = ""
+                )
+            }
+        },
+        onOpenModelsStudio = onOpenModelsStudio,
+        onDismiss = viewModel::clearDocumentCaptureState
+    )
+}
+
+@Composable
+private fun ScopedModelsStudioSheet(
+    viewModel: VeloxViewModel,
+    onDismiss: () -> Unit
+) {
+    val customModels by viewModel.customModels.collectAsStateWithLifecycle()
+    val modelTestResults by viewModel.modelTestResults.collectAsStateWithLifecycle()
+    val testingModelIds by viewModel.testingModelIds.collectAsStateWithLifecycle()
+
+    ModelsStudioSheet(
+        models = customModels,
+        testResults = modelTestResults,
+        testingIds = testingModelIds,
+        onSaveModel = viewModel::saveCustomModel,
+        onDeleteModel = viewModel::deleteCustomModel,
+        onToggleEnabled = viewModel::toggleCustomModelEnabled,
+        onSetDefault = viewModel::setDefaultCustomModel,
+        onTestModel = viewModel::testCustomModel,
+        onExportJson = viewModel::exportModelsJson,
+        onImportJson = viewModel::importModelsJson,
+        onShowToast = viewModel::showBanner,
+        onDismiss = onDismiss
+    )
+}
+
+@Composable
+private fun ScopedTaskDetailSheet(
+    viewModel: VeloxViewModel,
+    item: TaskWithSegments,
+    onOpenFile: () -> Unit,
+    onPreviewInApp: () -> Unit,
+    onShareFile: () -> Unit,
+    onDelete: (Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val hashingTaskIds by viewModel.hashingTaskIds.collectAsStateWithLifecycle()
+    val extractingAudioTaskIds by viewModel.extractingAudioTaskIds.collectAsStateWithLifecycle()
+    val remuxingTaskIds by viewModel.remuxingTaskIds.collectAsStateWithLifecycle()
+    val extractingArchiveTaskIds by viewModel.extractingArchiveTaskIds.collectAsStateWithLifecycle()
+    val pdfProcessingTaskIds by viewModel.pdfProcessingTaskIds.collectAsStateWithLifecycle()
+
+    val taskId = item.task.id
+    TaskDetailSheet(
+        item = item,
+        telemetryFlow = viewModel.telemetry,
+        isHashing = taskId in hashingTaskIds,
+        isExtractingAudio = taskId in extractingAudioTaskIds,
+        isRemuxing = taskId in remuxingTaskIds,
+        isExtractingArchive = taskId in extractingArchiveTaskIds,
+        isProcessingPdf = taskId in pdfProcessingTaskIds,
+        onOpenFile = onOpenFile,
+        onPreviewInApp = onPreviewInApp,
+        onShareFile = onShareFile,
+        onPause = { viewModel.pauseTask(taskId) },
+        onStopAndSaveLive = { viewModel.stopAndSaveLiveTask(taskId) },
+        onResume = { viewModel.resumeTask(taskId) },
+        onRetry = { viewModel.retryTask(taskId) },
+        onPrioritize = { viewModel.prioritizeTask(taskId) },
+        onSetPriority = { priority -> viewModel.setTaskPriority(taskId, priority) },
+        onUpdateMirrors = { raw -> viewModel.updateTaskMirrors(taskId, raw) },
+        onExtractAudio = { fmt -> viewModel.extractAudioFromTask(taskId, fmt) },
+        onRemuxToMp4 = { viewModel.remuxTaskToMp4(taskId) },
+        onMuteVideo = { viewModel.muteVideoTask(taskId) },
+        onCompressVideo = { preset -> viewModel.compressVideoTask(taskId, preset) },
+        onNormalizeAudio = { viewModel.normalizeAudioTask(taskId) },
+        onTrimMedia = { start, end -> viewModel.trimMediaTask(taskId, start, end) },
+        onExportGif = { start, dur -> viewModel.exportGifFromTask(taskId, start, dur) },
+        onCaptureVideoFrame = { ts -> viewModel.captureVideoFrame(taskId, ts) },
+        onInspectArchive = viewModel::inspectArchiveTask,
+        onExtractArchive = { viewModel.extractArchiveTask(taskId) },
+        onInspectPdf = viewModel::inspectPdfTask,
+        onExtractPdfText = { viewModel.extractPdfTextFromTask(taskId) },
+        onSplitPdfPages = { range -> viewModel.splitPdfTask(taskId, range) },
+        onUpdateUrl = { newUrl -> viewModel.updateTaskUrl(taskId, newUrl) },
+        onRename = { newName -> viewModel.renameTask(taskId, newName) },
+        onVerifyHash = { algo, expected -> viewModel.verifyFileHash(taskId, algo, expected) },
+        onInspectLocalMedia = viewModel::inspectLocalMedia,
+        onCopySuccess = viewModel::showBanner,
+        onDelete = onDelete,
+        onDismiss = onDismiss
+    )
 }
 
 @Composable

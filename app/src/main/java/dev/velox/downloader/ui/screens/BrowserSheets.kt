@@ -63,7 +63,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -97,6 +96,7 @@ import dev.velox.downloader.data.model.SniffedResource
 import dev.velox.downloader.ui.components.CategoryIconBadge
 import dev.velox.downloader.ui.components.FormatUtils
 import dev.velox.downloader.ui.components.OneUiSurfaceCard
+import dev.velox.downloader.ui.components.veloxTextFieldColors
 import dev.velox.downloader.ui.theme.VeloxColors
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -999,15 +999,7 @@ internal fun CapturedDownloadSheet(
                 label = { Text("File Name", color = VeloxColors.TextSecondary) },
                 singleLine = true,
                 shape = RoundedCornerShape(18.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = VeloxColors.CyanPrimary,
-                    unfocusedBorderColor = VeloxColors.HairlineBorder,
-                    focusedContainerColor = VeloxColors.ObsidianCard,
-                    unfocusedContainerColor = VeloxColors.ObsidianCard,
-                    focusedTextColor = VeloxColors.TextPrimary,
-                    unfocusedTextColor = VeloxColors.TextPrimary,
-                    cursorColor = VeloxColors.CyanPrimary
-                ),
+                colors = veloxTextFieldColors(),
                 modifier = Modifier.fillMaxWidth()
             )
 

@@ -1,14 +1,9 @@
 # DownloaderX ProGuard / R8 Rules
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod, JavascriptInterface
 
-# Preserve WebView JavaScript capture bridge methods & annotations
+# Preserve WebView JavaScript capture bridge class, methods & annotations
+-keep class dev.velox.downloader.engine.DownloaderXJsBridge { *; }
 -keepclassmembers class * {
-    @android.webkit.JavascriptInterface <methods>;
-}
--keep class dev.velox.downloader.ui.screens.** {
-    @android.webkit.JavascriptInterface <methods>;
-}
--keepclassmembers class dev.velox.downloader.ui.screens.** {
     @android.webkit.JavascriptInterface <methods>;
 }
 

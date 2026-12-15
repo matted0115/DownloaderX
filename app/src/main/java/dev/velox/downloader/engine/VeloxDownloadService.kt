@@ -101,12 +101,20 @@ class VeloxDownloadService : Service() {
                 subtitle = if (intent?.action == ACTION_PAUSE_ALL) "Pausing transfers…" else "Starting multi-connection transfer…",
                 progressPercent = -1
             )
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                initialNotification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
+            val started = runCatching {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    initialNotification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+                true
+            }.getOrDefault(false)
+            if (!started) {
+                running.set(false)
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
             inForeground = true
         }
 
@@ -283,7 +291,7 @@ class VeloxDownloadService : Service() {
         inForeground = false
         idleStopJob?.cancel()
         releaseTransferLocks()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
 

@@ -194,15 +194,12 @@ private fun NativePdfPreview(task: DownloadTaskEntity) {
 
     DisposableEffect(task.id) {
         onDispose {
+            renderedBitmap = null
             pdfSession.getOrNull()?.let { (pfd, renderer, lock) ->
                 synchronized(lock) {
                     runCatching { renderer.close() }
                     runCatching { pfd.close() }
                 }
-            }
-            renderedBitmap?.let { bmp ->
-                renderedBitmap = null
-                if (!bmp.isRecycled) bmp.recycle()
             }
         }
     }
@@ -239,12 +236,9 @@ private fun NativePdfPreview(task: DownloadTaskEntity) {
             }
         }
         result.onSuccess { (count, bmp) ->
-            val old = renderedBitmap
             pageCount = count
+            // Never call old.recycle() manually while Compose/HWUI RenderThread may still draw the previous frame
             renderedBitmap = bmp
-            if (old != null && old !== bmp && !old.isRecycled) {
-                old.recycle()
-            }
         }.onFailure { err ->
             errorMsg = err.message ?: "Unable to render PDF"
         }
@@ -297,40 +291,57 @@ private fun NativePdfPreview(task: DownloadTaskEntity) {
         }
 
         if (pageCount > 1) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(VeloxColors.ObsidianSurface)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
             ) {
-                IconButton(
-                    onClick = { if (pageIndex > 0) pageIndex-- },
-                    enabled = pageIndex > 0,
-                    modifier = Modifier.size(48.dp)
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = "Previous page",
-                        tint = if (pageIndex > 0) VeloxColors.TextPrimary else VeloxColors.TextTertiary
+                if (pageCount >= 4) {
+                    Slider(
+                        value = pageIndex.toFloat(),
+                        onValueChange = { pageIndex = it.toInt().coerceIn(0, pageCount - 1) },
+                        valueRange = 0f..(pageCount - 1).toFloat(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = VeloxColors.CyanPrimary,
+                            activeTrackColor = VeloxColors.CyanPrimary,
+                            inactiveTrackColor = VeloxColors.ObsidianElevated
+                        ),
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
-                Text(
-                    text = "Page ${pageIndex + 1} of $pageCount",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = VeloxColors.TextPrimary
-                )
-                IconButton(
-                    onClick = { if (pageIndex < pageCount - 1) pageIndex++ },
-                    enabled = pageIndex < pageCount - 1,
-                    modifier = Modifier.size(48.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        Icons.AutoMirrored.Rounded.ArrowForward,
-                        contentDescription = "Next page",
-                        tint = if (pageIndex < pageCount - 1) VeloxColors.TextPrimary else VeloxColors.TextTertiary
+                    IconButton(
+                        onClick = { if (pageIndex > 0) pageIndex-- },
+                        enabled = pageIndex > 0,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Previous page",
+                            tint = if (pageIndex > 0) VeloxColors.TextPrimary else VeloxColors.TextTertiary
+                        )
+                    }
+                    Text(
+                        text = "Page ${pageIndex + 1} of $pageCount",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = VeloxColors.TextPrimary
                     )
+                    IconButton(
+                        onClick = { if (pageIndex < pageCount - 1) pageIndex++ },
+                        enabled = pageIndex < pageCount - 1,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.ArrowForward,
+                            contentDescription = "Next page",
+                            tint = if (pageIndex < pageCount - 1) VeloxColors.TextPrimary else VeloxColors.TextTertiary
+                        )
+                    }
                 }
             }
         }
@@ -547,10 +558,7 @@ private fun NativeImagePreview(task: DownloadTaskEntity) {
 
     DisposableEffect(task.id) {
         onDispose {
-            bitmap?.let { bmp ->
-                bitmap = null
-                if (!bmp.isRecycled) bmp.recycle()
-            }
+            bitmap = null
         }
     }
 
@@ -571,9 +579,7 @@ private fun NativeImagePreview(task: DownloadTaskEntity) {
             }
         }
         res.onSuccess { bmp ->
-            val old = bitmap
             bitmap = bmp
-            if (old != null && old !== bmp && !old.isRecycled) old.recycle()
         }.onFailure { errorMsg = it.message ?: "Unable to decode image" }
     }
 

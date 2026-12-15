@@ -14,6 +14,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -71,7 +73,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -100,6 +101,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.velox.downloader.BuildConfig
 import dev.velox.downloader.R
 import dev.velox.downloader.data.model.CategoryClassifier
 import dev.velox.downloader.data.model.DownloadStatus
@@ -835,14 +837,17 @@ private fun DownloadsHeader(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(VeloxColors.ObsidianElevated)
-                                .border(0.75.dp, VeloxColors.LuminousBorder, RoundedCornerShape(8.dp))
+                                .background(VeloxColors.CyanContainer)
+                                .border(0.67.dp, VeloxColors.CyanPrimary.copy(alpha = 0.42f), RoundedCornerShape(8.dp))
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
                         ) {
+                            val displayVersion = remember {
+                                BuildConfig.VERSION_NAME.substringBeforeLast('.', BuildConfig.VERSION_NAME)
+                            }
                             Text(
-                                text = "7.0",
+                                text = "v$displayVersion",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = VeloxColors.SkyGlow,
+                                color = VeloxColors.CyanPrimary,
                                 fontWeight = FontWeight.Bold
                             )
                         }
@@ -1400,6 +1405,7 @@ private data class CardAction(
     val onClick: () -> Unit
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EmptyTransfersState(
     hasAnyTasks: Boolean,
@@ -1493,16 +1499,16 @@ private fun EmptyTransfersState(
             Spacer(modifier = Modifier.height(if (isWideScreen) 14.dp else 18.dp))
 
             if (!hasAnyTasks) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
-                    listOf("32x TCP", "Mirror Race", "FFmpeg", "PDFBox", "ARM64").forEach { spec ->
+                    listOf("32x TCP", "DoH 1.1.1.1", "Mirror Race", "FFmpeg", "PDFBox", "ARM64").forEach { spec ->
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(percent = 50))
                                 .background(VeloxColors.ObsidianCard)
-                                .border(0.75.dp, VeloxColors.LuminousBorder, RoundedCornerShape(percent = 50))
+                                .border(0.67.dp, VeloxColors.LuminousBorder, RoundedCornerShape(percent = 50))
                                 .padding(horizontal = 9.dp, vertical = 5.dp)
                         ) {
                             Text(

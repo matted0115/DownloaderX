@@ -85,7 +85,8 @@ data class BatchEnqueueItem(
     val expectedChecksum: String = "",
     val preProbed: ProbeResult? = null,
     val priority: Int = 0,
-    val mirrorUrls: List<String> = emptyList()
+    val mirrorUrls: List<String> = emptyList(),
+    val allowRawHtml: Boolean = false
 )
 
 /**
@@ -212,7 +213,12 @@ class VeloxDownloadEngine(
                 val prevLimit = currentSettings.globalSpeedLimitKbps
                 val prevConcurrent = currentSettings.maxConcurrentTasks
                 val prevWifiOnly = currentSettings.wifiOnly
+                val prevDoh = currentSettings.dohEnabled
                 currentSettings = settings
+                if (prevDoh != settings.dohEnabled) {
+                    fastDns.dohEnabled = settings.dohEnabled
+                    fastDns.clearCache()
+                }
                 if (prevLimit != settings.globalSpeedLimitKbps) {
                     limiter.setLimitKbps(settings.globalSpeedLimitKbps)
                 }
@@ -554,32 +560,45 @@ class VeloxDownloadEngine(
 
     private suspend fun insertSingleDownload(item: BatchEnqueueItem): Long {
         val rawTrimmed = item.url.trim()
-        val cleanUrl = if (currentSettings.autoSiteResolver) {
+        val cleanUrl = if (!item.allowRawHtml && currentSettings.autoSiteResolver) {
             siteResolver.normalizeDirectUrl(rawTrimmed).first
         } else {
             rawTrimmed
         }
         val probed = item.preProbed
-        val isHls = probed?.isHlsStream ?: CategoryClassifier.isHlsUrlOrMime(cleanUrl)
-        val isDash = !isHls && (probed?.isDashStream ?: CategoryClassifier.isDashUrlOrMime(cleanUrl))
-        val isLive = probed?.isLiveProtocol ?: CategoryClassifier.isLiveStreamProtocolUrl(cleanUrl)
+        val isHls = !item.allowRawHtml && (probed?.isHlsStream ?: CategoryClassifier.isHlsUrlOrMime(cleanUrl))
+        val isDash = !item.allowRawHtml && !isHls && (probed?.isDashStream ?: CategoryClassifier.isDashUrlOrMime(cleanUrl))
+        val isLive = !item.allowRawHtml && (probed?.isLiveProtocol ?: CategoryClassifier.isLiveStreamProtocolUrl(cleanUrl))
 
         val rawFileName = when {
             item.explicitFileName.isNotBlank() -> UrlParser.sanitizeFileName(item.explicitFileName)
             probed != null && probed.suggestedFileName.isNotBlank() -> UrlParser.sanitizeFileName(probed.suggestedFileName)
             else -> UrlParser.extractFileName(cleanUrl)
         }.let { name ->
-            if ((isHls || isDash || isLive) && !name.substringAfterLast('.', "").lowercase(Locale.US)
-                    .let { it in setOf("mp4", "mkv", "webm", "ts", "m4a") }
-            ) {
-                "${name.substringBeforeLast('.')}.mp4"
-            } else name
+            when {
+                item.allowRawHtml -> {
+                    val trimmedBase = name.substringBeforeLast('.').trim().trim('.')
+                    if (trimmedBase.isBlank()) "webpage_${System.currentTimeMillis() % 100000}.html"
+                    else if (name.endsWith(".html", true) || name.endsWith(".htm", true)) name
+                    else "$trimmedBase.html"
+                }
+                (isHls || isDash || isLive) && !name.substringAfterLast('.', "").lowercase(Locale.US)
+                    .let { it in setOf("mp4", "mkv", "webm", "ts", "m4a") } -> {
+                    "${name.substringBeforeLast('.')}.mp4"
+                }
+                else -> name
+            }
         }
 
         val uniqueName = storage.resolveUniqueFileName(rawFileName)
         val targetFile = storage.confinedTargetFile(uniqueName)
-        val mime = storage.resolveCleanMimeType(uniqueName, probed?.mimeType)
+        val mime = if (item.allowRawHtml) {
+            "text/html"
+        } else {
+            storage.resolveCleanMimeType(uniqueName, probed?.mimeType)
+        }
         val category = when {
+            item.allowRawHtml -> DownloadCategory.DOCUMENT
             isHls || isDash || isLive -> DownloadCategory.VIDEO
             probed != null -> probed.category
             else -> CategoryClassifier.classify(uniqueName, mime)
@@ -599,8 +618,8 @@ class VeloxDownloadEngine(
                 status = DownloadStatus.QUEUED,
                 totalBytes = probed?.contentLength ?: -1L,
                 downloadedBytes = 0L,
-                segmentCount = item.segmentCount.coerceIn(1, 32),
-                supportsRanges = probed?.supportsRanges ?: false,
+                segmentCount = if (item.allowRawHtml) 1 else item.segmentCount.coerceIn(1, 32),
+                supportsRanges = if (item.allowRawHtml) false else (probed?.supportsRanges ?: false),
                 etag = probed?.etag.orEmpty(),
                 mimeType = mime,
                 savePath = targetFile.absolutePath,
@@ -771,7 +790,10 @@ class VeloxDownloadEngine(
 
         // Probe fresh tasks that lack metadata (not yet probed or live/stream)
         val isLiveProtocol = CategoryClassifier.isLiveStreamProtocolUrl(task.finalUrl.ifBlank { task.url })
-        if (!isLiveProtocol && !task.isHlsStream && !task.isDashStream && task.downloadedBytes == 0L && task.totalBytes <= 0L) {
+        val isExplicitRawHtml = task.fileName.endsWith(".html", ignoreCase = true) ||
+            task.fileName.endsWith(".htm", ignoreCase = true) ||
+            task.mimeType.equals("text/html", ignoreCase = true)
+        if (!isLiveProtocol && !isExplicitRawHtml && !task.isHlsStream && !task.isDashStream && task.downloadedBytes == 0L && task.totalBytes <= 0L) {
             dao.updateTaskStatus(task.id, DownloadStatus.PROBING, "")
             val probed = probeUrl(
                 rawUrl = task.finalUrl.ifBlank { task.url },
@@ -1466,6 +1488,86 @@ class VeloxDownloadEngine(
                 pdfBoxStudio.inspectPdf(file)
             }
         }.getOrDefault(PdfInspectionInfo())
+    }
+
+    suspend fun extractPdfTextFromTask(taskId: Long): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val task = dao.getTaskById(taskId) ?: error("Download not found")
+            require(task.status == DownloadStatus.COMPLETED && task.fileName.endsWith(".pdf", ignoreCase = true)) {
+                "Select a completed PDF document"
+            }
+            val settings = preferences.settingsFlow.first()
+            val base = UrlParser.sanitizeFileName(task.fileName.substringBeforeLast('.').ifBlank { "document" })
+            val uniqueName = storage.resolveUniqueFileName("${base}_text.txt")
+            val targetFile = storage.confinedTargetFile(uniqueName)
+            val writtenBytes = storage.withReadableLocalFile(task.savePath, task.mediaStoreUri, task.fileName) { srcFile ->
+                pdfBoxStudio.extractFullTextToFile(srcFile, targetFile)
+            }
+            val (finalPath, mediaUri) = storage.finalizeCompletedFile(
+                privateFile = targetFile,
+                displayName = uniqueName,
+                mimeType = "text/plain",
+                exportToPublicDownloads = settings.exportToPublicDownloads
+            )
+            val entity = DownloadTaskEntity(
+                url = "local://pdfbox/text/$uniqueName",
+                finalUrl = "local://pdfbox/text/$uniqueName",
+                fileName = uniqueName,
+                category = DownloadCategory.DOCUMENT,
+                status = DownloadStatus.COMPLETED,
+                totalBytes = writtenBytes,
+                downloadedBytes = writtenBytes,
+                segmentCount = 1,
+                mimeType = "text/plain",
+                savePath = finalPath,
+                mediaStoreUri = mediaUri,
+                completedAt = System.currentTimeMillis()
+            )
+            entity.copy(id = dao.insertTask(entity))
+        }
+    }
+
+    suspend fun splitPdfTask(taskId: Long, pageRangeExpression: String): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val task = dao.getTaskById(taskId) ?: error("Download not found")
+            require(task.status == DownloadStatus.COMPLETED && task.fileName.endsWith(".pdf", ignoreCase = true)) {
+                "Select a completed PDF document"
+            }
+            val settings = preferences.settingsFlow.first()
+            val base = UrlParser.sanitizeFileName(task.fileName.substringBeforeLast('.').ifBlank { "document" })
+            val safeRangeTag = pageRangeExpression.trim().replace(Regex("""[^0-9,-]"""), "").take(18).ifBlank { "pages" }
+            val uniqueName = storage.resolveUniqueFileName("${base}_p${safeRangeTag}.pdf")
+            val targetFile = storage.confinedTargetFile(uniqueName)
+            val writtenBytes = storage.withReadableLocalFile(task.savePath, task.mediaStoreUri, task.fileName) { srcFile ->
+                pdfBoxStudio.splitPdfPages(
+                    sourceFile = srcFile,
+                    pageRangeExpression = pageRangeExpression,
+                    outputFile = targetFile,
+                    title = "${base} (Pages $safeRangeTag)"
+                )
+            }
+            val (finalPath, mediaUri) = storage.finalizeCompletedFile(
+                privateFile = targetFile,
+                displayName = uniqueName,
+                mimeType = "application/pdf",
+                exportToPublicDownloads = settings.exportToPublicDownloads
+            )
+            val entity = DownloadTaskEntity(
+                url = "local://pdfbox/split/$uniqueName",
+                finalUrl = "local://pdfbox/split/$uniqueName",
+                fileName = uniqueName,
+                category = DownloadCategory.DOCUMENT,
+                status = DownloadStatus.COMPLETED,
+                totalBytes = writtenBytes,
+                downloadedBytes = writtenBytes,
+                segmentCount = 1,
+                mimeType = "application/pdf",
+                savePath = finalPath,
+                mediaStoreUri = mediaUri,
+                completedAt = System.currentTimeMillis()
+            )
+            entity.copy(id = dao.insertTask(entity))
+        }
     }
 
     suspend fun testCustomModel(model: CustomModelEntity): ModelConnectionTestResult =

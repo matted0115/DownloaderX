@@ -59,7 +59,8 @@ class SiteResolverEngine(
         val parsed = url.trim().toHttpUrlOrNull() ?: return false
         val host = parsed.host.lowercase(Locale.US)
         val path = parsed.encodedPath.lowercase(Locale.US)
-        return ((host == "github.com" || host == "www.github.com") && path.contains("/releases")) ||
+        return ((host == "github.com" || host == "www.github.com") && (path.contains("/releases") || parsed.pathSegments.filter { it.isNotBlank() }.size == 2)) ||
+            ((host == "archive.org" || host == "www.archive.org") && path.startsWith("/details/")) ||
             path.endsWith(".rss") ||
             path.endsWith(".atom") ||
             path.endsWith(".xml") ||
@@ -69,6 +70,10 @@ class SiteResolverEngine(
             host == "drive.google.com" ||
             host == "www.dropbox.com" ||
             host == "dropbox.com" ||
+            host == "commons.wikimedia.org" ||
+            host == "sourceforge.net" ||
+            host == "gist.github.com" ||
+            host == "pastebin.com" ||
             ((host == "github.com" || host == "huggingface.co") && path.contains("/blob/"))
     }
 
@@ -80,9 +85,14 @@ class SiteResolverEngine(
             val trimmed = rawUrl.trim()
             require(UrlParser.isSupportedHttpUrl(trimmed)) { "Enter a valid http:// or https:// URL" }
 
-            // 1) Check GitHub Releases API
+            // 1) Check GitHub Releases API (supports /releases, /releases/tag/X, and repo root /owner/repo)
             parseGitHubReleaseTarget(trimmed)?.let { target ->
                 return@runCatching fetchGitHubReleaseAssets(target, userAgent)
+            }
+
+            // 1b) Check Internet Archive (/details/<identifier>) metadata API
+            parseArchiveOrgIdentifier(trimmed)?.let { identifier ->
+                return@runCatching fetchArchiveOrgAssets(identifier, userAgent)
             }
 
             // 2) Instant direct-link rewrite (GitHub blob, HuggingFace, Dropbox, Drive, GitLab)
@@ -154,11 +164,77 @@ class SiteResolverEngine(
         val host = parsed.host.lowercase(Locale.US)
         if (host != "github.com" && host != "www.github.com") return null
         val segs = parsed.pathSegments.filter { it.isNotBlank() }
+        if (segs.size == 2) {
+            return GitHubReleaseTarget(segs[0], segs[1], null)
+        }
         if (segs.size < 3 || !segs[2].equals("releases", ignoreCase = true)) return null
         val owner = segs[0]
         val repo = segs[1]
         val tag = if (segs.size >= 5 && segs[3].equals("tag", ignoreCase = true)) segs[4] else null
         return GitHubReleaseTarget(owner, repo, tag)
+    }
+
+    private fun parseArchiveOrgIdentifier(url: String): String? {
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        val host = parsed.host.lowercase(Locale.US)
+        if (host != "archive.org" && host != "www.archive.org") return null
+        val segs = parsed.pathSegments.filter { it.isNotBlank() }
+        if (segs.size >= 2 && segs[0].equals("details", ignoreCase = true)) {
+            return segs[1]
+        }
+        return null
+    }
+
+    private fun fetchArchiveOrgAssets(
+        identifier: String,
+        userAgent: String
+    ): SiteResolutionResult {
+        val metaUrl = "https://archive.org/metadata/$identifier"
+        val req = Request.Builder()
+            .url(metaUrl)
+            .get()
+            .header("User-Agent", userAgent)
+            .header("Accept", "application/json")
+            .build()
+
+        standardClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Internet Archive API returned HTTP ${resp.code}")
+            val root = JSONObject(resp.body?.string().orEmpty())
+            val meta = root.optJSONObject("metadata")
+            val title = meta?.optString("title").orEmpty().ifBlank { identifier }
+            val filesArr = root.optJSONArray("files") ?: JSONArray()
+            val items = mutableListOf<ResolvedAssetItem>()
+            val skippedFormats = setOf("metadata", "item tile", "archive bittorrent", "thumb", "thumbnail")
+
+            for (i in 0 until filesArr.length()) {
+                val f = filesArr.optJSONObject(i) ?: continue
+                val rawName = f.optString("name").trim()
+                if (rawName.isBlank() || rawName.endsWith("_meta.xml") || rawName.endsWith("_files.xml") || rawName.endsWith(".torrent")) continue
+                val format = f.optString("format").trim().lowercase(Locale.US)
+                if (format in skippedFormats) continue
+                val size = f.optString("size").toLongOrNull() ?: f.optLong("size", -1L)
+                val encodedPath = rawName.split('/').joinToString("/") { seg ->
+                    java.net.URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
+                }
+                val dlUrl = "https://archive.org/download/$identifier/$encodedPath"
+                val cleanFile = UrlParser.sanitizeFileName(rawName.substringAfterLast('/'))
+                items.add(
+                    ResolvedAssetItem(
+                        title = if (format.isNotBlank()) "$cleanFile ($format)" else cleanFile,
+                        url = dlUrl,
+                        fileName = cleanFile,
+                        sizeBytes = size,
+                        category = dev.velox.downloader.data.model.CategoryClassifier.classify(cleanFile)
+                    )
+                )
+                if (items.size >= 80) break
+            }
+            return SiteResolutionResult(
+                sourceLabel = "Internet Archive",
+                collectionTitle = title,
+                assets = items.sortedByDescending { it.sizeBytes }
+            )
+        }
     }
 
     private fun fetchGitHubReleaseAssets(
@@ -448,6 +524,33 @@ class SiteResolverEngine(
                 }
             }
 
+            if ((host == "sourceforge.net" || host == "www.sourceforge.net") && path.contains("/files/") && !path.endsWith("/download")) {
+                val direct = trimmed.trimEnd('/') + "/download"
+                return direct to "SourceForge -> Direct Mirror"
+            }
+
+            if (host == "commons.wikimedia.org" && path.startsWith("/wiki/File:")) {
+                val fileName = path.removePrefix("/wiki/File:")
+                if (fileName.isNotBlank()) {
+                    val direct = "https://commons.wikimedia.org/wiki/Special:FilePath/$fileName"
+                    return direct to "Wikimedia Commons -> Original File"
+                }
+            }
+
+            if (host == "pastebin.com" && !path.startsWith("/raw/")) {
+                val segs = parsed.pathSegments.filter { it.isNotBlank() }
+                if (segs.size == 1 && segs[0].length in 6..12) {
+                    return "https://pastebin.com/raw/${segs[0]}" to "Pastebin -> Raw Text"
+                }
+            }
+
+            if (host == "gist.github.com" && !path.endsWith("/raw")) {
+                val segs = parsed.pathSegments.filter { it.isNotBlank() }
+                if (segs.size == 2) {
+                    return "https://gist.githubusercontent.com/${segs[0]}/${segs[1]}/raw" to "GitHub Gist -> Raw File"
+                }
+            }
+
             if (parsed.querySize > 0) {
                 var stripped = false
                 val builder = parsed.newBuilder()
@@ -471,11 +574,13 @@ class SiteResolverEngine(
             val host = parsed.host.lowercase(Locale.US)
             val path = parsed.encodedPath.lowercase(Locale.US)
             val isGitHubRelease = (host == "github.com" || host == "www.github.com") &&
-                (path.contains("/releases") || parsed.pathSegments.size == 2)
+                (path.contains("/releases") || parsed.pathSegments.filter { it.isNotBlank() }.size == 2)
+            val isArchiveOrg = (host == "archive.org" || host == "www.archive.org") &&
+                path.startsWith("/details/")
             val isFeedOrPlaylist = path.endsWith(".rss") || path.endsWith(".xml") ||
                 path.endsWith(".atom") || path.endsWith(".pls") || path.endsWith(".m3u") ||
                 path.contains("/feed") || path.contains("/rss")
-            return isGitHubRelease || isFeedOrPlaylist
+            return isGitHubRelease || isArchiveOrg || isFeedOrPlaylist
         }
     }
 }

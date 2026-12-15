@@ -93,7 +93,7 @@ class PdfBoxStudioEngine(
                 document.documentInformation = PDDocumentInformation().apply {
                     title = options.fileName.substringBeforeLast('.')
                     author = options.author.ifBlank { "DownloaderX" }
-                    creator = "DownloaderX v7 • Apache PDFBox Studio"
+                    creator = "DownloaderX v8 • Apache PDFBox Studio"
                     if (options.sourceUrl.isNotBlank()) {
                         subject = options.sourceUrl.take(400)
                     }
@@ -151,7 +151,7 @@ class PdfBoxStudioEngine(
         PDDocument().use { merged ->
             merged.documentInformation = PDDocumentInformation().apply {
                 this.title = title
-                creator = "DownloaderX v7 • Apache PDFBox Studio"
+                creator = "DownloaderX v8 • Apache PDFBox Studio"
                 creationDate = Calendar.getInstance()
             }
             val openSources = mutableListOf<PDDocument>()
@@ -171,6 +171,77 @@ class PdfBoxStudioEngine(
             }
         }
         outputFile.length()
+    }
+
+    /**
+     * Extracts all searchable text from a PDF document into a UTF-8 .txt file via Apache PDFBox.
+     */
+    suspend fun extractFullTextToFile(
+        sourceFile: File,
+        outputFile: File
+    ): Long = withContext(Dispatchers.IO) {
+        require(sourceFile.exists() && sourceFile.length() > 0L) { "PDF file not found on storage" }
+        outputFile.parentFile?.mkdirs()
+        PDDocument.load(sourceFile).use { doc ->
+            require(!doc.isEncrypted) { "Encrypted PDF — unlock before extracting text" }
+            require(doc.numberOfPages > 0) { "PDF has no pages" }
+            val text = PDFTextStripper().getText(doc).trim()
+            require(text.isNotBlank()) { "No selectable text layer found (scanned image PDF)" }
+            outputFile.writeText(text, Charsets.UTF_8)
+        }
+        outputFile.length()
+    }
+
+    /**
+     * Splits/extracts specific 1-based pages or ranges (e.g. "1-3, 5, 8-10") into a new PDF.
+     */
+    suspend fun splitPdfPages(
+        sourceFile: File,
+        pageRangeExpression: String,
+        outputFile: File,
+        title: String = "Extracted Pages"
+    ): Long = withContext(Dispatchers.IO) {
+        require(sourceFile.exists() && sourceFile.length() > 0L) { "PDF file not found on storage" }
+        outputFile.parentFile?.mkdirs()
+        PDDocument.load(sourceFile).use { src ->
+            require(!src.isEncrypted) { "Encrypted PDF cannot be split" }
+            val total = src.numberOfPages
+            require(total > 0) { "PDF has no pages" }
+            val selectedIndices = parsePageRangeExpression(pageRangeExpression, total)
+            require(selectedIndices.isNotEmpty()) { "Enter valid page numbers between 1 and $total (e.g. 1-3, 5)" }
+
+            PDDocument().use { dst ->
+                dst.documentInformation = PDDocumentInformation().apply {
+                    this.title = title
+                    creator = "DownloaderX v8 • Apache PDFBox Studio"
+                    creationDate = Calendar.getInstance()
+                }
+                for (zeroBasedIdx in selectedIndices) {
+                    dst.importPage(src.getPage(zeroBasedIdx))
+                }
+                dst.save(outputFile)
+            }
+        }
+        outputFile.length()
+    }
+
+    private fun parsePageRangeExpression(expr: String, maxPage: Int): List<Int> {
+        val result = LinkedHashSet<Int>()
+        for (token in expr.split(',', ';', ' ')) {
+            val part = token.trim()
+            if (part.isEmpty()) continue
+            if (part.contains('-')) {
+                val start = part.substringBefore('-').trim().toIntOrNull() ?: continue
+                val end = part.substringAfter('-').trim().toIntOrNull() ?: continue
+                val lo = minOf(start, end).coerceIn(1, maxPage)
+                val hi = maxOf(start, end).coerceIn(1, maxPage)
+                for (p in lo..hi) result.add(p - 1)
+            } else {
+                val p = part.toIntOrNull() ?: continue
+                if (p in 1..maxPage) result.add(p - 1)
+            }
+        }
+        return result.toList()
     }
 
     /**

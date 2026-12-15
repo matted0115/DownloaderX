@@ -33,7 +33,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -53,6 +52,7 @@ import dev.velox.downloader.R
 import dev.velox.downloader.data.db.VeloxDao
 import dev.velox.downloader.data.model.BrowserHistoryEntity
 import dev.velox.downloader.ui.components.OneUiSurfaceCard
+import dev.velox.downloader.ui.components.veloxTextFieldColors
 import dev.velox.downloader.ui.theme.VeloxColors
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -202,15 +202,7 @@ internal fun BrowserHistorySheet(
                     },
                     singleLine = true,
                     shape = RoundedCornerShape(18.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = VeloxColors.CyanPrimary,
-                        unfocusedBorderColor = VeloxColors.HairlineBorder,
-                        focusedContainerColor = VeloxColors.ObsidianCard,
-                        unfocusedContainerColor = VeloxColors.ObsidianCard,
-                        focusedTextColor = VeloxColors.TextPrimary,
-                        unfocusedTextColor = VeloxColors.TextPrimary,
-                        cursorColor = VeloxColors.CyanPrimary
-                    ),
+                    colors = veloxTextFieldColors(),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("history_search_input")

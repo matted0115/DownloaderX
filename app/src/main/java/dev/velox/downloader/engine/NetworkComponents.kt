@@ -4,18 +4,29 @@ import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Dns
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.Socket
+import java.net.URL
+import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.SocketFactory
 
 /**
- * High-speed in-memory DNS cache with IPv4-preferred healthy CDN edge rotation across parallel TCP workers.
- * Deprioritizes failing edge IPs for 30s so stalled sockets automatically reconnect to fast edges.
+ * High-speed in-memory DNS cache with:
+ * - Optional DNS-over-HTTPS (DoH) via Cloudflare 1.1.1.1 & Google 8.8.8.8 (bypasses ISP DNS throttling/poisoning)
+ * - Automatic DoH fallback whenever system DNS fails
+ * - IPv4-preferred healthy CDN edge rotation across parallel TCP workers
+ * - Accurate per-host edge cooldown tracking so stalled sockets truly rotate onto fast edges
  */
 class FastDnsCache(
     private val ttlMs: Long = 120_000L
@@ -30,13 +41,30 @@ class FastDnsCache(
 
     private val cache = ConcurrentHashMap<String, CacheEntry>()
     private val failedEdgeCooldowns = ConcurrentHashMap<String, Long>()
+    private val lastServedEdge = ConcurrentHashMap<String, InetAddress>()
+    private val dohJson = Json { ignoreUnknownKeys = true }
 
     @Volatile
     var rotateEdgeIps: Boolean = true
 
+    @Volatile
+    var dohEnabled: Boolean = false
+
     fun reportFailedAddress(hostname: String, address: InetAddress?) {
-        val ip = address?.hostAddress ?: return
+        val resolvedAddr = address ?: lastServedEdge[hostname] ?: return
+        val ip = resolvedAddr.hostAddress ?: return
         failedEdgeCooldowns["$hostname|$ip"] = System.currentTimeMillis() + 30_000L
+    }
+
+    fun reportFailedHost(hostname: String) {
+        if (hostname.isBlank()) return
+        reportFailedAddress(hostname, lastServedEdge[hostname])
+    }
+
+    fun clearCache() {
+        cache.clear()
+        failedEdgeCooldowns.clear()
+        lastServedEdge.clear()
     }
 
     override fun lookup(hostname: String): List<InetAddress> {
@@ -45,7 +73,7 @@ class FastDnsCache(
         val entry = if (cached != null && cached.expiresAtMs > now && (cached.ipv4.isNotEmpty() || cached.ipv6.isNotEmpty())) {
             cached
         } else {
-            val resolved = Dns.SYSTEM.lookup(hostname)
+            val resolved = resolveFresh(hostname)
             val v4 = resolved.filterIsInstance<Inet4Address>()
             val v6 = resolved.filter { it !is Inet4Address }
             CacheEntry(v4, v6, now + ttlMs).also { fresh ->
@@ -66,22 +94,101 @@ class FastDnsCache(
         }
 
         val combined = if (secondaryPool.isEmpty()) rotatedPrimary else rotatedPrimary + secondaryPool
-        if (failedEdgeCooldowns.isEmpty()) return combined
-
-        val healthy = ArrayList<InetAddress>(combined.size)
-        val cooledDown = ArrayList<InetAddress>(2)
-        for (addr in combined) {
-            val key = "$hostname|${addr.hostAddress}"
-            val until = failedEdgeCooldowns[key]
-            if (until != null && until > now) {
-                cooledDown.add(addr)
-            } else {
-                if (until != null) failedEdgeCooldowns.remove(key)
-                healthy.add(addr)
+        val ordered = if (failedEdgeCooldowns.isEmpty()) {
+            combined
+        } else {
+            val healthy = ArrayList<InetAddress>(combined.size)
+            val cooledDown = ArrayList<InetAddress>(2)
+            for (addr in combined) {
+                val key = "$hostname|${addr.hostAddress}"
+                val until = failedEdgeCooldowns[key]
+                if (until != null && until > now) {
+                    cooledDown.add(addr)
+                } else {
+                    if (until != null) failedEdgeCooldowns.remove(key)
+                    healthy.add(addr)
+                }
             }
+            if (cooledDown.isNotEmpty()) healthy.addAll(cooledDown)
+            healthy
         }
-        if (cooledDown.isNotEmpty()) healthy.addAll(cooledDown)
-        return healthy
+
+        ordered.firstOrNull()?.let { lastServedEdge[hostname] = it }
+        return ordered
+    }
+
+    private fun resolveFresh(hostname: String): List<InetAddress> {
+        // Never DoH-query raw IP literals or loopback
+        if (isIpLiteral(hostname) || hostname.equals("localhost", ignoreCase = true)) {
+            return Dns.SYSTEM.lookup(hostname)
+        }
+
+        if (dohEnabled) {
+            val dohResult = resolveViaDoH(hostname)
+            if (dohResult.isNotEmpty()) return dohResult
+            return Dns.SYSTEM.lookup(hostname)
+        }
+
+        return try {
+            val sys = Dns.SYSTEM.lookup(hostname)
+            if (sys.isNotEmpty()) sys else resolveViaDoH(hostname).ifEmpty {
+                throw UnknownHostException("Unable to resolve host: $hostname")
+            }
+        } catch (sysErr: UnknownHostException) {
+            val fallback = resolveViaDoH(hostname)
+            if (fallback.isNotEmpty()) fallback else throw sysErr
+        }
+    }
+
+    private fun resolveViaDoH(hostname: String): List<InetAddress> {
+        val encoded = runCatching { URLEncoder.encode(hostname, "UTF-8") }.getOrNull() ?: return emptyList()
+        val endpoints = listOf(
+            "https://1.1.1.1/dns-query?name=$encoded&type=A",
+            "https://8.8.8.8/resolve?name=$encoded&type=A"
+        )
+        for (endpoint in endpoints) {
+            val parsed = queryDohEndpoint(hostname, endpoint)
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return emptyList()
+    }
+
+    private fun queryDohEndpoint(hostname: String, urlStr: String): List<InetAddress> {
+        return runCatching {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2_000
+                readTimeout = 2_000
+                requestMethod = "GET"
+                setRequestProperty("Accept", "application/dns-json")
+                setRequestProperty("User-Agent", "DownloaderX/8.0")
+            }
+            try {
+                if (conn.responseCode !in 200..299) return emptyList()
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val root = dohJson.parseToJsonElement(body).jsonObject
+                val answers = root["Answer"]?.jsonArray ?: return emptyList()
+                val result = ArrayList<InetAddress>(answers.size)
+                for (item in answers) {
+                    val obj = item.jsonObject
+                    val type = obj["type"]?.jsonPrimitive?.content?.toIntOrNull() ?: continue
+                    val data = obj["data"]?.jsonPrimitive?.content?.trim().orEmpty()
+                    if ((type == 1 || type == 28) && data.isNotBlank()) {
+                        runCatching {
+                            val rawBytes = InetAddress.getByName(data).address
+                            result.add(InetAddress.getByAddress(hostname, rawBytes))
+                        }
+                    }
+                }
+                result
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun isIpLiteral(host: String): Boolean {
+        if (host.contains(':')) return true
+        return host.all { it.isDigit() || it == '.' }
     }
 }
 
@@ -256,7 +363,7 @@ data class EngineTelemetry(
     val taskMetrics: Map<Long, TaskLiveMetrics> = emptyMap()
 )
 
-class SpeedTracker(private val historyCapacity: Int = 44) {
+class SpeedTracker(private val historyCapacity: Int = 48) {
 
     private class RingBuffer(private val capacity: Int) {
         private val buffer = LongArray(capacity)

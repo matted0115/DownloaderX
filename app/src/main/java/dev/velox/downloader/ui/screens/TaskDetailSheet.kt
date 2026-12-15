@@ -81,6 +81,7 @@ import dev.velox.downloader.data.model.CategoryClassifier
 import dev.velox.downloader.data.model.DownloadCategory
 import dev.velox.downloader.data.model.DownloadStatus
 import dev.velox.downloader.data.model.HashAlgorithm
+import dev.velox.downloader.data.model.PdfInspectionInfo
 import dev.velox.downloader.data.model.TaskPriority
 import dev.velox.downloader.data.model.TaskWithSegments
 import dev.velox.downloader.data.model.VideoCompressPreset
@@ -114,6 +115,7 @@ fun TaskDetailSheet(
     isExtractingAudio: Boolean,
     isRemuxing: Boolean,
     isExtractingArchive: Boolean,
+    isProcessingPdf: Boolean,
     onOpenFile: () -> Unit,
     onPreviewInApp: () -> Unit,
     onShareFile: () -> Unit,
@@ -134,6 +136,9 @@ fun TaskDetailSheet(
     onCaptureVideoFrame: (timestampSec: Double) -> Unit,
     onInspectArchive: suspend (Long) -> ArchiveSummary,
     onExtractArchive: () -> Unit,
+    onInspectPdf: suspend (Long) -> PdfInspectionInfo,
+    onExtractPdfText: () -> Unit,
+    onSplitPdfPages: (String) -> Unit,
     onUpdateUrl: (String) -> Unit,
     onRename: (String) -> Unit,
     onVerifyHash: (HashAlgorithm, String?) -> Unit,
@@ -152,6 +157,8 @@ fun TaskDetailSheet(
     var showMirrorsDialog by remember { mutableStateOf(false) }
     var localMediaDetails by remember(task.id, task.status) { mutableStateOf<MediaCodecDetails?>(null) }
     var archiveSummary by remember(task.id, task.status) { mutableStateOf<ArchiveSummary?>(null) }
+    var pdfInfo by remember(task.id, task.status) { mutableStateOf<PdfInspectionInfo?>(null) }
+    var splitPageRangeText by remember(task.id) { mutableStateOf("1-3") }
     var selectedAudioFormat by remember(task.id) { mutableStateOf("m4a") }
     var selectedHashAlgo by remember(task.id, task.expectedChecksum) {
         mutableStateOf(
@@ -645,6 +652,86 @@ fun TaskDetailSheet(
                     Icon(Icons.Rounded.Visibility, contentDescription = null, tint = VeloxColors.CyanPrimary, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Quick Preview in DownloaderX", color = VeloxColors.CyanPrimary, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            // Apache PDFBox Document Studio for Completed PDF Downloads
+            val isCompletedPdf = task.status == DownloadStatus.COMPLETED && task.fileName.endsWith(".pdf", ignoreCase = true)
+            if (isCompletedPdf) {
+                LaunchedEffect(task.id, task.status) {
+                    pdfInfo = onInspectPdf(task.id)
+                }
+                OneUiSurfaceCard(containerColor = VeloxColors.ObsidianCard, borderColor = VeloxColors.CyanPrimary.copy(alpha = 0.35f), cornerRadius = 20.dp) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("PDFBox Document Studio", style = MaterialTheme.typography.titleSmall, color = VeloxColors.TextPrimary)
+                            pdfInfo?.takeIf { it.pageCount > 0 }?.let { info ->
+                                Text(
+                                    text = "${info.pageCount} page${if (info.pageCount == 1) "" else "s"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VeloxColors.CyanPrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        pdfInfo?.author?.takeIf { it.isNotBlank() }?.let { author ->
+                            Text(
+                                text = "Author: $author",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VeloxColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onExtractPdfText,
+                            enabled = !isProcessingPdf,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(0.75.dp, VeloxColors.CyanPrimary.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("detail_extract_pdf_text_button")
+                        ) {
+                            if (isProcessingPdf) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = VeloxColors.CyanPrimary)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Processing PDF…", color = VeloxColors.CyanPrimary)
+                            } else {
+                                Text("Extract Full Text (.txt)", color = VeloxColors.CyanPrimary, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        if ((pdfInfo?.pageCount ?: 2) > 1) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = splitPageRangeText,
+                                    onValueChange = { splitPageRangeText = it },
+                                    singleLine = true,
+                                    label = { Text("Pages (e.g. 1-3, 5)") },
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = veloxTextFieldColors(),
+                                    modifier = Modifier.weight(1f).testTag("detail_pdf_split_input")
+                                )
+                                Button(
+                                    onClick = { onSplitPdfPages(splitPageRangeText) },
+                                    enabled = !isProcessingPdf && splitPageRangeText.isNotBlank(),
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = VeloxColors.CyanPrimary, contentColor = VeloxColors.PitchBlack),
+                                    modifier = Modifier.height(52.dp).testTag("detail_split_pdf_button")
+                                ) {
+                                    Text("Split", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

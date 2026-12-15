@@ -46,6 +46,7 @@ data class VeloxSettings(
     val bookmarks: List<BrowserBookmark> = defaultBookmarks,
     val autoSiteResolver: Boolean = true,
     val mirrorRacingEnabled: Boolean = true,
+    val dohEnabled: Boolean = false,
     val modelsSeeded: Boolean = false
 )
 
@@ -72,6 +73,7 @@ class VeloxPreferences(private val context: Context) {
         val BOOKMARKS_JSON = stringPreferencesKey("browser_bookmarks_json")
         val AUTO_SITE_RESOLVER = booleanPreferencesKey("auto_site_resolver")
         val MIRROR_RACING = booleanPreferencesKey("mirror_racing_enabled")
+        val DOH_ENABLED = booleanPreferencesKey("doh_dns_enabled")
         val MODELS_SEEDED = booleanPreferencesKey("models_seeded_v7")
     }
 
@@ -103,6 +105,7 @@ class VeloxPreferences(private val context: Context) {
             bookmarks = bookmarks,
             autoSiteResolver = prefs[Keys.AUTO_SITE_RESOLVER] ?: true,
             mirrorRacingEnabled = prefs[Keys.MIRROR_RACING] ?: true,
+            dohEnabled = prefs[Keys.DOH_ENABLED] ?: false,
             modelsSeeded = prefs[Keys.MODELS_SEEDED] ?: false
         )
     }
@@ -173,6 +176,10 @@ class VeloxPreferences(private val context: Context) {
 
     suspend fun setMirrorRacingEnabled(enabled: Boolean) {
         context.veloxDataStore.edit { it[Keys.MIRROR_RACING] = enabled }
+    }
+
+    suspend fun setDohEnabled(enabled: Boolean) {
+        context.veloxDataStore.edit { it[Keys.DOH_ENABLED] = enabled }
     }
 
     suspend fun markModelsSeeded() {

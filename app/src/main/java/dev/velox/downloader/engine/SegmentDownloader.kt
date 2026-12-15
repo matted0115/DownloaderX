@@ -371,6 +371,7 @@ class SegmentDownloader(
             if (startPos > targetEnd) return
 
             val currentUrl = activeUrlProvider().ifBlank { task.finalUrl }
+            val isPrimaryMirror = currentUrl == task.finalUrl
             val reqBuilder = Request.Builder()
                 .url(currentUrl)
                 .get()
@@ -379,7 +380,7 @@ class SegmentDownloader(
                 .header("Accept", "*/*")
                 .header("Accept-Encoding", "identity")
                 .header("Connection", "keep-alive")
-            if (task.etag.isNotBlank()) {
+            if (isPrimaryMirror && task.etag.isNotBlank()) {
                 reqBuilder.header("If-Range", task.etag)
             }
             if (task.referer.isNotBlank()) {
@@ -552,8 +553,8 @@ class SegmentDownloader(
                         if (recycledByWatchdog) {
                             stalledRecycles++
                             runCatching {
-                                val host = java.net.URI(task.finalUrl).host.orEmpty()
-                                if (host.isNotBlank()) dnsCache.reportFailedAddress(host, null)
+                                val host = java.net.URI(currentUrl).host.orEmpty()
+                                if (host.isNotBlank()) dnsCache.reportFailedHost(host)
                             }
                             throw StalledSocketException()
                         }
@@ -619,6 +620,7 @@ class SegmentDownloader(
             }
 
             val currentUrl = activeUrlProvider().ifBlank { task.finalUrl }
+            val isPrimaryMirror = currentUrl == task.finalUrl
             val reqBuilder = Request.Builder()
                 .url(currentUrl)
                 .get()
@@ -627,7 +629,7 @@ class SegmentDownloader(
                 .header("Accept-Encoding", "identity")
             if (resumeOffset > 0L) {
                 reqBuilder.header("Range", "bytes=$resumeOffset-")
-                if (task.etag.isNotBlank()) reqBuilder.header("If-Range", task.etag)
+                if (isPrimaryMirror && task.etag.isNotBlank()) reqBuilder.header("If-Range", task.etag)
             }
             if (task.referer.isNotBlank()) reqBuilder.header("Referer", task.referer)
             if (task.cookieHeader.isNotBlank()) reqBuilder.header("Cookie", task.cookieHeader)

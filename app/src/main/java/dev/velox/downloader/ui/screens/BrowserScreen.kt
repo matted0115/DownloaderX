@@ -107,29 +107,18 @@ import dev.velox.downloader.data.model.CategoryClassifier
 import dev.velox.downloader.data.model.ProbeResult
 import dev.velox.downloader.data.model.SniffedResource
 import dev.velox.downloader.data.model.UserAgentPreset
+import dev.velox.downloader.engine.DownloaderXJsBridge
 import dev.velox.downloader.engine.PdfBoxStudioEngine
+import dev.velox.downloader.engine.StagedBlobTransfer
 import dev.velox.downloader.engine.UrlParser
 import dev.velox.downloader.engine.WebDownloadSniffer
 import dev.velox.downloader.ui.components.FormatUtils
 import dev.velox.downloader.ui.theme.VeloxColors
-import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
-
-private const val MAX_STAGED_BLOB_BYTES = 134_217_728L // 128 MB hard safety cap
-
-private class StagedBlobTransfer(
-    val fileName: String,
-    val mimeType: String,
-    val tempFile: File,
-    val outStream: BufferedOutputStream,
-    val bytesWritten: AtomicLong = AtomicLong(0L)
-)
 
 private fun headerIgnoreCase(headers: Map<String, String>?, name: String): String {
     if (headers.isNullOrEmpty()) return ""
@@ -232,6 +221,7 @@ fun BrowserScreen(
     var activePopupView by remember { mutableStateOf<WebView?>(null) }
     var popupUrlDisplay by remember { mutableStateOf("") }
     var popupVisible by remember { mutableStateOf(false) }
+    val activeBridges = remember { ConcurrentHashMap<WebView, DownloaderXJsBridge>() }
 
     val sniffedList = remember { mutableStateListOf<SniffedResource>() }
     var showDetectedSheet by remember { mutableStateOf(false) }
@@ -313,9 +303,11 @@ fun BrowserScreen(
         popupVisible = false
         popupUrlDisplay = ""
         popup?.let {
+            activeBridges.remove(it)?.dispose()
             runCatching {
                 it.stopLoading()
                 it.removeJavascriptInterface("DownloaderXBridge")
+                (it.parent as? ViewGroup)?.removeView(it)
                 it.destroy()
             }
         }
@@ -530,145 +522,30 @@ fun BrowserScreen(
         if (isPopup) closeActivePopup()
     }
 
-    fun createCaptureBridge(hostWebView: WebView, isPopup: Boolean): Any {
-        return object {
-            @JavascriptInterface
-            fun onBlobData(token: String, fileName: String, mimeType: String, dataUrl: String) {
-                if (token != bridgeToken) return
-                val decoded = WebDownloadSniffer.decodeDataUri(dataUrl, fileName) ?: return
-                hostWebView.post {
-                    onBlobDownloaded(
-                        decoded.first,
-                        decoded.second.ifBlank { mimeType },
-                        currentUrl.ifBlank { "blob:" },
-                        decoded.third
-                    )
-                    if (isPopup) closeActivePopup()
-                }
-            }
-
-            @JavascriptInterface
-            fun onBlobChunkStart(token: String, transferId: String, fileName: String, mimeType: String, totalBytes: Long) {
-                if (token != bridgeToken || transferId.isBlank() || totalBytes <= 0L || totalBytes > MAX_STAGED_BLOB_BYTES) return
-                if (stagedBlobs.size >= 4) return
-                runCatching {
-                    val tempFile = File.createTempFile("blob_", ".tmp", context.cacheDir)
-                    val out = BufferedOutputStream(FileOutputStream(tempFile), 64 * 1024)
-                    stagedBlobs[transferId] = StagedBlobTransfer(
-                        fileName = fileName.ifBlank { "captured_media.bin" },
-                        mimeType = mimeType.ifBlank { "application/octet-stream" },
-                        tempFile = tempFile,
-                        outStream = out
-                    )
-                }
-            }
-
-            @JavascriptInterface
-            fun onBlobChunkData(token: String, transferId: String, base64Chunk: String) {
-                if (token != bridgeToken || base64Chunk.isEmpty()) return
-                val transfer = stagedBlobs[transferId] ?: return
-                runCatching {
-                    val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
-                    val written = transfer.bytesWritten.addAndGet(bytes.size.toLong())
-                    if (written > MAX_STAGED_BLOB_BYTES) {
-                        stagedBlobs.remove(transferId)?.let { aborted ->
-                            runCatching { aborted.outStream.close() }
-                            runCatching { aborted.tempFile.delete() }
-                        }
-                        hostWebView.post {
-                            onBannerMessage("Blob capture exceeded 128 MB limit and was aborted")
-                        }
-                        return
-                    }
-                    transfer.outStream.write(bytes)
-                }.onFailure {
-                    stagedBlobs.remove(transferId)?.let { failed ->
-                        runCatching { failed.outStream.close() }
-                        runCatching { failed.tempFile.delete() }
-                    }
-                }
-            }
-
-            @JavascriptInterface
-            fun onBlobChunkFinish(token: String, transferId: String) {
-                if (token != bridgeToken) return
-                val transfer = stagedBlobs.remove(transferId) ?: return
-                runCatching {
-                    transfer.outStream.flush()
-                    transfer.outStream.close()
-                }
-                hostWebView.post {
-                    onBlobFileDownloaded(
-                        transfer.fileName,
-                        transfer.mimeType,
-                        currentUrl.ifBlank { "blob:" },
-                        transfer.tempFile
-                    )
-                    if (isPopup) closeActivePopup()
-                }
-            }
-
-            @JavascriptInterface
-            fun onLinkDetected(token: String, url: String, suggestedName: String, mimeType: String, mediaHint: String) {
-                if (token != bridgeToken) return
-                val lower = url.lowercase()
-                val valid = lower.startsWith("http://") ||
-                    lower.startsWith("https://") ||
-                    CategoryClassifier.isLiveStreamProtocolUrl(url)
-                if (!valid) return
-                hostWebView.post {
-                    val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull().orEmpty()
-                    val ua = runCatching { hostWebView.settings.userAgentString }.getOrNull().orEmpty()
-                    val disp = if (suggestedName.isNotBlank()) "attachment; filename=\"$suggestedName\"" else null
-                    val res = WebDownloadSniffer.buildCapturedDownload(
-                        url = url,
-                        contentDisposition = disp,
-                        mimeType = mimeType.ifBlank { null },
-                        contentLength = -1L,
-                        referer = if (isPopup) popupUrlDisplay.ifBlank { currentUrl } else currentUrl,
-                        cookies = cookies,
-                        userAgent = ua,
-                        isPopupCapture = isPopup,
-                        mediaHint = mediaHint
-                    )
-                    addSniffedUnique(res)
-                }
-            }
-
-            @JavascriptInterface
-            fun onRecorderState(token: String, recording: Boolean, message: String) {
-                if (token != bridgeToken) return
-                hostWebView.post {
-                    isRecordingVideo = recording
-                    if (message.isNotBlank()) onBannerMessage(message)
-                }
-            }
-
-            @JavascriptInterface
-            fun onPageHtmlCaptured(token: String, url: String, html: String) {
-                if (token != bridgeToken) return
-                val boundedHtml = if (html.length > 5_000_000) html.take(5_000_000) else html
-                val candidateUrl = url.ifBlank { currentUrl }
-                val safeUrl = if (candidateUrl.startsWith("http://", true) || candidateUrl.startsWith("https://", true)) {
-                    candidateUrl
-                } else ""
-                hostWebView.post {
-                    onCaptureArticleHtml(boundedHtml, safeUrl)
-                }
-            }
-
-            @JavascriptInterface
-            fun onUniversalScanResult(token: String, payloadJson: String, html: String) {
-                if (token != bridgeToken) return
-                val boundedHtml = if (html.length > 3_000_000) html.take(3_000_000) else html
-                hostWebView.post {
-                    val activeUrl = if (isPopup) popupUrlDisplay.ifBlank { currentUrl } else currentUrl
-                    val cookies = runCatching { CookieManager.getInstance().getCookie(activeUrl) }.getOrNull().orEmpty()
-                    val ua = runCatching { hostWebView.settings.userAgentString }.getOrNull().orEmpty()
-                    onUniversalPageScanned(payloadJson, boundedHtml, activeUrl, activeUrl, cookies, ua)
-                }
-            }
-        }
+    fun createCaptureBridge(hostWebView: WebView, isPopup: Boolean): DownloaderXJsBridge {
+        val bridge = DownloaderXJsBridge(
+            appContext = context.applicationContext,
+            hostWebView = hostWebView,
+            bridgeToken = bridgeToken,
+            isPopup = isPopup,
+            stagedBlobs = stagedBlobs,
+            activeUrlProvider = { if (isPopup) popupUrlDisplay.ifBlank { currentUrl } else currentUrl },
+            onBlobDownloaded = onBlobDownloaded,
+            onBlobFileDownloaded = onBlobFileDownloaded,
+            onSniffedResource = ::addSniffedUnique,
+            onRecorderStateChanged = { recording, message ->
+                isRecordingVideo = recording
+                if (message.isNotBlank()) onBannerMessage(message)
+            },
+            onPageHtmlCaptured = onCaptureArticleHtml,
+            onUniversalScanResult = { payloadJson, html, activeUrl, cookies, ua ->
+                onUniversalPageScanned(payloadJson, html, activeUrl, activeUrl, cookies, ua)
+            },
+            onClosePopup = ::closeActivePopup,
+            onBannerMessage = onBannerMessage
+        )
+        activeBridges[hostWebView] = bridge
+        return bridge
     }
 
     fun captureArticleFromActivePage() {
@@ -1689,6 +1566,7 @@ fun BrowserScreen(
                         }
                     },
                     onRelease = { wv ->
+                        activeBridges.remove(wv)?.dispose()
                         runCatching {
                             wv.stopLoading()
                             if (latestEphemeralMode) {
@@ -1697,6 +1575,7 @@ fun BrowserScreen(
                                 wv.clearFormData()
                             }
                             wv.removeJavascriptInterface("DownloaderXBridge")
+                            (wv.parent as? ViewGroup)?.removeView(wv)
                             wv.destroy()
                         }
                         if (webViewRef === wv) {
@@ -1758,6 +1637,9 @@ fun BrowserScreen(
                             factory = {
                                 (popupView.parent as? ViewGroup)?.removeView(popupView)
                                 popupView
+                            },
+                            onRelease = { wv ->
+                                (wv.parent as? ViewGroup)?.removeView(wv)
                             },
                             modifier = Modifier.weight(1f).fillMaxWidth()
                         )
