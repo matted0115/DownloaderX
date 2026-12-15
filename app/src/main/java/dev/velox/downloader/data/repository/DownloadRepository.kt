@@ -28,6 +28,8 @@ import dev.velox.downloader.engine.ArchiveSummary
 import dev.velox.downloader.engine.BatchEnqueueItem
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.MediaCodecDetails
+import dev.velox.downloader.engine.NetworkBenchmarkResult
+import dev.velox.downloader.engine.NetworkBenchmarkUiState
 import dev.velox.downloader.engine.SiteResolutionResult
 import dev.velox.downloader.engine.StorageBreakdown
 import dev.velox.downloader.engine.StorageCleanupReport
@@ -181,6 +183,11 @@ class DownloadRepository(
         engine.normalizeAudioTask(taskId)
     suspend fun mergePdfTasks(taskIds: List<Long>): Result<DownloadTaskEntity> =
         engine.mergePdfTasks(taskIds)
+    suspend fun zipCompletedTasks(taskIds: List<Long>): Result<DownloadTaskEntity> =
+        engine.zipCompletedTasks(taskIds)
+    suspend fun runNetworkBenchmark(
+        onProgress: (NetworkBenchmarkUiState.Running) -> Unit
+    ): Result<NetworkBenchmarkResult> = engine.runNetworkBenchmark(onProgress)
     suspend fun inspectArchiveTask(taskId: Long): ArchiveSummary = engine.inspectArchiveTask(taskId)
     suspend fun extractArchiveTask(taskId: Long): Result<ArchiveExtractResult> = engine.extractArchiveTask(taskId)
     fun stopAndSaveLiveTask(taskId: Long): Boolean = engine.stopAndSaveLiveTask(taskId)

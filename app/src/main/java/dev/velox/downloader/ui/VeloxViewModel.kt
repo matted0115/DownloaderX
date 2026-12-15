@@ -36,6 +36,7 @@ import dev.velox.downloader.engine.BatchEnqueueItem
 import dev.velox.downloader.engine.EngineTelemetry
 import dev.velox.downloader.engine.MediaCodecDetails
 import dev.velox.downloader.engine.MetalinkAria2Parser
+import dev.velox.downloader.engine.NetworkBenchmarkUiState
 import dev.velox.downloader.engine.ResolvedAssetItem
 import dev.velox.downloader.engine.SiteResolutionResult
 import dev.velox.downloader.engine.StorageBreakdown
@@ -182,10 +183,14 @@ class VeloxViewModel(
     private val _clipboardProbe = MutableStateFlow<ProbeResult?>(null)
     val clipboardProbe: StateFlow<ProbeResult?> = _clipboardProbe.asStateFlow()
 
+    private val _benchmarkState = MutableStateFlow<NetworkBenchmarkUiState>(NetworkBenchmarkUiState.Idle)
+    val benchmarkState: StateFlow<NetworkBenchmarkUiState> = _benchmarkState.asStateFlow()
+
     private var lastDismissedClipboardUrl: String? = null
     private var singleProbeJob: Job? = null
     private var batchProbeJob: Job? = null
     private var clipboardProbeJob: Job? = null
+    private var benchmarkJob: Job? = null
 
     private val filterControls = combine(_selectedFilter, _sortMode, _searchQuery, _storageBreakdown) { filter, sort, query, storage ->
         FilterControls(filter, sort, query, storage)
@@ -1185,6 +1190,61 @@ class VeloxViewModel(
                 .onFailure { err ->
                     _statusBanner.value = err.message ?: "PDF merge failed"
                 }
+        }
+    }
+
+    fun zipSelectedTasks(taskIds: Collection<Long>) {
+        val list = taskIds.toList()
+        if (list.size < 2) return
+        viewModelScope.launch {
+            _statusBanner.value = "Packing ${list.size} downloads into ZIP…"
+            repository.zipCompletedTasks(list)
+                .onSuccess { archive ->
+                    refreshStorageUsage()
+                    _statusBanner.value = "Created ${archive.fileName} (${FormatUtils.formatBytes(archive.totalBytes)})"
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.message ?: "ZIP archive creation failed"
+                }
+        }
+    }
+
+    fun runNetworkBenchmark() {
+        benchmarkJob?.cancel()
+        benchmarkJob = viewModelScope.launch {
+            _benchmarkState.value = NetworkBenchmarkUiState.Running("Initializing multi-socket probe…", 0.05f)
+            repository.runNetworkBenchmark { running ->
+                _benchmarkState.value = running
+            }.onSuccess { result ->
+                _benchmarkState.value = NetworkBenchmarkUiState.Completed(result)
+            }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) {
+                    _benchmarkState.value = NetworkBenchmarkUiState.Idle
+                } else {
+                    _benchmarkState.value = NetworkBenchmarkUiState.Error(
+                        err.message ?: "Network benchmark failed — check your connection"
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelNetworkBenchmark() {
+        benchmarkJob?.cancel()
+        benchmarkJob = null
+        if (_benchmarkState.value is NetworkBenchmarkUiState.Running) {
+            _benchmarkState.value = NetworkBenchmarkUiState.Idle
+        }
+    }
+
+    fun applyBenchmarkRecommendation(recommendedThreads: Int, enableDoh: Boolean) {
+        setDefaultSegments(recommendedThreads)
+        if (enableDoh) {
+            setDohEnabled(true)
+        }
+        _statusBanner.value = buildString {
+            append("Applied optimal ${recommendedThreads}x TCP threads")
+            if (enableDoh) append(" & Cloudflare DoH")
         }
     }
 

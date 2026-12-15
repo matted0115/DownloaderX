@@ -232,10 +232,10 @@ class VeloxDownloadService : Service() {
         runCatching {
             if (screenOff) {
                 val wl = wakeLock ?: (pm
-                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DownloaderX::ActiveTransferLock")
-                    ?.apply { setReferenceCounted(false) }
-                    ?.also { wakeLock = it })
-                if (wl != null && (!wl.isHeld || now - lastWakeLockRenewMs > WAKELOCK_RENEW_MS)) {
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DownloaderX::ActiveTransferLock")
+                    .apply { setReferenceCounted(false) }
+                    .also { wakeLock = it })
+                if (!wl.isHeld || now - lastWakeLockRenewMs > WAKELOCK_RENEW_MS) {
                     wl.acquire(WAKELOCK_SAFETY_TIMEOUT_MS)
                     lastWakeLockRenewMs = now
                 }
@@ -244,13 +244,12 @@ class VeloxDownloadService : Service() {
             }
         }
 
-        // Only hold WIFI_MODE_FULL_HIGH_PERF when screen is off AND device is actively on Wi-Fi
+        // Only hold WIFI_MODE_FULL_LOW_LATENCY when screen is off AND device is actively on Wi-Fi
         val onWifi = isCurrentlyOnWifi()
         runCatching {
             if (screenOff && onWifi) {
-                @Suppress("DEPRECATION")
                 val wifi = wifiLock ?: (applicationContext.getSystemService(WifiManager::class.java)
-                    ?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "DownloaderX::WifiTransferLock")
+                    ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "DownloaderX::WifiTransferLock")
                     ?.apply { setReferenceCounted(false) }
                     ?.also { wifiLock = it })
                 if (wifi != null && !wifi.isHeld) {

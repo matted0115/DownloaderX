@@ -246,7 +246,39 @@ object UrlParser {
             }
             if (shouldStrip) result = result.dropLast(1) else break
         }
-        return result
+        return unwrapRedirectUrl(result)
+    }
+
+    /**
+     * Unwraps common outbound redirect wrappers (Google Search, YouTube, Facebook, Reddit, Outlook SafeLinks)
+     * so copied links resolve directly to their clean destination URL without extra hops.
+     */
+    fun unwrapRedirectUrl(url: String): String {
+        val qIdx = url.indexOf('?')
+        if (qIdx < 0) return url
+        val lower = url.lowercase()
+        val targetParam = when {
+            lower.contains("google.com/url?") || lower.contains("google.") && lower.contains("/url?") -> setOf("q", "url")
+            lower.contains("youtube.com/redirect?") -> setOf("q")
+            lower.contains("l.facebook.com/l.php?") || lower.contains("lm.facebook.com/l.php?") -> setOf("u")
+            lower.contains("out.reddit.com/") -> setOf("url")
+            lower.contains("safelinks.protection.outlook.com/") -> setOf("url")
+            else -> return url
+        }
+        val query = url.substring(qIdx + 1).substringBefore('#')
+        for (pair in query.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val key = pair.substring(0, eq).lowercase()
+            if (key in targetParam) {
+                val rawVal = pair.substring(eq + 1)
+                val decoded = runCatching {
+                    URLDecoder.decode(rawVal, StandardCharsets.UTF_8.name())
+                }.getOrDefault(rawVal).trim()
+                if (isSupportedHttpUrl(decoded)) return decoded
+            }
+        }
+        return url
     }
 
     private fun safeUrlDecode(input: String): String {

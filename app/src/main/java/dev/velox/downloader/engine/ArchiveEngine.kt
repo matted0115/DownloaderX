@@ -1,6 +1,7 @@
 package dev.velox.downloader.engine
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -9,8 +10,12 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.util.Locale
+import java.util.zip.Deflater
 import java.util.zip.GZIPInputStream
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+import kotlin.coroutines.coroutineContext
 
 data class ArchiveEntryInfo(
     val name: String,
@@ -409,7 +414,7 @@ object ArchiveEngine {
                 val entryStream = FixedLengthInputStream(tar, size)
                 var wroteOk = true
                 if (exportToPublicDownloads) {
-                    val leafName = UrlParser.sanitizeFileName(cleanRel!!.substringAfterLast('/'))
+                    val leafName = UrlParser.sanitizeFileName(cleanRel.substringAfterLast('/'))
                     val subDir = cleanRel.substringBeforeLast('/', "")
                     val targetSubFolder = if (subDir.isBlank()) folderName else "$folderName/$subDir"
                     val mime = storage.resolveCleanMimeType(leafName, null)
@@ -418,7 +423,7 @@ object ArchiveEngine {
                     val remaining = size - entryStream.bytesRead
                     if (remaining > 0L) skipFully(tar, remaining)
                 } else {
-                    val outFile = File(localTargetDir!!, cleanRel!!)
+                    val outFile = File(localTargetDir!!, cleanRel)
                     if (!outFile.canonicalPath.startsWith(canonicalRoot!!)) {
                         throw SecurityException("Blocked unsafe path traversal in TAR entry: $cleanRel")
                     }
@@ -593,5 +598,55 @@ object ArchiveEngine {
         }
 
         override fun close() = Unit
+    }
+
+    /**
+     * Streams multiple local files into a clean, deduplicated ZIP archive using fast adaptive deflation.
+     */
+    suspend fun packFilesToZip(
+        sources: List<Pair<String, File>>,
+        outputFile: File
+    ): Long = withContext(Dispatchers.IO) {
+        require(sources.isNotEmpty()) { "Select at least one file to pack" }
+        outputFile.parentFile?.mkdirs()
+        if (outputFile.exists()) outputFile.delete()
+
+        val alreadyCompressedExts = setOf(
+            "mp4", "mkv", "webm", "mov", "avi", "mp3", "m4a", "aac", "ogg", "opus",
+            "jpg", "jpeg", "png", "webp", "gif", "heic", "avif",
+            "zip", "gz", "7z", "rar", "xz", "bz2", "zst", "apk", "pdf"
+        )
+        val usedNames = HashSet<String>()
+        val buffer = ByteArray(64 * 1024)
+
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(outputFile), 128 * 1024)).use { zos ->
+            for ((rawName, file) in sources) {
+                coroutineContext.ensureActive()
+                if (!file.exists() || !file.isFile) continue
+                val cleanBase = UrlParser.sanitizeFileName(rawName.ifBlank { file.name })
+                var entryName = cleanBase
+                var dup = 1
+                while (!usedNames.add(entryName.lowercase(Locale.US))) {
+                    val stem = cleanBase.substringBeforeLast('.', cleanBase)
+                    val ext = cleanBase.substringAfterLast('.', "")
+                    entryName = if (ext.isNotEmpty() && ext != cleanBase) "${stem}_$dup.$ext" else "${stem}_$dup"
+                    dup++
+                }
+                val extLower = entryName.substringAfterLast('.', "").lowercase(Locale.US)
+                zos.setLevel(if (extLower in alreadyCompressedExts) Deflater.BEST_SPEED else Deflater.DEFAULT_COMPRESSION)
+                zos.putNextEntry(ZipEntry(entryName).apply { time = file.lastModified() })
+                FileInputStream(file).use { input ->
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val n = input.read(buffer)
+                        if (n <= 0) break
+                        zos.write(buffer, 0, n)
+                    }
+                }
+                zos.closeEntry()
+            }
+        }
+        require(outputFile.exists() && outputFile.length() > 0L) { "ZIP archive could not be created" }
+        outputFile.length()
     }
 }

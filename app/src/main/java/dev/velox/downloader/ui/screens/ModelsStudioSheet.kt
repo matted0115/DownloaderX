@@ -45,7 +45,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -60,9 +59,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,7 +70,9 @@ import dev.velox.downloader.data.model.CustomModelEntity
 import dev.velox.downloader.data.model.ModelConnectionTestResult
 import dev.velox.downloader.data.model.ModelRole
 import dev.velox.downloader.data.model.ModelSourceType
+import dev.velox.downloader.ui.components.FormatUtils
 import dev.velox.downloader.ui.components.OneUiSurfaceCard
+import dev.velox.downloader.ui.components.veloxTextFieldColors
 import dev.velox.downloader.ui.theme.VeloxColors
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -96,7 +96,7 @@ fun ModelsStudioSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
 
     var activeRole by remember { mutableStateOf(ModelRole.AI_ASSISTANT) }
     var selectedSourceFilter by remember { mutableStateOf<ModelSourceType?>(null) }
@@ -213,7 +213,7 @@ fun ModelsStudioSheet(
                 IconButton(
                     onClick = {
                         onExportJson { exported ->
-                            clipboard.setText(AnnotatedString(exported))
+                            FormatUtils.copyToClipboard(context, "DownloaderX Models", exported)
                             onShowToast("Exported models JSON to clipboard")
                         }
                     },
@@ -375,12 +375,7 @@ fun ModelsStudioSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("models_import_json_input"),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = VeloxColors.CyanPrimary,
-                        unfocusedBorderColor = VeloxColors.HairlineBorder,
-                        focusedTextColor = VeloxColors.TextPrimary,
-                        unfocusedTextColor = VeloxColors.TextPrimary
-                    )
+                    colors = veloxTextFieldColors()
                 )
             },
             confirmButton = {
@@ -599,12 +594,7 @@ private fun ModelEditorDialog(
     var replaceRegex by remember { mutableStateOf(initialRules.urlReplaceRegex) }
     var replaceTarget by remember { mutableStateOf(initialRules.urlReplaceTarget) }
 
-    val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedBorderColor = VeloxColors.CyanPrimary,
-        unfocusedBorderColor = VeloxColors.HairlineBorder,
-        focusedTextColor = VeloxColors.TextPrimary,
-        unfocusedTextColor = VeloxColors.TextPrimary
-    )
+    val fieldColors = veloxTextFieldColors()
 
     AlertDialog(
         onDismissRequest = onDismiss,

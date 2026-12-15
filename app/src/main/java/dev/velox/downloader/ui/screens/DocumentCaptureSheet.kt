@@ -21,7 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Article
+import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Collections
 import androidx.compose.material.icons.outlined.Description
@@ -329,7 +329,7 @@ private fun CaptureHubReadyContent(
         }
 
         CaptureActionCard(
-            icon = Icons.Outlined.Article,
+            icon = Icons.AutoMirrored.Outlined.Article,
             accent = VeloxColors.EmeraldSuccess,
             title = "Clean Article Studio → PDF / HTML / MD",
             subtitle = "Readability + Jsoup DOM isolation — strip clutter, pick font, theme & images before saving",

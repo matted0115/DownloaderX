@@ -50,7 +50,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -78,6 +77,7 @@ import coil.request.ImageRequest
 import dev.velox.downloader.data.model.DocumentCaptureBundle
 import dev.velox.downloader.data.model.GalleryItem
 import dev.velox.downloader.data.model.GalleryItemKind
+import dev.velox.downloader.ui.components.veloxTextFieldColors
 import dev.velox.downloader.data.model.PdfCompileOptions
 import dev.velox.downloader.data.model.PdfImageQuality
 import dev.velox.downloader.data.model.PdfPageSize
@@ -390,12 +390,7 @@ fun GalleryStudioSheet(
                                     .fillMaxWidth()
                                     .testTag("pdfbox_filename_input"),
                                 shape = RoundedCornerShape(14.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = VeloxColors.CyanPrimary,
-                                    unfocusedBorderColor = VeloxColors.HairlineBorder,
-                                    focusedTextColor = VeloxColors.TextPrimary,
-                                    unfocusedTextColor = VeloxColors.TextPrimary
-                                )
+                                colors = veloxTextFieldColors()
                             )
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 items(PdfPageSize.entries) { sizeOption ->

@@ -64,6 +64,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -174,6 +175,7 @@ class VeloxDownloadEngine(
     private val pdfRenderer = ArticlePdfRenderer(okHttpClient)
     private val pdfBoxStudio = PdfBoxStudioEngine(okHttpClient)
     private val customModelEngine = CustomModelEngine(okHttpClient)
+    private val networkDiagnostics = NetworkDiagnosticsEngine(turboOkHttpClient)
 
     private val activeJobs = ConcurrentHashMap<Long, Job>()
     private val activeStates = ConcurrentHashMap<Long, ActiveTaskRuntime>()
@@ -1524,6 +1526,73 @@ class VeloxDownloadEngine(
                 completedAt = System.currentTimeMillis()
             )
             entity.copy(id = dao.insertTask(entity))
+        }
+    }
+
+    suspend fun runNetworkBenchmark(
+        onProgress: (NetworkBenchmarkUiState.Running) -> Unit
+    ): Result<NetworkBenchmarkResult> = networkDiagnostics.runBenchmark(onProgress)
+
+    suspend fun zipCompletedTasks(taskIds: List<Long>): Result<DownloadTaskEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val tasks = taskIds.mapNotNull { dao.getTaskById(it) }
+                .filter { it.status == DownloadStatus.COMPLETED }
+            require(tasks.size >= 2) { "Select at least 2 completed downloads to pack as ZIP" }
+
+            val settings = preferences.settingsFlow.first()
+            val stagedFiles = mutableListOf<Pair<String, File>>()
+            val tempCopies = mutableListOf<File>()
+            try {
+                for (task in tasks) {
+                    val directFile = task.savePath.takeIf { it.isNotBlank() }?.let { File(it) }
+                        ?.takeIf { it.exists() && it.isFile && it.canRead() }
+                    if (directFile != null) {
+                        stagedFiles.add(task.fileName to directFile)
+                    } else if (task.mediaStoreUri.isNotBlank()) {
+                        val tempCopy = File(context.cacheDir, "zip_stage_${task.id}_${System.nanoTime()}")
+                        val copied = runCatching {
+                            context.contentResolver.openInputStream(android.net.Uri.parse(task.mediaStoreUri))?.use { input ->
+                                FileOutputStream(tempCopy).use { out -> input.copyTo(out, 64 * 1024) }
+                            }
+                            tempCopy.exists() && tempCopy.length() > 0L
+                        }.getOrDefault(false)
+                        if (copied) {
+                            tempCopies.add(tempCopy)
+                            stagedFiles.add(task.fileName to tempCopy)
+                        } else {
+                            tempCopy.delete()
+                        }
+                    }
+                }
+                require(stagedFiles.size >= 2) { "Could not read at least 2 files from storage" }
+
+                val outName = storage.resolveUniqueFileName("DownloaderX_Pack_${stagedFiles.size}files.zip")
+                val targetFile = storage.confinedTargetFile(outName)
+                val writtenBytes = ArchiveEngine.packFilesToZip(stagedFiles, targetFile)
+                val (finalPath, mediaUri) = storage.finalizeCompletedFile(
+                    privateFile = targetFile,
+                    displayName = outName,
+                    mimeType = "application/zip",
+                    exportToPublicDownloads = settings.exportToPublicDownloads
+                )
+                val entity = DownloadTaskEntity(
+                    url = "local://archive/zip/$outName",
+                    finalUrl = "local://archive/zip/$outName",
+                    fileName = outName,
+                    category = DownloadCategory.ARCHIVE,
+                    status = DownloadStatus.COMPLETED,
+                    totalBytes = writtenBytes,
+                    downloadedBytes = writtenBytes,
+                    segmentCount = 1,
+                    mimeType = "application/zip",
+                    savePath = finalPath,
+                    mediaStoreUri = mediaUri,
+                    completedAt = System.currentTimeMillis()
+                )
+                entity.copy(id = dao.insertTask(entity))
+            } finally {
+                tempCopies.forEach { runCatching { it.delete() } }
+            }
         }
     }
 

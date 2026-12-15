@@ -28,12 +28,36 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
         window.isNavigationBarContrastEnforced = false
+        requestPeakRefreshRate()
 
         handleIncomingIntent(intent)
 
         setContent {
             VeloxAmoledTheme {
                 VeloxApp(viewModel = viewModel)
+            }
+        }
+    }
+
+    private fun requestPeakRefreshRate() {
+        runCatching {
+            val activeDisplay = display ?: return
+            val currentMode = activeDisplay.mode
+            val bestMode = activeDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+            if (bestMode != null && bestMode.refreshRate > currentMode.refreshRate) {
+                val attrs = window.attributes
+                attrs.preferredDisplayModeId = bestMode.modeId
+                attrs.preferredRefreshRate = bestMode.refreshRate
+                window.attributes = attrs
+            } else {
+                val attrs = window.attributes
+                attrs.preferredRefreshRate = currentMode.refreshRate
+                window.attributes = attrs
             }
         }
     }
@@ -70,10 +94,21 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         when (intent?.action) {
             Intent.ACTION_SEND -> {
-                if (intent.type == "text/plain") {
+                if (intent.type == null || intent.type?.startsWith("text/") == true) {
                     val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                        ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
                     if (!sharedText.isNullOrBlank()) {
                         viewModel.pushIncomingUrl(sharedText)
+                    }
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                if (intent.type == null || intent.type?.startsWith("text/") == true) {
+                    val sharedList = intent.getStringArrayListExtra(Intent.EXTRA_TEXT)
+                        ?.filter { it.isNotBlank() }
+                        ?.joinToString("\n")
+                    if (!sharedList.isNullOrBlank()) {
+                        viewModel.pushIncomingUrl(sharedList)
                     }
                 }
             }

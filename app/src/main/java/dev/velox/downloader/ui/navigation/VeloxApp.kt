@@ -321,7 +321,8 @@ fun VeloxApp(
                                 onBatchPause = viewModel::pauseTasks,
                                 onBatchResume = viewModel::resumeTasks,
                                 onBatchDelete = viewModel::deleteTasks,
-                                onMergePdfs = viewModel::mergeSelectedPdfs
+                                onMergePdfs = viewModel::mergeSelectedPdfs,
+                                onZipSelected = viewModel::zipSelectedTasks
                             )
                         }
 
@@ -444,10 +445,9 @@ fun VeloxApp(
     }
 
     if (showSpeedSheet) {
-        SpeedControlSheet(
+        ScopedSpeedControlSheet(
+            viewModel = viewModel,
             uiState = uiState,
-            telemetryFlow = viewModel.telemetry,
-            onSetSpeedLimitKbps = viewModel::setGlobalSpeedLimitKbps,
             onDismiss = { showSpeedSheet = false }
         )
     }
@@ -515,6 +515,25 @@ fun VeloxApp(
             onDismiss = { selectedTaskId = null }
         )
     }
+}
+
+@Composable
+private fun ScopedSpeedControlSheet(
+    viewModel: VeloxViewModel,
+    uiState: dev.velox.downloader.ui.VeloxUiState,
+    onDismiss: () -> Unit
+) {
+    val benchmarkState by viewModel.benchmarkState.collectAsStateWithLifecycle()
+    SpeedControlSheet(
+        uiState = uiState,
+        telemetryFlow = viewModel.telemetry,
+        benchmarkState = benchmarkState,
+        onSetSpeedLimitKbps = viewModel::setGlobalSpeedLimitKbps,
+        onRunBenchmark = viewModel::runNetworkBenchmark,
+        onCancelBenchmark = viewModel::cancelNetworkBenchmark,
+        onApplyRecommendation = viewModel::applyBenchmarkRecommendation,
+        onDismiss = onDismiss
+    )
 }
 
 @Composable

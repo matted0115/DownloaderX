@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FileOpen
+import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.IosShare
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.MoreVert
@@ -159,6 +160,7 @@ fun DownloadsScreen(
     onBatchResume: (Set<Long>) -> Unit,
     onBatchDelete: (Set<Long>, Boolean) -> Unit,
     onMergePdfs: (Set<Long>) -> Unit,
+    onZipSelected: (Set<Long>) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -208,6 +210,11 @@ fun DownloadsScreen(
         Column(modifier = Modifier.fillMaxSize()) {
             // Header or Multi-Select Action Bar
             if (inSelectionMode) {
+                val selectedCompletedCount = remember(selectedIds, uiState.allTasks) {
+                    uiState.allTasks.count { item ->
+                        item.task.id in selectedIds && item.task.status == DownloadStatus.COMPLETED
+                    }
+                }
                 val selectedPdfCount = remember(selectedIds, uiState.allTasks) {
                     uiState.allTasks.count { item ->
                         item.task.id in selectedIds &&
@@ -219,10 +226,15 @@ fun DownloadsScreen(
                 MultiSelectHeader(
                     selectedCount = selectedIds.size,
                     canMergePdfs = selectedPdfCount >= 2,
+                    canZipFiles = selectedCompletedCount >= 2,
                     onClear = { selectedIds = emptySet() },
                     onSelectAll = { selectedIds = uiState.filteredTasks.map { it.task.id }.toSet() },
                     onMergePdfs = {
                         onMergePdfs(selectedIds)
+                        selectedIds = emptySet()
+                    },
+                    onZipSelected = {
+                        onZipSelected(selectedIds)
                         selectedIds = emptySet()
                     },
                     onPauseSelected = {
@@ -1053,9 +1065,11 @@ private fun DownloadsHeader(
 private fun MultiSelectHeader(
     selectedCount: Int,
     canMergePdfs: Boolean,
+    canZipFiles: Boolean,
     onClear: () -> Unit,
     onSelectAll: () -> Unit,
     onMergePdfs: () -> Unit,
+    onZipSelected: () -> Unit,
     onPauseSelected: () -> Unit,
     onResumeSelected: () -> Unit,
     onExportSelected: () -> Unit,
@@ -1078,6 +1092,8 @@ private fun MultiSelectHeader(
             text = "$selectedCount selected",
             style = MaterialTheme.typography.titleMedium,
             color = VeloxColors.CyanPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
         if (canMergePdfs) {
@@ -1086,6 +1102,14 @@ private fun MultiSelectHeader(
                 modifier = Modifier.testTag("multi_select_merge_pdf_button")
             ) {
                 Icon(Icons.Rounded.PictureAsPdf, contentDescription = "Merge selected PDFs", tint = VeloxColors.VioletAccent)
+            }
+        }
+        if (canZipFiles) {
+            IconButton(
+                onClick = onZipSelected,
+                modifier = Modifier.testTag("multi_select_zip_button")
+            ) {
+                Icon(Icons.Rounded.FolderZip, contentDescription = "Pack selected files to ZIP", tint = VeloxColors.AmberPaused)
             }
         }
         IconButton(onClick = onSelectAll) {

@@ -39,7 +39,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -66,6 +65,7 @@ import dev.velox.downloader.data.model.StreamSelectionSpec
 import dev.velox.downloader.data.model.StreamVideoVariant
 import dev.velox.downloader.ui.StreamUiState
 import dev.velox.downloader.ui.components.FormatUtils
+import dev.velox.downloader.ui.components.veloxTextFieldColors
 import dev.velox.downloader.ui.theme.VeloxColors
 import kotlin.math.roundToInt
 
@@ -218,8 +218,9 @@ private fun StreamReadyContent(
         ?: manifest.videoVariants.firstOrNull()
 
     val matchingAudioTracks: List<StreamAudioTrack> = remember(manifest.audioTracks, selectedVideo?.audioGroupId, audioOnly) {
-        if (!audioOnly && !selectedVideo?.audioGroupId.isNullOrBlank()) {
-            val grouped = manifest.audioTracks.filter { it.groupId == selectedVideo?.audioGroupId }
+        val groupId = selectedVideo?.audioGroupId
+        if (!audioOnly && !groupId.isNullOrBlank()) {
+            val grouped = manifest.audioTracks.filter { it.groupId == groupId }
             if (grouped.isNotEmpty()) grouped else manifest.audioTracks
         } else {
             manifest.audioTracks
@@ -646,8 +647,10 @@ private fun StreamReadyContent(
                     Column(modifier = Modifier.weight(1.2f)) {
                         Text("Codec", style = MaterialTheme.typography.labelSmall, color = VeloxColors.TextTertiary)
                         val codecLine = buildList {
-                            if (!audioOnly && !selectedVideo?.codecBadge.isNullOrBlank()) add(selectedVideo!!.codecBadge)
-                            if (!selectedAudio?.codecBadge.isNullOrBlank()) add(selectedAudio!!.codecBadge)
+                            val vBadge = selectedVideo?.codecBadge
+                            if (!audioOnly && !vBadge.isNullOrBlank()) add(vBadge)
+                            val aBadge = selectedAudio?.codecBadge
+                            if (!aBadge.isNullOrBlank()) add(aBadge)
                         }.joinToString(" + ").ifBlank { "Pass-through" }
                         Text(
                             text = codecLine,
@@ -707,15 +710,7 @@ private fun StreamReadyContent(
             suffix = { Text(".$activeContainer", color = VeloxColors.CyanPrimary, fontWeight = FontWeight.Bold) },
             singleLine = true,
             shape = RoundedCornerShape(18.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = VeloxColors.CyanPrimary,
-                unfocusedBorderColor = VeloxColors.HairlineBorder,
-                focusedContainerColor = VeloxColors.ObsidianCard,
-                unfocusedContainerColor = VeloxColors.ObsidianCard,
-                focusedTextColor = VeloxColors.TextPrimary,
-                unfocusedTextColor = VeloxColors.TextPrimary,
-                cursorColor = VeloxColors.CyanPrimary
-            ),
+            colors = veloxTextFieldColors(),
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("stream_filename_input")

@@ -128,17 +128,18 @@ fun OneUiSurfaceCard(
  */
 @Composable
 fun veloxTextFieldColors(
-    containerColor: Color = VeloxColors.ObsidianCard
+    containerColor: Color = VeloxColors.ObsidianCard,
+    focusedBorderColor: Color = VeloxColors.CyanPrimary
 ): TextFieldColors = OutlinedTextFieldDefaults.colors(
-    focusedBorderColor = VeloxColors.CyanPrimary,
+    focusedBorderColor = focusedBorderColor,
     unfocusedBorderColor = VeloxColors.HairlineBorder,
     focusedContainerColor = containerColor,
     unfocusedContainerColor = containerColor,
     focusedTextColor = VeloxColors.TextPrimary,
     unfocusedTextColor = VeloxColors.TextPrimary,
-    focusedLabelColor = VeloxColors.CyanPrimary,
+    focusedLabelColor = focusedBorderColor,
     unfocusedLabelColor = VeloxColors.TextSecondary,
-    cursorColor = VeloxColors.CyanPrimary
+    cursorColor = focusedBorderColor
 )
 
 /**

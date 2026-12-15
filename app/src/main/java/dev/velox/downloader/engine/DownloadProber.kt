@@ -212,7 +212,7 @@ class DownloadProber(
                     "HTTP $lastHttpErrorCode • $label"
                 }
                 lastNetworkException != null -> {
-                    val reason = lastNetworkException?.localizedMessage?.take(140).orEmpty()
+                    val reason = lastNetworkException.localizedMessage?.take(140).orEmpty()
                     if (reason.isNotBlank()) "Connection failed: $reason" else "Network unreachable — check internet or enable DoH DNS"
                 }
                 else -> "Unable to reach server"

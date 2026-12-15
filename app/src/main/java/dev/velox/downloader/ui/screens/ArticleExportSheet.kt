@@ -39,7 +39,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -66,6 +65,7 @@ import dev.velox.downloader.data.model.ArticleFontScale
 import dev.velox.downloader.data.model.ArticlePdfTheme
 import dev.velox.downloader.data.model.ExtractedArticle
 import dev.velox.downloader.ui.ArticleUiState
+import dev.velox.downloader.ui.components.veloxTextFieldColors
 import dev.velox.downloader.ui.theme.VeloxColors
 
 /**
@@ -285,15 +285,7 @@ fun ArticleExportSheet(
                         label = { Text("Document Name (.${selectedFormat.extension})", color = VeloxColors.TextSecondary) },
                         singleLine = true,
                         shape = RoundedCornerShape(18.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = VeloxColors.VioletAccent,
-                            unfocusedBorderColor = VeloxColors.HairlineBorder,
-                            focusedContainerColor = VeloxColors.ObsidianCard,
-                            unfocusedContainerColor = VeloxColors.ObsidianCard,
-                            focusedTextColor = VeloxColors.TextPrimary,
-                            unfocusedTextColor = VeloxColors.TextPrimary,
-                            cursorColor = VeloxColors.VioletAccent
-                        ),
+                        colors = veloxTextFieldColors(focusedBorderColor = VeloxColors.VioletAccent),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("article_filename_input")
